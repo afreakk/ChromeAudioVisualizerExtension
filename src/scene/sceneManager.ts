@@ -19,12 +19,6 @@ export class SceneManager {
     get currentSettings(): ISceneSetting {
         return this.sceneSettings;
     }
-    private latencyStats = {
-        count: 0,
-        total: 0,
-        min: Infinity,
-        max: -Infinity,
-    };
 
     updateAudioData(data: IAudioDataDto) {
         // Return if there is no scene
@@ -36,29 +30,6 @@ export class SceneManager {
             this.bufferedAudioData = data;
             return;
         }
-
-        // Measure latency if timestamp is available
-        if (data.timestamp !== undefined) {
-            const now = Date.now(); // Use Date.now() for cross-context synchronization
-            const latency = now - data.timestamp;
-
-            // Update stats
-            this.latencyStats.count++;
-            this.latencyStats.total += latency;
-            this.latencyStats.min = Math.min(this.latencyStats.min, latency);
-            this.latencyStats.max = Math.max(this.latencyStats.max, latency);
-
-            // Reset stats every 60 frames
-            if (this.latencyStats.count % 60 === 0) {
-                this.latencyStats = {
-                    count: 0,
-                    total: 0,
-                    min: Infinity,
-                    max: -Infinity,
-                };
-            }
-        }
-
         this.scene.updateAudioData(data);
     }
     updateSettings(settings: ISceneSetting) {
