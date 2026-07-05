@@ -1,4 +1,18 @@
 declare module 'butterchurn' {
+    export interface ButterchurnVisualizer {
+        loadPreset(preset: unknown, blendTime: number): void;
+        setRendererSize(width: number, height: number): void;
+        render(opts: {
+            elapsedTime: number;
+            audioLevels: {
+                timeByteArray: Uint8Array;
+                timeByteArrayL: Uint8Array;
+                timeByteArrayR: Uint8Array;
+            };
+            width: number;
+        }): void;
+    }
+
     const butterchurn: {
         createVisualizer(
             audioContext: AudioContext | null,
@@ -11,19 +25,7 @@ declare module 'butterchurn' {
                 pixelRatio?: number;
                 textureRatio?: number;
             },
-        ): {
-            loadPreset(preset: unknown, blendTime: number): void;
-            setRendererSize(width: number, height: number): void;
-            render(opts: {
-                elapsedTime: number;
-                audioLevels: {
-                    timeByteArray: Uint8Array;
-                    timeByteArrayL: Uint8Array;
-                    timeByteArrayR: Uint8Array;
-                };
-                width: number;
-            }): void;
-        };
+        ): ButterchurnVisualizer;
     };
     export default butterchurn;
 }
