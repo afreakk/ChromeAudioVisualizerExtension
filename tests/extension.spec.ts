@@ -2418,6 +2418,120 @@ test('custom Butterchurn scene saved on a dropped preset loads a stable fallback
     await page.close();
 });
 
+/** Open the animation window on a custom Butterchurn scene (preset cycling off) on `preset`. */
+async function openButterchurnCustomScene(page: Page, name: string, preset: string) {
+    await page.evaluate(
+        ({ name, preset }) => {
+            localStorage.setItem(
+                'audio-visualizer-settings-customPresets',
+                JSON.stringify({
+                    [name]: {
+                        baseScene: 'Butterchurn',
+                        settings: { blendLength: 5, cycleSeconds: 20, cyclePresets: false, preset },
+                    },
+                }),
+            );
+        },
+        { name, preset },
+    );
+    await openAnimationWindowOn(page, `custom:${name}`);
+}
+
+function butterchurnPresetDropdown(page: Page) {
+    return page
+        .locator('.dg li.cr')
+        .filter({ hasText: /^preset/ })
+        .locator('select');
+}
+
+test('a butterchurn preset that traps in WASM on every frame is swapped out instead of staying black', async () => {
+    // butterchurn 3 runs preset equations as WASM. This preset traps ("float unrepresentable
+    // in integer range") on every frame from frame 0, so butterchurn never draws anything.
+    const trapping = 'Flexi + Martin - astral projection';
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    const warnings: string[] = [];
+    page.on('console', (m) => {
+        if (m.type() === 'warning') warnings.push(m.text());
+    });
+    await openButterchurnCustomScene(page, 'Astral', trapping);
+    const presetDropdown = butterchurnPresetDropdown(page);
+
+    // Within a bounded time the scene moves to another preset, and the dropdown follows
+    let frame = 0;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && (await presetDropdown.inputValue()) === trapping) {
+        await pumpAudioFrames(page, 10, frame);
+        frame += 10;
+    }
+    const replacement = await presetDropdown.inputValue();
+    expect(replacement, 'still on the trapping preset after 10 s').not.toBe(trapping);
+    expect(replacement).not.toBe('');
+
+    // ...and it actually draws
+    let nonBlack = 0;
+    for (let i = 0; i < 20 && nonBlack <= 5; i++) {
+        await pumpAudioFrames(page, 10, frame);
+        frame += 10;
+        nonBlack = (await countNonBlackPixels(page)).count;
+    }
+    expect(nonBlack, `canvas still black on "${replacement}"`).toBeGreaterThan(5);
+
+    await pumpAudioFrames(page, 30, frame);
+    expect(pageErrors).toEqual([]);
+    expect(warnings.filter((w) => w.includes(trapping))).toHaveLength(1);
+    // The swap is session-only, like automatic cycling: the saved custom scene keeps its preset
+    const saved = await page.evaluate(
+        () => JSON.parse(localStorage.getItem('audio-visualizer-settings-customPresets') ?? '{}').Astral,
+    );
+    expect(saved?.settings?.preset).toBe(trapping);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
+test('butterchurn still reports render errors that are not WASM traps, without swapping presets', async () => {
+    const preset = 'Flexi - mindblob mix';
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+    await openButterchurnCustomScene(page, 'NotWasm', preset);
+    await pumpAudioFrames(page, 20);
+    expect(pageErrors).toEqual([]);
+
+    // butterchurn 3 blits every frame to the 2D output canvas with drawImage
+    await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.__originalDrawImage = proto.drawImage;
+        proto.drawImage = () => {
+            throw new TypeError('injected non-wasm render failure');
+        };
+    });
+    await pumpAudioFrames(page, 60, 20);
+    await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.drawImage = proto.__originalDrawImage;
+        delete proto.__originalDrawImage;
+    });
+
+    expect(pageErrors.some((e) => e.includes('injected non-wasm render failure'))).toBe(true);
+    expect(await butterchurnPresetDropdown(page).inputValue()).toBe(preset);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
 test('embedded settings UI writes directly to localStorage (no proxy)', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
