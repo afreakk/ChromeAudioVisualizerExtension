@@ -873,7 +873,8 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
     expect(pixels.type).toBe('2d');
     expect(pixels.count).toBeGreaterThan(0);
 
-    // Butterchurn must ignore the mono DTOs rather than throw on them
+    // Butterchurn really built (else the mono data never reached it) and ignored the mono DTOs
+    expect(errors.filter((e) => e.includes('Failed to build scene'))).toHaveLength(0);
     expect(errors.filter((e) => e.includes('Cannot convert undefined or null to object'))).toHaveLength(0);
 
     await page.close();
@@ -2289,6 +2290,67 @@ test('deleting a custom scene while on OrbitalRing switches cleanly', async () =
     await expect(sceneDropdown(page)).toHaveValue(sceneNames.Butterchurn);
     expect(await sceneSwitchProblems(page)).toEqual([]);
     expect(errors).toEqual([]);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
+test('Reset Settings leaves the scene on the same settings the panel shows', async () => {
+    // Uses the external settings window: its settings go over chrome.runtime, so the
+    // service worker can see exactly what the scene was last sent.
+    const setup = await context.newPage();
+    await setup.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await setup.evaluate(
+        (settings) => {
+            localStorage.setItem(
+                'audio-visualizer-settings-customPresets',
+                JSON.stringify({ ResetCheck: { baseScene: 'RoundSpectrum', settings } }),
+            );
+            localStorage.setItem('audio-visualizer-settings-selectedScene', JSON.stringify('custom:ResetCheck'));
+        },
+        { ...new RoundSpectrumSetting(), maxBars: 200 },
+    );
+    await setup.close();
+
+    await serviceWorker.evaluate(() => {
+        const w = globalThis as unknown as { __sentSettings?: Record<string, unknown>[] };
+        w.__sentSettings = [];
+        const listener = (msg: { action?: string; sceneSettings?: Record<string, unknown> }) => {
+            if (msg?.action === 'set-scene-settings' || msg?.action === 'set-scene') {
+                w.__sentSettings?.push(msg.sceneSettings ?? {});
+            }
+        };
+        (globalThis as unknown as { __sentSettingsListener: typeof listener }).__sentSettingsListener = listener;
+        chrome.runtime.onMessage.addListener(listener);
+    });
+
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    const maxBars = page.locator('.dg li.cr').filter({ hasText: 'Max Bars' }).locator('input');
+    await expect(maxBars).toHaveValue('200');
+
+    await serviceWorker.evaluate(() => {
+        (globalThis as unknown as { __sentSettings: unknown[] }).__sentSettings.length = 0;
+    });
+    await clickGuiButton(page, 'Reset Settings');
+    await page.waitForTimeout(300);
+
+    const sent = await serviceWorker.evaluate(
+        () => (globalThis as unknown as { __sentSettings: { maxBars?: number }[] }).__sentSettings,
+    );
+    expect(sent.length).toBeGreaterThan(0);
+    const shown = Number(await maxBars.inputValue());
+    expect(sent[sent.length - 1].maxBars).toBe(shown);
+
+    await serviceWorker.evaluate(() => {
+        const w = globalThis as unknown as {
+            __sentSettingsListener: Parameters<typeof chrome.runtime.onMessage.removeListener>[0];
+        };
+        chrome.runtime.onMessage.removeListener(w.__sentSettingsListener);
+    });
 
     await page.evaluate(() => {
         localStorage.removeItem('audio-visualizer-settings-selectedScene');
