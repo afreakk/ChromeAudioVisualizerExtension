@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, chromium, expect, test } from '@playwright/test';
+import { type BrowserContext, chromium, expect, type Frame, type Page, test } from '@playwright/test';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
@@ -781,6 +781,182 @@ test('butterchurn stereo audio path builds and processes without errors', async 
     );
     if (pageErrors.length > 0) if (consoleErrors.length > 0) expect(criticalPageErrors).toHaveLength(0);
     expect(criticalConsoleErrors).toHaveLength(0);
+
+    await page.close();
+});
+
+/** The sandbox iframe's Frame, for evaluating code in the document that hosts the render loop. */
+function getSandboxFrame(page: Page): Frame {
+    const sandbox = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
+    if (!sandbox) throw new Error('sandbox frame not found');
+    return sandbox;
+}
+
+/** Count requestAnimationFrame calls in the sandbox. The render loop re-arms itself via rAF every
+ *  frame (nothing else there calls the global rAF), so a counter that stops advancing means the
+ *  render loop is dead. */
+async function installRafCounter(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __rafCalls?: number };
+        if (w.__rafCalls !== undefined) return;
+        w.__rafCalls = 0;
+        const original = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+            w.__rafCalls = (w.__rafCalls ?? 0) + 1;
+            return original(cb);
+        };
+    });
+}
+
+/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames. */
+async function renderFramesWhilePumping(page: Page, sandbox: Frame, numFrames: number): Promise<number> {
+    const getCount = () => sandbox.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
+    const before = await getCount();
+    await pumpLoud(page, numFrames);
+    return (await getCount()) - before;
+}
+
+test('butterchurn survives normal-format (mono) audio data and later scenes still render', async () => {
+    // Regression test for issue #15: after a switch to Butterchurn, normal-format audio DTOs
+    // (timeByteArray only, no Left/Right) still in flight reached Butterchurn, its render() threw
+    // inside Uint8Array.set, and the uncaught throw killed the sandbox render loop for good.
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('body').waitFor({ state: 'attached' });
+    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
+    await page.waitForTimeout(1000);
+
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+        if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'Butterchurn',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('Butterchurn'));
+
+    // Butterchurn really built: its canvas holds a WebGL context (getContext('2d') is then null).
+    // Otherwise SceneManager drops the scene and the mono data below would never reach it.
+    const butterchurnBuilt = await frame
+        .locator('canvas')
+        .first()
+        .evaluate((canvas: HTMLCanvasElement) => canvas.getContext('2d') === null);
+    expect(butterchurnBuilt).toBe(true);
+
+    // Baseline: the loop runs on Butterchurn with stereo data
+    const framesWithStereo = await renderFramesWhilePumping(page, sandbox, 20);
+    expect(framesWithStereo).toBeGreaterThan(5);
+
+    // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
+    for (let f = 0; f < 30; f++) {
+        await postToSandbox(page, {
+            target: 'animation',
+            action: 'update-audio-data',
+            audioData: { timeByteArray: generateAudioData(f).timeByteArray, timestamp: Date.now() },
+        });
+        await page.waitForTimeout(16);
+    }
+
+    // The render loop must still be running on Butterchurn
+    const framesAfterMono = await renderFramesWhilePumping(page, sandbox, 30);
+    expect(framesAfterMono).toBeGreaterThan(5);
+
+    // Switching to a 2D scene afterwards must render (the issue's "blank screen")
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    const framesOnNextScene = await renderFramesWhilePumping(page, sandbox, 30);
+    expect(framesOnNextScene).toBeGreaterThan(5);
+    const pixels = await countNonBlackPixels(frame);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
+
+    // Butterchurn must ignore the mono DTOs rather than throw on them
+    expect(errors.filter((e) => e.includes('Cannot convert undefined or null to object'))).toHaveLength(0);
+
+    await page.close();
+});
+
+test('a scene that throws in render() does not kill the render loop', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('body').waitFor({ state: 'attached' });
+    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
+    await page.waitForTimeout(1000);
+
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+
+    const injectedErrorLogs: string[] = [];
+    page.on('pageerror', (err) => {
+        if (err.message.includes('injected render failure')) injectedErrorLogs.push(err.message);
+    });
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' && msg.text().includes('injected render failure')) {
+            injectedErrorLogs.push(msg.text());
+        }
+    });
+
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(5);
+
+    // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
+    await sandbox.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.__originalFillRect = proto.fillRect;
+        proto.fillRect = () => {
+            throw new Error('injected render failure');
+        };
+    });
+
+    // The loop keeps running while the scene throws, and the error is not logged every frame
+    const framesWhileThrowing = await renderFramesWhilePumping(page, sandbox, 60);
+    expect(framesWhileThrowing).toBeGreaterThan(5);
+    expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
+    expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
+
+    await sandbox.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.fillRect = proto.__originalFillRect;
+        delete proto.__originalFillRect;
+    });
+
+    // A subsequent scene renders normally
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'OrbitalRing',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(5);
+    const pixels = await countNonBlackPixels(frame);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
 
     await page.close();
 });
