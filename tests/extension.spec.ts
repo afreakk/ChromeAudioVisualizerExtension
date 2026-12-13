@@ -2177,12 +2177,13 @@ async function sceneSwitchProblems(page: Page): Promise<string[]> {
     return problems;
 }
 
-/** Collect uncaught page errors and swallowed scene-settings errors from the animation window. */
+/** Collect uncaught page errors (incl. scene updateSettings failures, which SceneManager reports via
+ *  reportError) and logged scene build failures from the animation window. */
 function collectSceneErrors(page: Page): string[] {
     const errors: string[] = [];
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
     page.on('console', (msg) => {
-        if (msg.type() === 'error' && /Failed to (apply scene settings|build scene)/.test(msg.text())) {
+        if (msg.type() === 'error' && /Failed to build scene/.test(msg.text())) {
             errors.push(`console: ${msg.text()}`);
         }
     });
@@ -2236,8 +2237,21 @@ test('leaving Butterchurn does not leak its preset into the next scene or a save
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-    await page.evaluate(() => localStorage.removeItem('audio-visualizer-settings-customPresets'));
-    await openAnimationWindowOn(page, sceneNames.Butterchurn);
+    // Start on a Butterchurn custom scene with a valid preset and preset cycling off, so the
+    // only thing that can fire 'butterchurn-preset-cycled' below is the switch away from it.
+    await page.evaluate(() => {
+        localStorage.setItem(
+            'audio-visualizer-settings-customPresets',
+            JSON.stringify({
+                NoCycle: {
+                    baseScene: 'Butterchurn',
+                    settings: { blendLength: 5, cycleSeconds: 20, cyclePresets: false, preset: 'Flexi - mindblob mix' },
+                },
+            }),
+        );
+    });
+    await openAnimationWindowOn(page, 'custom:NoCycle');
+    await page.waitForTimeout(getSceneBuildDelay(sceneNames.Butterchurn));
     const errors = collectSceneErrors(page);
     const presetCycled: string[] = [];
     await page.exposeFunction('__onPresetCycled', (p: string) => presetCycled.push(p));

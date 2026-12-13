@@ -33,8 +33,8 @@ export class SceneManager {
         try {
             this.scene.updateSettings(settings);
         } catch (error) {
-            // biome-ignore lint/suspicious/noConsole: scene settings failures should be visible in the animation window console
-            console.error('Failed to apply scene settings:', error);
+            // Report as an uncaught error (console + error event), like the render loop does
+            reportError(error);
         }
     }
 
