@@ -28,7 +28,14 @@ export class SceneManager {
         if (this.buildingScene) {
             return;
         }
-        this.scene.updateSettings(settings);
+        // The embedded settings UI calls this directly; keep a scene's exception from
+        // propagating into (and breaking) the dat.gui handler that triggered it.
+        try {
+            this.scene.updateSettings(settings);
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: scene settings failures should be visible in the animation window console
+            console.error('Failed to apply scene settings:', error);
+        }
     }
 
     setScene(scene: IScene, settings: ISceneSetting) {

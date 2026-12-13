@@ -1946,6 +1946,193 @@ test('stale custom preset falls back to default scene', async () => {
     await page.close();
 });
 
+/** The embedded dat.gui "Select Scene" dropdown. */
+function sceneDropdown(page: Page) {
+    return page.locator('.dg li.cr').filter({ hasText: 'Select Scene' }).locator('select');
+}
+
+/** Open the (collapsed-by-default) "Custom Scenes" folder of the embedded dat.gui. */
+async function openCustomScenesFolder(page: Page) {
+    const title = page.locator('.dg li.title').filter({ hasText: /^Custom Scenes$/ });
+    if (await title.evaluate((el) => el.parentElement?.classList.contains('closed'))) await title.click();
+}
+
+/** Save the current scene settings as a custom scene through the embedded dat.gui. */
+async function saveAsNewSceneViaGui(page: Page, name: string) {
+    await openCustomScenesFolder(page);
+    const input = page.locator('.dg li.cr.string').filter({ hasText: 'New Scene Name' }).locator('input');
+    await input.fill(name);
+    await input.press('Enter'); // dat.gui commits string controllers on change/blur
+    await clickGuiButton(page, 'Save as New Scene');
+}
+
+/** Click a dat.gui function controller (button) by its label. dat.gui listens on the <li>;
+ *  dispatch the click directly because the tall panel can overlap its own rows. */
+async function clickGuiButton(page: Page, label: string) {
+    await page.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
+}
+
+/** Mark the current canvases so a later check can tell whether the scene was really replaced. */
+async function markCurrentCanvases(page: Page) {
+    await page.evaluate(() => {
+        for (const c of document.querySelectorAll('canvas')) c.dataset.oldScene = '1';
+    });
+}
+
+/**
+ * Wait for a real scene switch and return what's wrong (empty = OK): every canvas marked by
+ * markCurrentCanvases() is gone (the old scene was cleaned), a new one exists, and the Scene
+ * Settings folder was rebuilt (it holds "Reset Settings").
+ */
+async function sceneSwitchProblems(page: Page): Promise<string[]> {
+    const problems: string[] = [];
+    const replaced = await page
+        .waitForFunction(
+            () => {
+                const all = [...document.querySelectorAll('canvas')];
+                return all.length > 0 && all.every((c) => !c.dataset.oldScene);
+            },
+            undefined,
+            { timeout: 5000 },
+        )
+        .then(() => true)
+        .catch(() => false);
+    if (!replaced) problems.push('old scene canvas still present (scene did not change)');
+    if (
+        (await page
+            .locator('.dg li.title')
+            .filter({ hasText: /^Scene Settings$/ })
+            .count()) !== 1
+    ) {
+        problems.push('Scene Settings folder missing');
+    }
+    if ((await page.locator('.dg li.cr.function').filter({ hasText: 'Reset Settings' }).count()) !== 1) {
+        problems.push('Scene Settings folder not populated (no Reset Settings)');
+    }
+    return problems;
+}
+
+/** Collect uncaught page errors and swallowed scene-settings errors from the animation window. */
+function collectSceneErrors(page: Page): string[] {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' && /Failed to (apply scene settings|build scene)/.test(msg.text())) {
+            errors.push(`console: ${msg.text()}`);
+        }
+    });
+    return errors;
+}
+
+/** Open the animation window with `scene` already selected (persisted selection, then reload). */
+async function openAnimationWindowOn(page: Page, scene: string) {
+    await page.evaluate(
+        (s) => localStorage.setItem('audio-visualizer-settings-selectedScene', JSON.stringify(s)),
+        scene,
+    );
+    await page.reload();
+    await expect(sceneDropdown(page)).toHaveValue(scene);
+    await page.waitForTimeout(getSceneBuildDelay(scene));
+}
+
+test('switching scenes via the embedded dat.gui dropdown works from every scene', async () => {
+    test.setTimeout(300_000);
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const errors = collectSceneErrors(page);
+
+    // Every scene → two targets: a WebGL scene, a 2D scene, and Butterchurn as the
+    // fallback target when the source is one of the first two.
+    const targetPool = [sceneNames.SunFlower, sceneNames.RoundSpectrum, sceneNames.Butterchurn];
+    const failures: string[] = [];
+    let checked = 0;
+    for (const source of SCENES) {
+        for (const target of targetPool.filter((t) => t !== source).slice(0, 2)) {
+            await openAnimationWindowOn(page, source);
+            errors.length = 0;
+            await markCurrentCanvases(page);
+            await sceneDropdown(page).selectOption(target);
+            const problems = await sceneSwitchProblems(page);
+            problems.push(...errors);
+            checked++;
+            if (problems.length > 0) failures.push(`${source} -> ${target}: ${problems.join(' | ')}`);
+        }
+    }
+
+    expect(checked).toBe(SCENES.length * 2);
+    expect(failures, `${failures.length} of ${checked} dropdown switches failed`).toEqual([]);
+
+    await page.evaluate(() => localStorage.removeItem('audio-visualizer-settings-selectedScene'));
+    await page.close();
+});
+
+test('leaving Butterchurn does not leak its preset into the next scene or a saved custom scene', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await page.evaluate(() => localStorage.removeItem('audio-visualizer-settings-customPresets'));
+    await openAnimationWindowOn(page, sceneNames.Butterchurn);
+    const errors = collectSceneErrors(page);
+    const presetCycled: string[] = [];
+    await page.exposeFunction('__onPresetCycled', (p: string) => presetCycled.push(p));
+    await page.evaluate(() =>
+        window.addEventListener('butterchurn-preset-cycled', (e) =>
+            (window as unknown as { __onPresetCycled: (p: string) => void }).__onPresetCycled(
+                (e as CustomEvent<string>).detail,
+            ),
+        ),
+    );
+
+    await markCurrentCanvases(page);
+    await sceneDropdown(page).selectOption(sceneNames.SunFlower);
+    expect(await sceneSwitchProblems(page)).toEqual([]);
+
+    await saveAsNewSceneViaGui(page, 'LeakCheck');
+    await expect(sceneDropdown(page)).toHaveValue('custom:LeakCheck');
+
+    const saved = await page.evaluate(
+        () => JSON.parse(localStorage.getItem('audio-visualizer-settings-customPresets') ?? '{}').LeakCheck,
+    );
+    expect(saved?.baseScene).toBe('SunFlower');
+    expect(Object.keys(saved?.settings ?? {})).not.toContain('preset');
+    expect(presetCycled, 'leaving Butterchurn must not cycle its preset').toEqual([]);
+    expect(errors).toEqual([]);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
+test('deleting a custom scene while on OrbitalRing switches cleanly', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await page.evaluate(() => localStorage.removeItem('audio-visualizer-settings-customPresets'));
+    await openAnimationWindowOn(page, sceneNames.OrbitalRing);
+    const errors = collectSceneErrors(page);
+
+    await saveAsNewSceneViaGui(page, 'OrbCheck');
+    await expect(sceneDropdown(page)).toHaveValue('custom:OrbCheck');
+
+    // Delete needs two clicks (arm + confirm), then falls back to the first scene.
+    await markCurrentCanvases(page);
+    await openCustomScenesFolder(page);
+    await clickGuiButton(page, 'Delete Scene');
+    await clickGuiButton(page, 'Click again to confirm');
+    await expect(sceneDropdown(page)).toHaveValue(sceneNames.Butterchurn);
+    expect(await sceneSwitchProblems(page)).toEqual([]);
+    expect(errors).toEqual([]);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
 test('embedded settings UI writes directly to localStorage (no proxy)', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
