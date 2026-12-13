@@ -778,6 +778,170 @@ test('butterchurn stereo audio path builds and processes without errors', async 
     await page.close();
 });
 
+/** Count requestAnimationFrame calls on the animation window. The render loop re-arms itself via
+ *  rAF every frame; dat.gui captured its own rAF reference at load and scenes don't call it, so a
+ *  counter that stops advancing means the render loop is dead. */
+async function installRafCounter(page: Page) {
+    await page.evaluate(() => {
+        const w = window as unknown as { __rafCalls?: number };
+        if (w.__rafCalls !== undefined) return;
+        w.__rafCalls = 0;
+        const original = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+            w.__rafCalls = (w.__rafCalls ?? 0) + 1;
+            return original(cb);
+        };
+    });
+}
+
+/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames. */
+async function renderFramesWhilePumping(page: Page, numFrames: number): Promise<number> {
+    const getCount = () => page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
+    const before = await getCount();
+    await pumpLoud(page, numFrames);
+    return (await getCount()) - before;
+}
+
+test('butterchurn survives normal-format (mono) audio data and later scenes still render', async () => {
+    // Regression test for issue #15: after a switch to Butterchurn, normal-format audio DTOs
+    // (timeByteArray only, no Left/Right) still in flight reached Butterchurn, its render() threw
+    // inside Uint8Array.set, and the uncaught throw killed the render loop for good.
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await page.waitForTimeout(1000);
+    await installRafCounter(page);
+
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+        if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    // Start from a 2D scene, then switch to Butterchurn and check it really replaced it
+    // (otherwise the mono data below would never reach Butterchurn).
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    await markCurrentCanvases(page);
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'Butterchurn',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('Butterchurn'));
+    const replaced = await page.evaluate(() => {
+        const all = [...document.querySelectorAll('canvas')];
+        return all.length > 0 && all.every((c) => !c.dataset.oldScene);
+    });
+    expect(replaced).toBe(true);
+
+    // Baseline: the loop runs on Butterchurn with stereo data
+    const framesWithStereo = await renderFramesWhilePumping(page, 20);
+    expect(framesWithStereo).toBeGreaterThan(5);
+
+    // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
+    for (let f = 0; f < 30; f++) {
+        await postToSandbox(page, {
+            target: 'animation',
+            action: 'update-audio-data',
+            audioData: { timeByteArray: generateAudioData(f).timeByteArray, timestamp: Date.now() },
+        });
+        await page.waitForTimeout(16);
+    }
+
+    // The render loop must still be running on Butterchurn
+    const framesAfterMono = await renderFramesWhilePumping(page, 30);
+    expect(framesAfterMono).toBeGreaterThan(5);
+
+    // Switching to a 2D scene afterwards must render (the issue's "blank screen")
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    const framesOnNextScene = await renderFramesWhilePumping(page, 30);
+    expect(framesOnNextScene).toBeGreaterThan(5);
+    const pixels = await countNonBlackPixels(page);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
+
+    // Butterchurn must ignore the mono DTOs rather than throw on them
+    expect(errors.filter((e) => e.includes('Cannot convert undefined or null to object'))).toHaveLength(0);
+
+    await page.close();
+});
+
+test('a scene that throws in render() does not kill the render loop', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await page.waitForTimeout(1000);
+    await installRafCounter(page);
+
+    const injectedErrorLogs: string[] = [];
+    page.on('pageerror', (err) => {
+        if (err.message.includes('injected render failure')) injectedErrorLogs.push(err.message);
+    });
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' && msg.text().includes('injected render failure')) {
+            injectedErrorLogs.push(msg.text());
+        }
+    });
+
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    expect(await renderFramesWhilePumping(page, 20)).toBeGreaterThan(5);
+
+    // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
+    await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.__originalFillRect = proto.fillRect;
+        proto.fillRect = () => {
+            throw new Error('injected render failure');
+        };
+    });
+
+    // The loop keeps running while the scene throws, and the error is not logged every frame
+    const framesWhileThrowing = await renderFramesWhilePumping(page, 60);
+    expect(framesWhileThrowing).toBeGreaterThan(5);
+    expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
+    expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
+
+    await page.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.fillRect = proto.__originalFillRect;
+        delete proto.__originalFillRect;
+    });
+
+    // A subsequent scene renders normally
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'OrbitalRing',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
+    expect(await renderFramesWhilePumping(page, 30)).toBeGreaterThan(5);
+    const pixels = await countNonBlackPixels(page);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
+
+    await page.close();
+});
+
 test('butterchurn: every bundled preset loads under the extension CSP and renders', async () => {
     // The whole point of butterchurn 3.x: every bundled preset must compile its
     // Milkdrop equations to WASM under the extension-page CSP ('wasm-unsafe-eval',
