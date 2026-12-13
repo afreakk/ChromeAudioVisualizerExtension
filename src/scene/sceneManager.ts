@@ -71,7 +71,14 @@ export class SceneManager {
             return;
         }
         this.sceneSettings = settings;
-        this.scene.updateSettings(settings);
+        // Log a scene's exception here instead of leaving it uncaught in the
+        // CustomEvent/postMessage handler that delivered the settings.
+        try {
+            this.scene.updateSettings(settings);
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: scene settings failures should be visible in the sandbox console
+            console.error('Failed to apply scene settings:', error);
+        }
     }
 
     setScene(scene: IScene, settings: ISceneSetting) {
