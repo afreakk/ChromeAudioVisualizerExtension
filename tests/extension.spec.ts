@@ -2133,6 +2133,51 @@ test('deleting a custom scene while on OrbitalRing switches cleanly', async () =
     await page.close();
 });
 
+test('custom Butterchurn scene saved on a dropped preset loads a stable fallback preset', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    // A custom scene saved with v12.2.x (butterchurn-presets 2.x) on a preset that
+    // butterchurn-presets 3.x no longer ships.
+    await page.evaluate(() => {
+        localStorage.setItem(
+            'audio-visualizer-settings-customPresets',
+            JSON.stringify({
+                OldGhostCity: {
+                    baseScene: 'Butterchurn',
+                    settings: { blendLength: 5, cycleSeconds: 20, cyclePresets: false, preset: 'martin - ghost city' },
+                },
+            }),
+        );
+    });
+    const errors = collectSceneErrors(page);
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' && /Failed to load butterchurn preset/.test(msg.text())) errors.push(msg.text());
+    });
+    const presetDropdown = page
+        .locator('.dg li.cr')
+        .filter({ hasText: /^preset/ })
+        .locator('select');
+
+    const resolved: string[] = [];
+    for (let load = 0; load < 3; load++) {
+        await openAnimationWindowOn(page, 'custom:OldGhostCity');
+        expect(await page.locator('canvas').count()).toBeGreaterThanOrEqual(1);
+        resolved.push(await presetDropdown.inputValue());
+    }
+
+    expect(resolved[0]).not.toBe('');
+    expect(resolved[0]).not.toBe('martin - ghost city');
+    expect(resolved).toEqual([resolved[0], resolved[0], resolved[0]]);
+    expect(errors).toEqual([]);
+
+    await page.evaluate(() => {
+        localStorage.removeItem('audio-visualizer-settings-selectedScene');
+        localStorage.removeItem('audio-visualizer-settings-customPresets');
+    });
+    await page.close();
+});
+
 test('embedded settings UI writes directly to localStorage (no proxy)', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });

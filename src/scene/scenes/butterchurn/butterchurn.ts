@@ -2,7 +2,7 @@ import butterchurn, { type ButterchurnVisualizer } from 'butterchurn';
 import presets from 'butterchurn-presets';
 import type { IScene } from '@/src/scene/scene';
 import { ButterChurnAudioDataDto, streamType } from '@/src/utils/eventMessage';
-import { type ButterchurnSetting, getRandomPreset } from './setting';
+import { type ButterchurnSetting, getFallbackPreset, getRandomPreset } from './setting';
 
 export class Butterchurn implements IScene {
     private canvas: HTMLCanvasElement | null = null;
@@ -45,8 +45,9 @@ export class Butterchurn implements IScene {
         if (!presets[settings.preset]) {
             // A persisted preset name may no longer exist in the bundled pack
             // (9 presets were dropped between butterchurn-presets 2.x and 3.x).
-            // Fall back to a random one instead of silently rendering nothing.
-            settings.preset = getRandomPreset();
+            // Fall back to a stable stand-in instead of silently rendering nothing
+            // (random would give a saved custom scene a different look on every load).
+            settings.preset = getFallbackPreset(settings.preset);
             window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: settings.preset }));
         }
         const preset = presets[settings.preset];
