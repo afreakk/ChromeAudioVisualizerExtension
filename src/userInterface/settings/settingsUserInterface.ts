@@ -337,10 +337,9 @@ export class SettingsUserInterface {
             .add(
                 {
                     reset: () => {
-                        settings = entry.createDefaultSettings();
-                        this.currentSettings = settings;
-                        setSceneSettings(settings, baseSceneName, this.isExternalUI);
+                        // Rebuild first, then send the scene the settings the rebuilt panel shows
                         this.buildSettings(sceneKey);
+                        setSceneSettings(this.currentSettings, baseSceneName, this.isExternalUI);
                     },
                 },
                 'reset',
