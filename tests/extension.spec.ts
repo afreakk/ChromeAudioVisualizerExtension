@@ -978,6 +978,15 @@ test('FPS emission requires a valid message source', async () => {
     let sw = context.serviceWorkers()[0];
     if (!sw) sw = await context.waitForEvent('serviceworker');
 
+    // Use a light 2D scene: the default (Butterchurn) can render slower than the
+    // 100 ms frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+
     // Phase 1: Confirm FPS events are flowing (auto-init already happened)
     const initialFps = await sw.evaluate(() => {
         return new Promise<number[]>((resolve) => {

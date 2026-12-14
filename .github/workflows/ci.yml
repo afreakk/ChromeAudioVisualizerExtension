@@ -1,12 +1,23 @@
 name: CI
 on:
   push:
-    branches: [master, wxt-and-manifest-v3]
+    branches: [wxt-and-manifest-v3]
   pull_request:
-    branches: [master, wxt-and-manifest-v3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the previous run. Runs on the default
+# branch are never cancelled mid-run (they queue instead).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -23,3 +34,49 @@ jobs:
         run: pnpm run check:scenes
       - name: Type check
         run: pnpm run compile
+
+  e2e:
+    # Pinned (not ubuntu-latest): relies on the image's preinstalled xvfb-run.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build extension
+        run: pnpm run build
+      # Chromium comes from the flake (pkgs.playwright-driver.browsers, pinned by
+      # flake.lock) so its version matches the pinned @playwright/test.
+      - uses: cachix/install-nix-action@v32
+      - name: Fetch Nix devShell (Playwright browsers)
+        run: nix develop --command true
+      # Tests launch Chromium headed (extensions need it), so give it a virtual display.
+      # Step timeout below the job timeout so a hang fails the step and the
+      # artifact upload still runs.
+      #
+      # --retries=2: runners have no GPU, so WebGL runs on SwiftShader and the
+      # Butterchurn scene renders slowly; a few timing-sensitive tests can miss their
+      # windows mid-suite but pass when retried in a fresh browser. Retried passes are
+      # reported as "flaky" in the log.
+      - name: Playwright E2E
+        timeout-minutes: 20
+        run: >-
+          nix develop --command
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"
+          npx playwright test --forbid-only --retries=2
+      - name: Upload Playwright artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts-${{ github.run_attempt }}
+          path: |
+            test-results/
+            tests/screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
