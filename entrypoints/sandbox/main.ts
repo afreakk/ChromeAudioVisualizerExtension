@@ -193,9 +193,30 @@ const frameTimes: number[] = [];
 const FPS_UPDATE_INTERVAL = 2000; // Update every 2 seconds
 const MAX_FRAME_SAMPLES = 120; // Keep last 120 frames for averaging
 
+// A throwing scene must not kill the render loop, nor flood the console at 60 fps:
+// report a repeated error at most once per interval, a different error right away.
+const RENDER_ERROR_LOG_INTERVAL_MS = 5000;
+let lastRenderErrorLogTime = -Infinity;
+let lastRenderError = '';
+
 function render() {
+    // Re-arm first so nothing thrown below can stop the loop
+    requestAnimationFrame(render);
     const currentFrameTime = performance.now();
-    sceneManager.renderScene();
+    try {
+        sceneManager.renderScene();
+    } catch (error) {
+        const errorText = String(error);
+        if (
+            errorText !== lastRenderError ||
+            currentFrameTime - lastRenderErrorLogTime >= RENDER_ERROR_LOG_INTERVAL_MS
+        ) {
+            lastRenderError = errorText;
+            lastRenderErrorLogTime = currentFrameTime;
+            // Report as an uncaught error (console + error event) without unwinding the loop
+            reportError(error);
+        }
+    }
 
     // Measure actual frame time (time between frames, not render time)
     const frameTime = currentFrameTime - lastFrameTime;
@@ -237,6 +258,5 @@ function render() {
     }
 
     updateFpsOverlay();
-    requestAnimationFrame(render);
 }
 render();
