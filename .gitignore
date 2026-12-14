@@ -36,3 +36,4 @@ playwright-report/
 
 # Agent working files
 tasks.md
+.claude/agent-memory/

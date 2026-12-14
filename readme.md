@@ -1,5 +1,21 @@
 # Audio visualizer
 
+A Chrome extension that visualizes the audio playing in your current browser tab, or from your
+microphone, in a separate window. It ships 21 scenes, from 2D canvas and WebGL visuals to Milkdrop
+presets rendered by [Butterchurn](https://github.com/jberg/butterchurn).
+
+**Install**: [Chrome Web Store](https://chromewebstore.google.com/detail/bojhikphaecldnbdekplmadjkflgbkfh)
+(extension id `bojhikphaecldnbdekplmadjkflgbkfh`).
+
+**Use**:
+
+1. Open a tab that is playing audio.
+2. Click the extension's toolbar icon, or press `Ctrl+Q` (rebind it at `chrome://extensions/shortcuts`).
+   A visualizer window opens and starts capturing that tab.
+3. Use the settings panel in that window to pick a scene and tweak it, save your tweaks as a custom
+   scene, switch the capture source to the microphone, toggle fullscreen, or pop the settings out
+   into their own window.
+
 ## Dev environment
 
 ### How to run the project
