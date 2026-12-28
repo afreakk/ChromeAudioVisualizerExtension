@@ -808,7 +808,9 @@ async function installRafCounter(sandbox: Frame) {
     });
 }
 
-/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames. */
+/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames.
+ *  Assert > 0, not a frame rate: a dead loop gives exactly 0, while Butterchurn on GPU-less CI
+ *  (SwiftShader) can manage as few as 5 frames in a 20-frame pump window. */
 async function renderFramesWhilePumping(page: Page, sandbox: Frame, numFrames: number): Promise<number> {
     const getCount = () => sandbox.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
     const before = await getCount();
@@ -856,7 +858,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
 
     // Baseline: the loop runs on Butterchurn with stereo data
     const framesWithStereo = await renderFramesWhilePumping(page, sandbox, 20);
-    expect(framesWithStereo).toBeGreaterThan(5);
+    expect(framesWithStereo).toBeGreaterThan(0);
 
     // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
     for (let f = 0; f < 30; f++) {
@@ -870,7 +872,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
 
     // The render loop must still be running on Butterchurn
     const framesAfterMono = await renderFramesWhilePumping(page, sandbox, 30);
-    expect(framesAfterMono).toBeGreaterThan(5);
+    expect(framesAfterMono).toBeGreaterThan(0);
 
     // Switching to a 2D scene afterwards must render (the issue's "blank screen")
     await postToSandbox(page, {
@@ -881,7 +883,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
     });
     await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
     const framesOnNextScene = await renderFramesWhilePumping(page, sandbox, 30);
-    expect(framesOnNextScene).toBeGreaterThan(5);
+    expect(framesOnNextScene).toBeGreaterThan(0);
     const pixels = await countNonBlackPixels(frame);
     expect(pixels.type).toBe('2d');
     expect(pixels.count).toBeGreaterThan(0);
@@ -922,7 +924,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
         sceneSettings: {},
     });
     await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
-    expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(5);
+    expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(0);
 
     // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
     await sandbox.evaluate(() => {
@@ -935,7 +937,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
 
     // The loop keeps running while the scene throws, and the error is not logged every frame
     const framesWhileThrowing = await renderFramesWhilePumping(page, sandbox, 60);
-    expect(framesWhileThrowing).toBeGreaterThan(5);
+    expect(framesWhileThrowing).toBeGreaterThan(0);
     expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
     expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
 
@@ -953,7 +955,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
         sceneSettings: {},
     });
     await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
-    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(5);
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
     const pixels = await countNonBlackPixels(frame);
     expect(pixels.type).toBe('2d');
     expect(pixels.count).toBeGreaterThan(0);
