@@ -10,8 +10,9 @@ presets rendered by [Butterchurn](https://github.com/jberg/butterchurn).
 **Use**:
 
 1. Open a tab that is playing audio.
-2. Click the extension's toolbar icon, or press `Ctrl+Q` (rebind it at `chrome://extensions/shortcuts`).
-   A visualizer window opens and starts capturing that tab.
+2. Click the extension's toolbar icon, or press `Ctrl+Q` (Control+Q on macOS, not ⌘Q, which quits
+   Chrome; rebind it at `chrome://extensions/shortcuts`). A visualizer window opens and starts
+   capturing that tab. To capture a different tab, close the window first.
 3. Use the settings panel in that window to pick a scene and tweak it, save your tweaks as a custom
    scene, switch the capture source to the microphone, toggle fullscreen, or pop the settings out
    into their own window.
