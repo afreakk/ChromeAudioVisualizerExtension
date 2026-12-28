@@ -2247,18 +2247,15 @@ test('butterchurn preset cycle updates settings state', async () => {
     await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
     await page.waitForTimeout(1000);
 
-    // Set up a message listener on the animation window page BEFORE dispatching
-    // The sandbox forwards butterchurn-preset-cycled events to the parent via postMessage
-    const messagePromise = page.evaluate(() => {
-        return new Promise<{ target: string; action: string; preset: string } | null>((resolve) => {
-            const timeout = setTimeout(() => resolve(null), 5000);
-            window.addEventListener('message', function listener(e: MessageEvent) {
-                if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
-                    clearTimeout(timeout);
-                    window.removeEventListener('message', listener);
-                    resolve({ target: e.data.target, action: e.data.action, preset: e.data.preset });
-                }
-            });
+    // Install the listener on the animation window page and wait until it is in place, so the
+    // event cannot arrive first. The sandbox forwards butterchurn-preset-cycled to the parent.
+    await page.evaluate(() => {
+        const w = window as unknown as { __presetCycled: unknown };
+        w.__presetCycled = null;
+        window.addEventListener('message', (e: MessageEvent) => {
+            if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
+                w.__presetCycled = { target: e.data.target, action: e.data.action, preset: e.data.preset };
+            }
         });
     });
 
@@ -2267,9 +2264,16 @@ test('butterchurn preset cycle updates settings state', async () => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
-    // Verify the animation window received the forwarded message
-    const received = await messagePromise;
-    expect(received).not.toBeNull();
+    // Verify the animation window received the forwarded message. 15 s because one test read
+    // of a page can take ~1-1.5 s on GPU-less CI.
+    const readReceived = () =>
+        page.evaluate(
+            () =>
+                (window as unknown as { __presetCycled: { target: string; action: string; preset: string } | null })
+                    .__presetCycled,
+        );
+    await expect.poll(readReceived, { timeout: 15000 }).not.toBeNull();
+    const received = await readReceived();
     expect(received!.target).toBe('settings');
     expect(received!.action).toBe('butterchurn-preset-cycled');
     expect(received!.preset).toBe('SomeNewPreset');
