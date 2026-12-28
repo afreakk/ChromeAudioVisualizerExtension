@@ -2287,7 +2287,9 @@ test.describe('capture source live switching', () => {
         expect(acks[0].success).toBe(true);
         expect(acks[0].activeSource).toBe('microphone');
 
-        // Dropdown re-enables once the ack is handled
+        // Dropdown re-enables once the ack is handled. The 15 s is for the test's reads, not the
+        // app: on GPU-less CI one read of the frame takes ~1-1.5 s, while the app re-enables the
+        // select within ~250 ms of the ack. A select that never re-enables still fails.
         await expect
             .poll(
                 async () =>
@@ -2296,7 +2298,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
@@ -2424,7 +2426,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
