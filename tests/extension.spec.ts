@@ -355,6 +355,18 @@ function changedFraction(a: CanvasReadout, b: CanvasReadout, tolerance = 0): num
     return changed / a.pixels.length;
 }
 
+/** Pump audio a second at a time (sine signal) and read the canvas, until it has drawn
+ *  MIN_NON_BLACK_FRACTION or `maxSeconds` are up. Returns the last read. */
+async function pumpUntilDrawn(page: Page, frame: FrameLocator, shape: AudioShape, maxSeconds: number) {
+    let r: CanvasReadout | undefined;
+    for (let second = 0; second < maxSeconds; second++) {
+        await pumpAudioFrames(page, 60, shape, second * 60);
+        r = await readCanvas(frame);
+        if (r.nonBlack >= r.samples * MIN_NON_BLACK_FRACTION) break;
+    }
+    return r as CanvasReadout;
+}
+
 /** Tag the current scene canvas, so a later check can tell whether the scene was replaced. */
 async function markCurrentCanvas(frame: FrameLocator) {
     await frame
@@ -493,8 +505,10 @@ const MIN_NON_BLACK_FRACTION = 0.005;
 // Smallest share of samples that must change between two reads a second of audio apart. A scene that
 // stopped drawing changes 0; the stillest live one (DancingCubes3DSinus) ~0.5% locally.
 const MIN_MOVING_FRACTION = 0.0002;
-// Margin by which loud audio must change the picture more than silence does.
+// Margins by which loud audio must change the picture more than silence does: twice as much plus
+// this, or this many points more (for scenes that change a lot on their own).
 const MIN_CHANGED_FRACTION = 0.001;
+const MIN_CHANGED_MORE_POINTS = 0.1;
 // Per-sample change (R+G+B, of 765) that counts when comparing silence with loud audio, so dithering
 // and noise in animated backgrounds do not count as change.
 const PIXEL_TOLERANCE = 30;
@@ -541,8 +555,9 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
         try {
             await withTimeout(async () => {
                 await switchScene(page, frame, sceneName);
-                await pumpAudioFrames(page, 60, shape);
-                const r = await readCanvas(frame);
+                // Butterchurn blends its first preset in from black over blendLength (5 s), so a
+                // dark preset can still read blank after a second: give it up to 5 s.
+                const r = await pumpUntilDrawn(page, frame, shape, sceneName === sceneNames.Butterchurn ? 5 : 1);
                 if (r.canvases !== 1) problems.push(`${r.canvases} canvases (expected 1)`);
                 if (r.type === 'none') problems.push('canvas has no rendering context');
                 if (r.contextLost) problems.push('WebGL context lost');
@@ -574,7 +589,10 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                     const byAudio = changedFraction(silent2, loud, PIXEL_TOLERANCE);
                     const brightness = `brightness ${silent2.brightness.toFixed(1)} -> ${loud.brightness.toFixed(1)}`;
                     detail += `, changed by time ${pct(byTime)} vs by audio ${pct(byAudio)}, ${brightness}`;
-                    const changedMore = byAudio > 2 * byTime + MIN_CHANGED_FRACTION;
+                    // Twice as much, or 10 points more: DancingHorizon's day/night cycle changes
+                    // 20-30% of it over a silent stretch on CI (vs 40-55% silent-to-loud)
+                    const changedMore =
+                        byAudio > 2 * byTime + MIN_CHANGED_FRACTION || byAudio > byTime + MIN_CHANGED_MORE_POINTS;
                     const brightnessMoved =
                         Math.abs(loud.brightness - silent2.brightness) > silent2.brightness * 0.2 + 1;
                     if (!changedMore && !brightnessMoved) problems.push(`ignores audio (${detail})`);
@@ -797,13 +815,13 @@ test('butterchurn stereo audio path builds, draws and logs no errors', async () 
         expect(await frame.locator('canvas').count()).toBe(1);
 
         // Production-shaped stereo DTOs (1024 bins, distinct L/R)
-        await pumpAudioFrames(page, 30, 'butterchurn');
-        const first = await readCanvas(frame);
+        // Blends in from black over 5 s (blendLength), so a dark preset may need that long
+        const first = await pumpUntilDrawn(page, frame, 'butterchurn', 5);
         expect(first.type).toBe('webgl2');
         expect(first.contextLost).toBe(false);
         expect(first.glError).toBe(0);
         expect(first.preserveDrawingBuffer).toBe(true);
-        expect(first.nonBlack).toBeGreaterThan(0);
+        expect(first.nonBlack, `preset "${await butterchurnPreset(frame)}"`).toBeGreaterThan(0);
 
         // Sustained stereo audio
         await pumpAudioFrames(page, 30, 'butterchurn', 30);
