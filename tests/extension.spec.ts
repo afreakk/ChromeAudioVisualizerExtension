@@ -1156,6 +1156,15 @@ test('FPS emission requires a valid message source', async () => {
     let sw = context.serviceWorkers()[0];
     if (!sw) sw = await context.waitForEvent('serviceworker');
 
+    // Use a light 2D scene: the default (Butterchurn) can render slower than the
+    // 100 ms frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+
     // Phase 1: Confirm FPS events are flowing (auto-init already happened)
     const initialFps = await sw.evaluate(() => {
         return new Promise<number[]>((resolve) => {
@@ -2238,18 +2247,15 @@ test('butterchurn preset cycle updates settings state', async () => {
     await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
     await page.waitForTimeout(1000);
 
-    // Set up a message listener on the animation window page BEFORE dispatching
-    // The sandbox forwards butterchurn-preset-cycled events to the parent via postMessage
-    const messagePromise = page.evaluate(() => {
-        return new Promise<{ target: string; action: string; preset: string } | null>((resolve) => {
-            const timeout = setTimeout(() => resolve(null), 5000);
-            window.addEventListener('message', function listener(e: MessageEvent) {
-                if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
-                    clearTimeout(timeout);
-                    window.removeEventListener('message', listener);
-                    resolve({ target: e.data.target, action: e.data.action, preset: e.data.preset });
-                }
-            });
+    // Install the listener on the animation window page and wait until it is in place, so the
+    // event cannot arrive first. The sandbox forwards butterchurn-preset-cycled to the parent.
+    await page.evaluate(() => {
+        const w = window as unknown as { __presetCycled: unknown };
+        w.__presetCycled = null;
+        window.addEventListener('message', (e: MessageEvent) => {
+            if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
+                w.__presetCycled = { target: e.data.target, action: e.data.action, preset: e.data.preset };
+            }
         });
     });
 
@@ -2258,9 +2264,16 @@ test('butterchurn preset cycle updates settings state', async () => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
-    // Verify the animation window received the forwarded message
-    const received = await messagePromise;
-    expect(received).not.toBeNull();
+    // Verify the animation window received the forwarded message. 15 s because one test read
+    // of a page can take ~1-1.5 s on GPU-less CI.
+    const readReceived = () =>
+        page.evaluate(
+            () =>
+                (window as unknown as { __presetCycled: { target: string; action: string; preset: string } | null })
+                    .__presetCycled,
+        );
+    await expect.poll(readReceived, { timeout: 15000 }).not.toBeNull();
+    const received = await readReceived();
     expect(received!.target).toBe('settings');
     expect(received!.action).toBe('butterchurn-preset-cycled');
     expect(received!.preset).toBe('SomeNewPreset');
@@ -2456,7 +2469,9 @@ test.describe('capture source live switching', () => {
         expect(acks[0].success).toBe(true);
         expect(acks[0].activeSource).toBe('microphone');
 
-        // Dropdown re-enables once the ack is handled
+        // Dropdown re-enables once the ack is handled. The 15 s is for the test's reads, not the
+        // app: on GPU-less CI one read of the frame takes ~1-1.5 s, while the app re-enables the
+        // select within ~250 ms of the ack. A select that never re-enables still fails.
         await expect
             .poll(
                 async () =>
@@ -2465,7 +2480,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
@@ -2593,7 +2608,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
