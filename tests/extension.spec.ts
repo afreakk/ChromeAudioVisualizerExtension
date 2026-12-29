@@ -18,6 +18,13 @@ import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_PATH = path.resolve(__dirname, '../.output/chrome-mv3');
 const PER_SCENE_TIMEOUT = 15_000; // 15s max per scene before giving up on it
+// Butterchurn on GPU-less CI (SwiftShader): ~5 s to build, ~5 s per full-canvas readback on a
+// slow runner, so it gets more room before it counts as hung.
+const BUTTERCHURN_TIMEOUT = 45_000;
+
+function sceneTimeout(sceneName: string): number {
+    return sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT;
+}
 
 /** Run an async function with a timeout. Rejects with 'timed out' if exceeded; the abandoned call's
  *  own later rejection (e.g. its page was closed) is swallowed. */
@@ -470,7 +477,7 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
     const testInfo = test.info();
     // Room for every scene to hit its own timeout, so a hung scene is named in the report rather
     // than the whole test dying on the global timeout.
-    test.setTimeout(SCENES.length * PER_SCENE_TIMEOUT + 60_000);
+    test.setTimeout(SCENES.reduce((total, scene) => total + sceneTimeout(scene), 0) + 60_000);
     let { page, frame, errors } = await openAnimationPage();
 
     const failures: string[] = [];
@@ -504,7 +511,7 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                     await page.screenshot({ path: file });
                     await testInfo.attach(`${sceneName}.png`, { path: file, contentType: 'image/png' });
                 }
-            }, PER_SCENE_TIMEOUT);
+            }, sceneTimeout(sceneName));
         } catch (err) {
             problems.push((err as Error).message);
             const brokenPageErrors = unexpectedErrors(errors.slice(errorsBefore));
@@ -537,7 +544,7 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
     const lastScene = SCENES[SCENES.length - 1];
     const errorsBeforeLastClean = errors.length;
     try {
-        await withTimeout(() => switchScene(page, frame, SCENES[0]), PER_SCENE_TIMEOUT);
+        await withTimeout(() => switchScene(page, frame, SCENES[0]), sceneTimeout(SCENES[0]));
         const canvasesAfterLast = await frame.locator('canvas').count();
         if (canvasesAfterLast !== 1)
             failures.push(`${lastScene}: ${canvasesAfterLast} canvases after switching away (leak)`);
@@ -714,7 +721,7 @@ test('butterchurn stereo audio path builds, draws and logs no errors', async () 
         expect(second.canvases).toBe(1);
         expect(second.contextLost).toBe(false);
         expect(second.nonBlack).toBeGreaterThan(0);
-    }, PER_SCENE_TIMEOUT);
+    }, BUTTERCHURN_TIMEOUT);
 
     expectNoUnexpectedErrors(errors);
     await page.close();

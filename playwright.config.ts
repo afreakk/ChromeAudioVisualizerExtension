@@ -14,7 +14,9 @@ export default defineConfig({
     viewport: { width: 1600, height: 900 },
     screenshot: 'only-on-failure',
     // Also records the persistent contexts the suite launches itself (launchPersistentContext).
-    trace: 'retain-on-failure',
+    // No screencast: with it, heavy WebGL scenes ran ~50% slower on GPU-less CI (two runs, so
+    // partly runner noise). Actions, console, DOM snapshots and sources are kept.
+    trace: { mode: 'retain-on-failure', screenshots: false, snapshots: true, sources: true },
   },
   projects: [
     {
