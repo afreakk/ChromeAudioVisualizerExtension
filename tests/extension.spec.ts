@@ -1,8 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, chromium, expect, type Frame, type Page, test } from '@playwright/test';
+import {
+    type BrowserContext,
+    chromium,
+    expect,
+    type Frame,
+    type FrameLocator,
+    type Page,
+    test,
+    type Worker,
+} from '@playwright/test';
 import { sceneNames } from '@/src/scene/sceneNames';
+import { ChromaWaveSetting } from '@/src/scene/scenes/chromaWave/setting';
 import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -19,148 +29,297 @@ function withTimeout<T>(fn: () => Promise<T>, ms: number): Promise<T> {
 }
 
 const SCENES = Object.values(sceneNames);
-// Butterchurn has dedicated stereo-path coverage; skip it only in the generic
-// WebGL error sweep because its internal context creation can be flaky under SwiftShader.
-const WEBGL_SWEEP_SCENES = SCENES.filter((name) => name !== sceneNames.Butterchurn);
 
-type TestAudioData = {
+// ---------------------------------------------------------------------------------------------
+// Audio, in the shapes the offscreen document really sends (entrypoints/offscreenWindow/main.ts):
+// - normal scenes: NormalAudioDataDto, mono `timeByteArray` only, 512 bins (fftSize 2048 / 4)
+// - Butterchurn:   ButterChurnAudioDataDto, `timeByteArray` + Left + Right, 1024 bins each
+// ---------------------------------------------------------------------------------------------
+const NORMAL_BINS = 512;
+const BUTTERCHURN_BINS = 1024;
+
+type AudioShape = 'normal' | 'butterchurn';
+type Signal = (bin: number, bins: number) => number;
+type AudioData = {
     timeByteArray: number[];
-    timeByteArrayLeft: number[];
-    timeByteArrayRight: number[];
+    timeByteArrayLeft?: number[];
+    timeByteArrayRight?: number[];
     timestamp?: number;
 };
 
-function createStereoAudioData(timeByteArray: number[], timestamp?: number): TestAudioData {
-    const mono = [...timeByteArray];
-    const audioData: TestAudioData = {
-        timeByteArray: mono,
-        timeByteArrayLeft: [...mono],
-        timeByteArrayRight: [...mono],
-    };
-
-    if (timestamp !== undefined) {
-        audioData.timestamp = timestamp;
-    }
-
-    return audioData;
+function audioShapeFor(sceneName: string): AudioShape {
+    return sceneName === sceneNames.Butterchurn ? 'butterchurn' : 'normal';
 }
 
-/** Generate synthetic audio data (sine wave, 256 bins, values 0-255) */
-function generateAudioData(frame: number): Omit<TestAudioData, 'timestamp'> {
-    const data: number[] = [];
-    for (let i = 0; i < 256; i++) {
-        const t = frame * 0.05;
-        const val =
-            128 +
-            60 * Math.sin((i / 256) * Math.PI * 4 + t) +
-            40 * Math.sin((i / 256) * Math.PI * 8 + t * 1.5) +
-            20 * Math.sin((i / 256) * Math.PI * 16 + t * 0.7);
-        data.push(Math.max(0, Math.min(255, Math.round(val))));
-    }
-    return createStereoAudioData(data);
+function toByte(value: number): number {
+    return Math.max(0, Math.min(255, Math.round(value)));
 }
 
-function getSceneBuildDelay(sceneName: string): number {
-    return sceneName === sceneNames.Butterchurn ? 1000 : 500;
+/** One audio DTO of the given shape. Left/right are phase-shifted copies so they differ. */
+function audioFrame(shape: AudioShape, signal: Signal): AudioData {
+    const bins = shape === 'normal' ? NORMAL_BINS : BUTTERCHURN_BINS;
+    const channel = (shift: number) => Array.from({ length: bins }, (_, i) => toByte(signal(i + shift, bins)));
+    if (shape === 'normal') return { timeByteArray: channel(0) };
+    return { timeByteArray: channel(0), timeByteArrayLeft: channel(bins / 16), timeByteArrayRight: channel(bins / 8) };
 }
 
-/** Post a message to the sandbox iframe */
-async function postToSandbox(page: any, message: object) {
+/** A moving mix of sines (values 0-255). */
+function sineSignal(frame: number): Signal {
+    const t = frame * 0.05;
+    return (i, n) =>
+        128 +
+        60 * Math.sin((i / n) * Math.PI * 4 + t) +
+        40 * Math.sin((i / n) * Math.PI * 8 + t * 1.5) +
+        20 * Math.sin((i / n) * Math.PI * 16 + t * 0.7);
+}
+
+function loudSignal(frame: number): Signal {
+    return (i, n) => 200 + 55 * Math.sin((i / n) * Math.PI * 4 + frame * 0.1);
+}
+
+/** Silence: 0 in the frequency domain (normal scenes), 128 in the time domain (Butterchurn). */
+function silenceSignal(shape: AudioShape): Signal {
+    return shape === 'butterchurn' ? () => 128 : () => 0;
+}
+
+/** Post a message to the sandbox iframe, as animationWindow/main.js relays it. */
+async function postToSandbox(page: Page, message: object) {
     await page.evaluate((msg: object) => {
         const iframe = document.getElementById('theFrame') as HTMLIFrameElement;
         iframe.contentWindow?.postMessage(msg, '*');
     }, message);
 }
 
-/** Pump N frames of synthetic audio into the sandbox */
-async function pumpAudioFrames(page: any, numFrames: number, startFrame = 0) {
-    for (let f = startFrame; f < startFrame + numFrames; f++) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: {
-                ...generateAudioData(f),
-                timestamp: Date.now(),
-            },
-        });
-        await page.waitForTimeout(16); // ~60fps pacing
-    }
-}
-
-/** Pump N frames of silence (all bins = 0) */
-async function pumpSilence(page: any, numFrames: number) {
-    const silence = new Array(256).fill(0);
-    for (let f = 0; f < numFrames; f++) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: createStereoAudioData(silence, Date.now()),
-        });
-        await page.waitForTimeout(16);
-    }
-}
-
-/** Pump N frames of loud audio (all bins high, with spectral variation) */
-async function pumpLoud(page: any, numFrames: number) {
-    for (let f = 0; f < numFrames; f++) {
-        const loud: number[] = [];
-        for (let i = 0; i < 256; i++) {
-            loud.push(Math.round(200 + 55 * Math.sin((i / 256) * Math.PI * 4 + f * 0.1)));
+/** Post audio frames to the sandbox at ~60 fps from inside the page: one test round-trip per batch,
+ *  so the pacing does not depend on how slow a test read is (>1 s on GPU-less CI). */
+async function postAudioFrames(page: Page, frames: AudioData[]) {
+    await page.evaluate(async (batch: AudioData[]) => {
+        const iframe = document.getElementById('theFrame') as HTMLIFrameElement;
+        for (const audioData of batch) {
+            iframe.contentWindow?.postMessage(
+                {
+                    target: 'animation',
+                    action: 'update-audio-data',
+                    audioData: { ...audioData, timestamp: Date.now() },
+                },
+                '*',
+            );
+            await new Promise((resolve) => setTimeout(resolve, 16));
         }
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: createStereoAudioData(loud, Date.now()),
-        });
-        await page.waitForTimeout(16);
-    }
+    }, frames);
 }
 
-/** Count non-black pixels on the scene canvas via getImageData (2D) or readPixels (WebGL).
- *  Returns pixel count and detected context type. */
-async function countNonBlackPixels(frame: any): Promise<{ count: number; type: string }> {
-    return frame.locator('body').evaluate((body: HTMLElement) => {
+async function pumpAudioFrames(page: Page, numFrames: number, shape: AudioShape = 'normal', startFrame = 0) {
+    const frames = Array.from({ length: numFrames }, (_, f) => audioFrame(shape, sineSignal(startFrame + f)));
+    await postAudioFrames(page, frames);
+}
+
+async function pumpSilence(page: Page, numFrames: number, shape: AudioShape = 'normal') {
+    await postAudioFrames(
+        page,
+        Array.from({ length: numFrames }, () => audioFrame(shape, silenceSignal(shape))),
+    );
+}
+
+async function pumpLoud(page: Page, numFrames: number, shape: AudioShape = 'normal') {
+    await postAudioFrames(
+        page,
+        Array.from({ length: numFrames }, (_, f) => audioFrame(shape, loudSignal(f))),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors. Every page records uncaught errors (pageerror) and console.error from creation on;
+// tests fail on anything not listed here. The sandbox iframe's errors reach these events too
+// (checked: thrown, rejected, reportError() and console.error inside sandbox.html all arrive).
+// ---------------------------------------------------------------------------------------------
+
+/** Known app bugs, allowed so the suite stays strict about everything else. One entry per bug,
+ *  as narrow as possible, with the issue it is tracked in. */
+const KNOWN_APP_ERRORS: { pattern: RegExp; bug: string }[] = [];
+
+function collectErrors(page: Page): string[] {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    page.on('console', (msg) => {
+        if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+    });
+    return errors;
+}
+
+function unexpectedErrors(errors: string[], allowed: RegExp[] = []): string[] {
+    const patterns = [...KNOWN_APP_ERRORS.map((k) => k.pattern), ...allowed];
+    return errors.filter((e) => !patterns.some((p) => p.test(e)));
+}
+
+function expectNoUnexpectedErrors(errors: string[], allowed: RegExp[] = []) {
+    const unexpected = unexpectedErrors(errors, allowed);
+    expect(unexpected, `unexpected page/console errors:\n${unexpected.join('\n')}`).toEqual([]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pages and scenes
+// ---------------------------------------------------------------------------------------------
+
+type AnimationPage = { page: Page; frame: FrameLocator; errors: string[] };
+
+/** Open animationWindow.html and wait until the sandbox has built its settings UI and initial scene.
+ *  animationWindow/main.js posts animation-ready itself on load, as in production. */
+async function openAnimationPage(ctx: BrowserContext = context, id: string = extensionId): Promise<AnimationPage> {
+    const page = await ctx.newPage();
+    const errors = collectErrors(page);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${id}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await frame.locator('canvas').first().waitFor({ state: 'attached' });
+    return { page, frame, errors };
+}
+
+/** Switch scene and wait until the new scene's canvas exists. Every canvas present before the
+ *  switch is tagged, so a leaked one stays recognisable.
+ *  Without `sceneSettings` the scene is picked in the settings UI's "Select Scene" dropdown, as a
+ *  user does: the UI then sends the scene's full default settings (sceneRegistry). A bare set-scene
+ *  message with `{}` settings is not what production sends, and leaves WebGL scenes that set their
+ *  uniforms in updateSettings() drawing black. */
+async function switchScene(page: Page, frame: FrameLocator, sceneName: string, sceneSettings?: object) {
+    await frame.locator('body').evaluate((body) => {
+        for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+    });
+    if (sceneSettings === undefined) {
+        const picked = await frame.locator('body').evaluate((body, name) => {
+            const row = Array.from(body.querySelectorAll('.dg li.cr')).find(
+                (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+            );
+            const select = row?.querySelector('select');
+            if (!select) return false;
+            select.value = name;
+            select.dispatchEvent(new Event('change'));
+            return select.value === name;
+        }, sceneName);
+        if (!picked) throw new Error(`${sceneName} is not in the settings UI's scene dropdown`);
+    } else {
+        await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings });
+    }
+    await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
+}
+
+/** The sandbox iframe's Frame, for evaluating code in the document that hosts the render loop. */
+function getSandboxFrame(page: Page): Frame {
+    const sandbox = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
+    if (!sandbox) throw new Error('sandbox frame not found');
+    return sandbox;
+}
+
+/** Force preserveDrawingBuffer on every WebGL context, so a test can read back what a WebGL scene
+ *  drew after the frame was composited (otherwise readPixels returns a cleared buffer). Runs in every
+ *  frame of the context, including the sandboxed iframe (checked). A scene that never clears its
+ *  buffer would look smeared with this, which no test asserts on. */
+function forcePreserveDrawingBuffer() {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: unknown) {
+        if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+            attrs = { ...((attrs as object) ?? {}), preserveDrawingBuffer: true };
+        }
+        return (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+    } as typeof original;
+}
+
+type CanvasReadout = {
+    canvases: number;
+    type: 'none' | '2d' | 'webgl' | 'webgl2';
+    nonBlack: number;
+    samples: number;
+    /** Mean of R+G+B over the samples (0-765) */
+    brightness: number;
+    contextLost: boolean;
+    glError: number;
+    preserveDrawingBuffer: boolean | null;
+};
+
+/** Read back the scene canvas (the fixed, full-window one) and count non-black samples on a ~200x200
+ *  grid. 2D via getImageData, WebGL via readPixels (needs forcePreserveDrawingBuffer). */
+async function readCanvas(frame: FrameLocator): Promise<CanvasReadout> {
+    return frame.locator('body').evaluate((body: HTMLElement): CanvasReadout => {
         const canvases = Array.from(body.querySelectorAll('canvas'));
         const canvas =
             canvases.find((c) => c.style.position === 'fixed' && c.width > 100 && c.height > 100) || canvases[0];
-        if (!canvas) return { count: -1, type: 'none' };
+        const result: CanvasReadout = {
+            canvases: canvases.length,
+            type: 'none',
+            nonBlack: 0,
+            samples: 0,
+            brightness: 0,
+            contextLost: false,
+            glError: 0,
+            preserveDrawingBuffer: null,
+        };
+        if (!canvas) return result;
 
-        // Step size: sample ~40000 pixels spread across the canvas
-        const stepX = Math.max(1, Math.floor(canvas.width / 200));
-        const stepY = Math.max(1, Math.floor(canvas.height / 200));
-        let nonBlack = 0;
-
-        // Try 2D context first
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-            for (let y = 0; y < canvas.height; y += stepY) {
-                for (let x = 0; x < canvas.width; x += stepX) {
-                    const d = ctx.getImageData(x, y, 1, 1).data;
-                    if (d[0] + d[1] + d[2] > 10) nonBlack++;
+        const count = (pixels: Uint8ClampedArray | Uint8Array, width: number, height: number) => {
+            const stepX = Math.max(1, Math.floor(width / 200));
+            const stepY = Math.max(1, Math.floor(height / 200));
+            for (let y = 0; y < height; y += stepY) {
+                for (let x = 0; x < width; x += stepX) {
+                    const o = (y * width + x) * 4;
+                    const sum = pixels[o] + pixels[o + 1] + pixels[o + 2];
+                    result.samples++;
+                    result.brightness += sum;
+                    if (sum > 10) result.nonBlack++;
                 }
             }
-            return { count: nonBlack, type: '2d' };
-        }
+            result.brightness /= result.samples;
+        };
 
-        // Try WebGL
-        const gl = (canvas.getContext('webgl') || canvas.getContext('webgl2')) as WebGLRenderingContext | null;
-        if (gl) {
-            const px = new Uint8Array(4);
-            for (let y = 0; y < canvas.height; y += stepY) {
-                for (let x = 0; x < canvas.width; x += stepX) {
-                    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
-                    if (px[0] + px[1] + px[2] > 10) nonBlack++;
-                }
-            }
-            return { count: nonBlack, type: 'webgl' };
+        // A canvas has one context type; asking for another returns null without creating one.
+        const ctx2d = canvas.getContext('2d');
+        if (ctx2d) {
+            result.type = '2d';
+            count(ctx2d.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
+            return result;
         }
+        const gl2 = canvas.getContext('webgl2');
+        const gl = (gl2 ?? canvas.getContext('webgl')) as WebGLRenderingContext | null;
+        if (!gl) return result;
+        result.type = gl2 ? 'webgl2' : 'webgl';
+        result.contextLost = gl.isContextLost();
+        result.glError = gl.getError();
+        result.preserveDrawingBuffer = gl.getContextAttributes()?.preserveDrawingBuffer ?? null;
+        const width = gl.drawingBufferWidth;
+        const height = gl.drawingBufferHeight;
+        const pixels = new Uint8Array(width * height * 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        count(pixels, width, height);
+        return result;
+    });
+}
 
-        return { count: -1, type: 'none' };
+/** Tag the current scene canvas, so a later check can tell whether the scene was replaced. */
+async function markCurrentCanvas(frame: FrameLocator) {
+    await frame
+        .locator('canvas')
+        .first()
+        .evaluate((c: HTMLCanvasElement) => {
+            c.dataset.testMarker = '1';
+        });
+}
+
+async function selectedSceneInUi(frame: FrameLocator): Promise<string | null> {
+    return frame.locator('body').evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
+            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+        );
+        return (row?.querySelector('select') as HTMLSelectElement | null)?.value ?? null;
     });
 }
 
 let context: BrowserContext;
 let extensionId: string;
+
+async function getServiceWorker(ctx: BrowserContext = context): Promise<Worker> {
+    return ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
+}
 
 test.beforeAll(async () => {
     context = await chromium.launchPersistentContext('', {
@@ -172,11 +331,9 @@ test.beforeAll(async () => {
             '--disable-default-apps',
         ],
     });
+    await context.addInitScript(forcePreserveDrawingBuffer);
 
-    let serviceWorker = context.serviceWorkers()[0];
-    if (!serviceWorker) {
-        serviceWorker = await context.waitForEvent('serviceworker');
-    }
+    const serviceWorker = await getServiceWorker();
     extensionId = serviceWorker.url().split('/')[2];
 
     fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
@@ -186,436 +343,212 @@ test.afterAll(async () => {
     await context?.close();
 });
 
+test.afterEach(async () => {
+    // Picking a scene in the settings UI persists selectedScene; start every test from defaults.
+    await clearExtensionStorage();
+});
+
+/** Remove every extension setting from localStorage (shared by all extension pages). */
+async function clearExtensionStorage() {
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${extensionId}/options.html`);
+    await page.evaluate(() => {
+        for (const key of Object.keys(localStorage)) {
+            if (key.startsWith('audio-visualizer-settings-')) localStorage.removeItem(key);
+        }
+    });
+    await page.close();
+}
+
+/** Write extension settings before an animation window opens. Uses the options page (same origin,
+ *  shares localStorage) because an animation window would start reading and rewriting settings. */
+async function seedLocalStorage(entries: Record<string, string>) {
+    const seed = await context.newPage();
+    await seed.goto(`chrome-extension://${extensionId}/options.html`);
+    await seed.evaluate((e) => {
+        for (const [key, value] of Object.entries(e)) localStorage.setItem(`audio-visualizer-settings-${key}`, value);
+    }, entries);
+    await seed.close();
+}
+
 test('extension loads and service worker is active', async () => {
     expect(extensionId).toBeTruthy();
     expect(extensionId).toMatch(/^[a-z]{32}$/);
 });
 
 test('animation window opens with sandbox iframe and dat.gui', async () => {
-    const page = await context.newPage();
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const iframe = page.locator('#theFrame');
-    await expect(iframe).toBeVisible();
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    // Trigger settings UI
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    // Verify dat.gui loaded (it creates elements with class 'dg')
-    const guiCount = await frame.locator('.dg').count();
-    expect(guiCount).toBeGreaterThan(0);
+    await expect(page.locator('#theFrame')).toBeVisible();
+    expect(await frame.locator('.dg.main').count()).toBe(1);
+    expect(await frame.locator('canvas').count()).toBe(1);
+    expectNoUnexpectedErrors(errors);
 
     await page.close();
 });
 
-test('cycle through all scenes with synthetic audio and capture', async () => {
-    let page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+// Smallest share of non-black samples a scene must draw after a second of audio. The sparsest
+// scene (WormScene) draws ~2%; a blank or crashed scene draws 0.
+const MIN_NON_BLACK_FRACTION = 0.005;
 
-    let frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
+test('every scene builds one canvas, draws, and logs no errors', async () => {
+    let { page, frame, errors } = await openAnimationPage();
 
-    // Initialize settings UI
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const results: { scene: string; canvasCount: number; hasContent: boolean; crashed?: boolean }[] = [];
+    const failures: string[] = [];
+    const drawn: string[] = [];
 
     for (const sceneName of SCENES) {
+        const shape = audioShapeFor(sceneName);
+        const errorsBefore = errors.length;
+        const problems: string[] = [];
         try {
             await withTimeout(async () => {
-                // Switch scene
-                await postToSandbox(page, {
-                    target: 'animation',
-                    action: 'set-scene',
-                    sceneName,
-                    sceneSettings: {},
-                });
-                await page.waitForTimeout(getSceneBuildDelay(sceneName)); // scene build time
+                await switchScene(page, frame, sceneName);
+                await pumpAudioFrames(page, 60, shape);
+                const r = await readCanvas(frame);
+                if (r.canvases !== 1) problems.push(`${r.canvases} canvases (expected 1)`);
+                if (r.type === 'none') problems.push('canvas has no rendering context');
+                if (r.contextLost) problems.push('WebGL context lost');
+                if (r.glError !== 0) problems.push(`gl.getError() = ${r.glError}`);
+                if (r.type.startsWith('webgl') && r.preserveDrawingBuffer !== true) {
+                    problems.push('test setup: preserveDrawingBuffer was not forced, WebGL readback is blind');
+                }
+                if (r.nonBlack < r.samples * MIN_NON_BLACK_FRACTION)
+                    problems.push(`blank (${r.nonBlack}/${r.samples} non-black)`);
+                drawn.push(`${sceneName}: ${r.type} ${r.nonBlack}/${r.samples}`);
 
-                // Pump 20 frames of audio to verify scene handles audio without crashing
-                await pumpAudioFrames(page, 20);
-                await page.waitForTimeout(50);
-
-                // Check canvas exists
-                const canvasCount = await frame.locator('canvas').count();
-                expect(canvasCount).toBeGreaterThanOrEqual(1);
-
-                // Verify canvas has proper dimensions and WebGL context is healthy
-                const canvasInfo = await frame
-                    .locator('canvas')
-                    .first()
-                    .evaluate((canvas: HTMLCanvasElement) => {
-                        const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
-                        let contextOk = false;
-                        let glError: number | null = null;
-                        if (gl) {
-                            const glCtx = gl as WebGLRenderingContext;
-                            contextOk = !glCtx.isContextLost();
-                            glError = glCtx.getError();
-                            if (glError === 0) glError = null; // NO_ERROR
-                        }
-                        return {
-                            width: canvas.width,
-                            height: canvas.height,
-                            hasWebGL: !!gl,
-                            contextOk,
-                            glError,
-                        };
-                    });
-
-                // Take a full page screenshot
-                await page.screenshot({
-                    path: path.join(SCREENSHOTS_DIR, `${sceneName}.png`),
-                    fullPage: true,
-                });
-
-                results.push({
-                    scene: sceneName,
-                    canvasCount,
-                    hasContent: canvasInfo.contextOk,
-                });
+                await page.screenshot({ path: path.join(SCREENSHOTS_DIR, `${sceneName}.png`) });
             }, PER_SCENE_TIMEOUT);
-        } catch (_err: any) {
-            results.push({ scene: sceneName, canvasCount: 0, hasContent: false, crashed: true });
-
-            // Recover: close broken page, open fresh one
-            try {
-                await page.close();
-            } catch {
-                /* already closed */
-            }
-            page = await context.newPage();
-            await page.setViewportSize({ width: 1600, height: 900 });
-            await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-            frame = page.frameLocator('#theFrame');
-            await frame.locator('body').waitFor({ state: 'attached' });
-            await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-            await page.waitForTimeout(1000);
+        } catch (err) {
+            problems.push((err as Error).message);
+            // Recover: close the broken page, open a fresh one, carry on with the next scene
+            await page.close().catch(() => {});
+            ({ page, frame, errors } = await openAnimationPage());
         }
+        const sceneErrors = unexpectedErrors(errors.slice(errorsBefore));
+        if (sceneErrors.length > 0) problems.push(`errors: ${sceneErrors.join(' | ')}`);
+        if (problems.length > 0) failures.push(`${sceneName}: ${problems.join('; ')}`);
     }
-    const rendered = results.filter((r) => r.hasContent);
-    const crashed = results.filter((r) => r.crashed);
-    const blank = results.filter((r) => !r.hasContent && !r.crashed);
-    if (crashed.length > 0) {
-        console.log(`Crashed scenes: ${crashed.map((r) => r.scene).join(', ')}`);
-    }
-    if (blank.length > 0) {
-        console.log(`Blank scenes: ${blank.map((r) => r.scene).join(', ')}`);
-    }
+    console.log(`Non-black samples per scene:\n  ${drawn.join('\n  ')}`);
 
-    // At least some scenes should have rendered content
-    expect(rendered.length).toBeGreaterThan(0);
-
+    expect(failures, `Scenes that failed:\n  ${failures.join('\n  ')}`).toEqual([]);
     await page.close();
 });
 
-test('scene settings propagate without errors', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+test('scene settings propagate to the running scene', async () => {
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    // Track errors during settings changes
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Set ChromaWave with default settings
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'ChromaWave',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
+    // Full settings objects, as the settings UI sends them (settingsManager.setSceneSettings)
+    await switchScene(page, frame, sceneNames.ChromaWave);
     await pumpAudioFrames(page, 30);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
 
-    // Canvas should exist after scene build
-    const canvasBefore = await frame.locator('canvas').count();
-    expect(canvasBefore).toBeGreaterThanOrEqual(1);
-
-    // Apply modified settings — verify no crash or error
+    // ChromaWave multiplies its colour by `intensity`: 0 must turn the canvas black
     await postToSandbox(page, {
         target: 'animation',
         action: 'set-scene-settings',
-        sceneSettings: {
-            audioSensitivity: 5.0,
-            intensity: 2.0,
-            waveFrequency: 10.0,
-            patternStyle: 2,
-            distortionAmount: 3.0,
-        },
+        sceneSettings: { ...new ChromaWaveSetting(), intensity: 0 },
     });
-    await page.waitForTimeout(200);
-    await pumpAudioFrames(page, 30, 100);
+    await pumpAudioFrames(page, 30, 'normal', 30);
+    const dark = await readCanvas(frame);
+    expect(dark.type).toBe('webgl');
+    expect(dark.nonBlack).toBe(0);
 
-    // Canvas should still exist after settings change (no crash)
-    const canvasAfter = await frame.locator('canvas').count();
-    expect(canvasAfter).toBeGreaterThanOrEqual(1);
+    // ...and a different full settings object brings it back
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { ...new ChromaWaveSetting(), patternStyle: 2, distortionAmount: 3.0 },
+    });
+    await pumpAudioFrames(page, 30, 'normal', 60);
+    const lit = await readCanvas(frame);
+    expect(lit.nonBlack).toBeGreaterThan(0);
+    expect(lit.contextLost).toBe(false);
 
-    // Verify WebGL context is still valid (not lost)
-    const contextValid = await frame
-        .locator('canvas')
-        .first()
-        .evaluate((canvas: HTMLCanvasElement) => {
-            const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
-            if (!gl) return false;
-            return !(gl as WebGLRenderingContext).isContextLost();
-        });
-    expect(contextValid).toBe(true);
-
-    // No page-crashing errors during settings updates
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    await page.close();
-});
-
-test('no WebGL errors across all scenes', async () => {
-    let page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    let frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    // Collect console errors from the sandbox
-    const errors: string[] = [];
-    const crashed: string[] = [];
-
-    function attachErrorListeners(p: any) {
-        p.on('pageerror', (err: any) => errors.push(err.message));
-        p.on('console', (msg: any) => {
-            if (msg.type() === 'error') {
-                errors.push(msg.text());
-            }
-        });
-    }
-    attachErrorListeners(page);
-
-    for (const sceneName of WEBGL_SWEEP_SCENES) {
-        try {
-            await withTimeout(async () => {
-                await postToSandbox(page, {
-                    target: 'animation',
-                    action: 'set-scene',
-                    sceneName,
-                    sceneSettings: {},
-                });
-                await page.waitForTimeout(getSceneBuildDelay(sceneName));
-                await pumpAudioFrames(page, 5);
-
-                // Check for WebGL errors inside the sandbox
-                const glError = await frame
-                    .locator('canvas')
-                    .first()
-                    .evaluate((canvas: HTMLCanvasElement) => {
-                        const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
-                        if (!gl) return null;
-                        const err = (gl as WebGLRenderingContext).getError();
-                        return err !== 0 ? err : null; // 0 = NO_ERROR
-                    })
-                    .catch(() => null);
-
-                if (glError) {
-                    errors.push(`WebGL error in ${sceneName}: ${glError}`);
-                }
-            }, PER_SCENE_TIMEOUT);
-        } catch (_err: any) {
-            crashed.push(sceneName);
-
-            // Recover: close broken page, open fresh one
-            try {
-                await page.close();
-            } catch {
-                /* already closed */
-            }
-            page = await context.newPage();
-            await page.setViewportSize({ width: 1600, height: 900 });
-            await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-            frame = page.frameLocator('#theFrame');
-            await frame.locator('body').waitFor({ state: 'attached' });
-            await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-            await page.waitForTimeout(1000);
-            attachErrorListeners(page);
-        }
-    }
-    if (errors.length > 0) {
-        console.log(`WebGL-related test errors: ${errors.join(' | ')}`);
-    }
-    if (crashed.length > 0) {
-        console.log(`Scenes that crashed during WebGL sweep: ${crashed.join(', ')}`);
-    }
-    // WebGL compilation/runtime errors indicate broken scenes
-    const criticalErrors = errors.filter((e) => e.includes('shader') || e.includes('WebGL') || e.includes('GL_'));
-    expect(criticalErrors).toHaveLength(0);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('scenes visually react to audio input', async () => {
-    // Scenes with known strong audio reactivity — produce obviously different
-    // pixel output between silence and loud audio
+    // Scenes that get clearly brighter with loud audio than with silence (20%+; the smallest margin
+    // measured is ChromaWave's ~55%). Excluded: AudioTerrain, HexagonPulse (draw a lot even in silence).
     const REACTIVE_SCENES = [
-        // 2D Canvas — getImageData reliable on any renderer
-        // Selected: scenes that draw almost nothing in silence but produce
-        // clearly visible colored output with loud audio.
-        // Excluded: AudioTerrain, HexagonPulse — these render visible
-        // content even in silence (time-based animation or static grid).
-        'RoundSpectrum', // circular bar spectrum: bars = audio values
-        'ParticleCircle', // particle sizes from frequency bins
-        'SeventiesScene', // expanding circles driven by volume
-        'OrbitalRing', // dot radius and brightness from audio
-        // WebGL — readPixels may return zeros on SwiftShader
-        'SynthBars', // shader bar graph
-        'CircleBurst', // spoke lengths from spectrum
-        'ChromaWave', // heavy audio-driven distortion
+        sceneNames.RoundSpectrum,
+        sceneNames.ParticleCircle,
+        sceneNames.SeventiesScene,
+        sceneNames.OrbitalRing,
+        sceneNames.SynthBars,
+        sceneNames.CircleBurst,
+        sceneNames.ChromaWave,
     ];
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const results: { scene: string; type: string; silencePixels: number; loudPixels: number; reacted: boolean }[] = [];
-
+    const results: string[] = [];
+    const notReacting: string[] = [];
     for (const sceneName of REACTIVE_SCENES) {
-        // Set scene — pass empty sceneSettings so the scene keeps its defaults
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'set-scene',
-            sceneName,
-            sceneSettings: {},
-        });
-        await page.waitForTimeout(600);
+        await switchScene(page, frame, sceneName);
 
-        // Phase 1: pump silence, then count non-black pixels
         await pumpSilence(page, 40);
-        const afterSilence = await countNonBlackPixels(frame);
-
-        // Phase 2: pump loud audio, then count non-black pixels
+        const afterSilence = await readCanvas(frame);
         await pumpLoud(page, 40);
-        const afterLoud = await countNonBlackPixels(frame);
+        const afterLoud = await readCanvas(frame);
 
-        // Scene reacted if loud audio produced more colored pixels than silence
-        const reacted = afterLoud.count > afterSilence.count;
-
-        results.push({
-            scene: sceneName,
-            type: afterSilence.type,
-            silencePixels: afterSilence.count,
-            loudPixels: afterLoud.count,
-            reacted,
-        });
+        results.push(
+            `${sceneName} (${afterLoud.type}): non-black ${afterSilence.nonBlack} -> ${afterLoud.nonBlack}, brightness ${afterSilence.brightness.toFixed(1)} -> ${afterLoud.brightness.toFixed(1)}`,
+        );
+        if (!(afterLoud.brightness > afterSilence.brightness * 1.2 + 1)) notReacting.push(sceneName);
     }
-    const skippedGl = results.filter((r) => !r.reacted && r.type === 'webgl');
-    const failed2d = results.filter((r) => !r.reacted && r.type === '2d');
+    console.log(`Non-black samples, silence vs loud:\n  ${results.join('\n  ')}`);
 
-    if (skippedGl.length > 0) {
-        console.log(`WebGL scenes without visible audio reaction: ${skippedGl.map((r) => r.scene).join(', ')}`);
-    }
-    if (failed2d.length > 0) {
-        console.log(`2D scenes without visible audio reaction: ${failed2d.map((r) => r.scene).join(', ')}`);
-    }
-
-    // All 2D Canvas scenes must show audio reactivity
-    expect(failed2d).toHaveLength(0);
+    expect(notReacting, `Scenes that did not react to audio:\n  ${results.join('\n  ')}`).toEqual([]);
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('audio data flows through chrome.runtime relay to sandbox', async () => {
-    // This test verifies the real message relay in animationWindow/main.js:
-    //   chrome.runtime.onMessage → iframe.contentWindow.postMessage
-    // We send messages from the service worker (simulating offscreen document)
-    // so they arrive at the animation window's chrome.runtime.onMessage listener,
-    // which relays them to the sandbox iframe via postMessage.
+    // The real relay in animationWindow/main.js: chrome.runtime.onMessage → iframe.postMessage.
+    // Messages come from the service worker, as the offscreen document sends them.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-    await page.waitForTimeout(1000);
-
-    // Get the service worker to send messages FROM (simulates offscreen document)
-    let sw = context.serviceWorkers()[0];
-    if (!sw) {
-        sw = await context.waitForEvent('serviceworker');
+    async function sendFramesViaRuntime(frames: AudioData[]) {
+        await sw.evaluate(async (batch: AudioData[]) => {
+            for (const audioData of batch) {
+                await chrome.runtime.sendMessage({
+                    target: 'animation',
+                    action: 'update-audio-data',
+                    audioData: { ...audioData, timestamp: Date.now() },
+                });
+                await new Promise((resolve) => setTimeout(resolve, 16));
+            }
+        }, frames);
     }
 
-    // Helper: send a message via the service worker (like the offscreen doc would)
-    async function sendViaRuntime(msg: object) {
-        await sw.evaluate((m: any) => chrome.runtime.sendMessage(m), msg);
-    }
-
-    // Set up a scene via the runtime relay
-    await sendViaRuntime({
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
-
-    // Pump silence through the relay to establish baseline
-    for (let f = 0; f < 30; f++) {
-        await sendViaRuntime({
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({
             target: 'animation',
-            action: 'update-audio-data',
-            audioData: createStereoAudioData(new Array(256).fill(0), Date.now()),
-        });
-        await page.waitForTimeout(16);
-    }
-    const afterSilence = await countNonBlackPixels(frame);
+            action: 'set-scene',
+            sceneName: 'RoundSpectrum',
+            sceneSettings: {},
+        }),
+    );
+    await expect.poll(async () => (await readCanvas(frame)).type).toBe('2d');
 
-    // Pump loud audio through the relay
-    for (let f = 0; f < 30; f++) {
-        const loud: number[] = [];
-        for (let i = 0; i < 256; i++) {
-            loud.push(Math.round(200 + 55 * Math.sin((i / 256) * Math.PI * 4 + f * 0.1)));
-        }
-        await sendViaRuntime({
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: createStereoAudioData(loud, Date.now()),
-        });
-        await page.waitForTimeout(16);
-    }
-    const afterLoud = await countNonBlackPixels(frame);
+    await sendFramesViaRuntime(Array.from({ length: 30 }, () => audioFrame('normal', silenceSignal('normal'))));
+    const afterSilence = await readCanvas(frame);
+    await sendFramesViaRuntime(Array.from({ length: 30 }, (_, f) => audioFrame('normal', loudSignal(f))));
+    const afterLoud = await readCanvas(frame);
 
-    // The scene must have received audio through the chrome.runtime relay
-    // and produced more visible pixels with loud audio than silence
-    expect(afterLoud.count).toBeGreaterThan(afterSilence.count);
+    // The scene received audio through the relay: it draws more with loud audio than silence
+    expect(afterLoud.nonBlack).toBeGreaterThan(afterSilence.nonBlack);
 
-    // Verify the reverse relay: sandbox → window.postMessage → chrome.runtime
-    // When sandbox sets a scene, it sends a startStream message via postMessage.
-    // animationWindow/main.js relays it to chrome.runtime.sendMessage, which
-    // the service worker can observe.
-    // Start listening BEFORE triggering (don't await yet)
+    // Reverse relay: sandbox → window.postMessage → animationWindow/main.js → chrome.runtime.
+    // Setting a scene makes the sandbox send start-stream to the offscreen document.
     const reverseRelayPromise = sw.evaluate(() => {
         return new Promise<boolean>((resolve) => {
             const timeout = setTimeout(() => resolve(false), 5000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
+            chrome.runtime.onMessage.addListener(function listener(msg: { target?: string; action?: string }) {
                 if (msg.target === 'offscreen' && msg.action === 'start-stream') {
                     clearTimeout(timeout);
                     chrome.runtime.onMessage.removeListener(listener);
@@ -624,173 +557,47 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
             });
         });
     });
-
-    // Trigger the reverse relay by setting a new scene via direct postMessage
-    // (sandbox will respond by sending startStream back through the relay)
     await postToSandbox(page, {
         target: 'animation',
         action: 'set-scene',
         sceneName: 'ParticleCircle',
         sceneSettings: {},
     });
+    expect(await reverseRelayPromise).toBe(true);
 
-    const relayResult = await reverseRelayPromise;
-    expect(relayResult).toBe(true);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
-test('butterchurn stereo audio path builds and processes without errors', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    // Initialize settings UI
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    // Track errors during the entire test
-    const pageErrors: string[] = [];
-    const consoleErrors: string[] = [];
-    page.on('pageerror', (err) => pageErrors.push(err.message));
-    page.on('console', (msg) => {
-        if (msg.type() === 'error') {
-            consoleErrors.push(msg.text());
-        }
-    });
+test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
+    const { page, frame, errors } = await openAnimationPage();
 
     await withTimeout(async () => {
-        // Switch to the Butterchurn scene
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'set-scene',
-            sceneName: 'Butterchurn',
-            sceneSettings: {},
-        });
-        await page.waitForTimeout(1000); // Butterchurn needs extra build time for WebGL + presets
+        await switchScene(page, frame, sceneNames.Butterchurn);
+        expect(await frame.locator('canvas').count()).toBe(1);
 
-        // Verify canvas was created
-        const canvasCount = await frame.locator('canvas').count();
-        expect(canvasCount).toBeGreaterThanOrEqual(1);
+        // Production-shaped stereo DTOs (1024 bins, distinct L/R)
+        await pumpAudioFrames(page, 30, 'butterchurn');
+        const first = await readCanvas(frame);
+        expect(first.type).toBe('webgl2');
+        expect(first.contextLost).toBe(false);
+        expect(first.glError).toBe(0);
+        expect(first.preserveDrawingBuffer).toBe(true);
+        expect(first.nonBlack).toBeGreaterThan(0);
 
-        // Generate stereo audio data (1024 bins, 0-255) with distinct L/R channels
-        function generateStereoAudioData(frameNum: number): {
-            timeByteArray: number[];
-            timeByteArrayLeft: number[];
-            timeByteArrayRight: number[];
-        } {
-            const mono: number[] = [];
-            const left: number[] = [];
-            const right: number[] = [];
-            const t = frameNum * 0.05;
-            for (let i = 0; i < 1024; i++) {
-                const base = 128 + 60 * Math.sin((i / 1024) * Math.PI * 4 + t);
-                mono.push(Math.max(0, Math.min(255, Math.round(base))));
-                // Left channel: lower frequency emphasis
-                const lVal = 128 + 80 * Math.sin((i / 1024) * Math.PI * 2 + t);
-                left.push(Math.max(0, Math.min(255, Math.round(lVal))));
-                // Right channel: higher frequency emphasis
-                const rVal = 128 + 80 * Math.sin((i / 1024) * Math.PI * 8 + t * 1.3);
-                right.push(Math.max(0, Math.min(255, Math.round(rVal))));
-            }
-            return { timeByteArray: mono, timeByteArrayLeft: left, timeByteArrayRight: right };
-        }
+        // Sustained stereo audio
+        await pumpAudioFrames(page, 30, 'butterchurn', 30);
+        const second = await readCanvas(frame);
+        expect(second.canvases).toBe(1);
+        expect(second.contextLost).toBe(false);
+        expect(second.nonBlack).toBeGreaterThan(0);
 
-        // Pump 30 frames of stereo audio data
-        for (let f = 0; f < 30; f++) {
-            const stereoData = generateStereoAudioData(f);
-            await postToSandbox(page, {
-                target: 'animation',
-                action: 'update-audio-data',
-                audioData: {
-                    timeByteArray: stereoData.timeByteArray,
-                    timeByteArrayLeft: stereoData.timeByteArrayLeft,
-                    timeByteArrayRight: stereoData.timeByteArrayRight,
-                    timestamp: Date.now(),
-                },
-            });
-            await page.waitForTimeout(16); // ~60fps pacing
-        }
-
-        // Verify canvas still exists after pumping audio
-        const canvasAfter = await frame.locator('canvas').count();
-        expect(canvasAfter).toBeGreaterThanOrEqual(1);
-
-        // Verify the WebGL context is healthy (not lost)
-        const contextInfo = await frame
-            .locator('canvas')
-            .first()
-            .evaluate((canvas: HTMLCanvasElement) => {
-                const gl = (canvas.getContext('webgl') || canvas.getContext('webgl2')) as WebGLRenderingContext | null;
-                if (!gl) return { hasWebGL: false, contextLost: false, glError: null };
-                return {
-                    hasWebGL: true,
-                    contextLost: gl.isContextLost(),
-                    glError: gl.getError() !== 0 ? gl.getError() : null,
-                };
-            });
-        expect(contextInfo.hasWebGL).toBe(true);
-        expect(contextInfo.contextLost).toBe(false);
-
-        // Pump another 30 frames to ensure sustained stereo audio does not cause issues
-        for (let f = 30; f < 60; f++) {
-            const stereoData = generateStereoAudioData(f);
-            await postToSandbox(page, {
-                target: 'animation',
-                action: 'update-audio-data',
-                audioData: {
-                    timeByteArray: stereoData.timeByteArray,
-                    timeByteArrayLeft: stereoData.timeByteArrayLeft,
-                    timeByteArrayRight: stereoData.timeByteArrayRight,
-                    timestamp: Date.now(),
-                },
-            });
-            await page.waitForTimeout(16);
-        }
-
-        // Final check: canvas still present and WebGL context still healthy
-        const finalCanvasCount = await frame.locator('canvas').count();
-        expect(finalCanvasCount).toBeGreaterThanOrEqual(1);
-
-        const finalContextInfo = await frame
-            .locator('canvas')
-            .first()
-            .evaluate((canvas: HTMLCanvasElement) => {
-                const gl = (canvas.getContext('webgl') || canvas.getContext('webgl2')) as WebGLRenderingContext | null;
-                if (!gl) return { contextLost: true };
-                return { contextLost: gl.isContextLost() };
-            });
-        expect(finalContextInfo.contextLost).toBe(false);
-
-        // Take a screenshot for visual inspection
-        await page.screenshot({
-            path: path.join(SCREENSHOTS_DIR, 'Butterchurn_stereo.png'),
-            fullPage: true,
-        });
+        await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'Butterchurn_stereo.png') });
     }, PER_SCENE_TIMEOUT);
 
-    // Check for critical JS errors during stereo audio processing
-    const criticalPageErrors = pageErrors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    const criticalConsoleErrors = consoleErrors.filter(
-        (e) => e.includes('shader') || e.includes('WebGL') || e.includes('GL_'),
-    );
-    if (pageErrors.length > 0) if (consoleErrors.length > 0) expect(criticalPageErrors).toHaveLength(0);
-    expect(criticalConsoleErrors).toHaveLength(0);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
-
-/** The sandbox iframe's Frame, for evaluating code in the document that hosts the render loop. */
-function getSandboxFrame(page: Page): Frame {
-    const sandbox = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
-    if (!sandbox) throw new Error('sandbox frame not found');
-    return sandbox;
-}
 
 /** Count requestAnimationFrame calls in the sandbox. The render loop re-arms itself via rAF every
  *  frame (nothing else there calls the global rAF), so a counter that stops advancing means the
@@ -811,10 +618,15 @@ async function installRafCounter(sandbox: Frame) {
 /** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames.
  *  Assert > 0, not a frame rate: a dead loop gives exactly 0, while Butterchurn on GPU-less CI
  *  (SwiftShader) can manage as few as 5 frames in a 20-frame pump window. */
-async function renderFramesWhilePumping(page: Page, sandbox: Frame, numFrames: number): Promise<number> {
+async function renderFramesWhilePumping(
+    page: Page,
+    sandbox: Frame,
+    numFrames: number,
+    shape: AudioShape = 'normal',
+): Promise<number> {
     const getCount = () => sandbox.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
     const before = await getCount();
-    await pumpLoud(page, numFrames);
+    await pumpLoud(page, numFrames, shape);
     return (await getCount()) - before;
 }
 
@@ -822,111 +634,48 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
     // Regression test for issue #15: after a switch to Butterchurn, normal-format audio DTOs
     // (timeByteArray only, no Left/Right) still in flight reached Butterchurn, its render() threw
     // inside Uint8Array.set, and the uncaught throw killed the sandbox render loop for good.
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
+    const { page, frame, errors } = await openAnimationPage();
     const sandbox = getSandboxFrame(page);
     await installRafCounter(sandbox);
 
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-    page.on('console', (msg) => {
-        if (msg.type() === 'error') errors.push(msg.text());
-    });
-
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'Butterchurn',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(getSceneBuildDelay('Butterchurn'));
+    await switchScene(page, frame, sceneNames.Butterchurn);
 
     // Butterchurn really built: its canvas holds a WebGL context (getContext('2d') is then null).
     // Otherwise SceneManager drops the scene and the mono data below would never reach it.
-    const butterchurnBuilt = await frame
-        .locator('canvas')
-        .first()
-        .evaluate((canvas: HTMLCanvasElement) => canvas.getContext('2d') === null);
-    expect(butterchurnBuilt).toBe(true);
+    expect((await readCanvas(frame)).type).toBe('webgl2');
 
     // Baseline: the loop runs on Butterchurn with stereo data
-    const framesWithStereo = await renderFramesWhilePumping(page, sandbox, 20);
-    expect(framesWithStereo).toBeGreaterThan(0);
+    expect(await renderFramesWhilePumping(page, sandbox, 20, 'butterchurn')).toBeGreaterThan(0);
 
     // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
-    for (let f = 0; f < 30; f++) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: { timeByteArray: generateAudioData(f).timeByteArray, timestamp: Date.now() },
-        });
-        await page.waitForTimeout(16);
-    }
+    await pumpAudioFrames(page, 30, 'normal');
 
     // The render loop must still be running on Butterchurn
-    const framesAfterMono = await renderFramesWhilePumping(page, sandbox, 30);
-    expect(framesAfterMono).toBeGreaterThan(0);
+    expect(await renderFramesWhilePumping(page, sandbox, 30, 'butterchurn')).toBeGreaterThan(0);
 
     // Switching to a 2D scene afterwards must render (the issue's "blank screen")
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
-    const framesOnNextScene = await renderFramesWhilePumping(page, sandbox, 30);
-    expect(framesOnNextScene).toBeGreaterThan(0);
-    const pixels = await countNonBlackPixels(frame);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
+    const pixels = await readCanvas(frame);
     expect(pixels.type).toBe('2d');
-    expect(pixels.count).toBeGreaterThan(0);
+    expect(pixels.nonBlack).toBeGreaterThan(0);
 
     // Butterchurn must ignore the mono DTOs rather than throw on them
-    expect(errors.filter((e) => e.includes('Cannot convert undefined or null to object'))).toHaveLength(0);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('a scene that throws in render() does not kill the render loop', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
+    const { page, frame, errors } = await openAnimationPage();
     const sandbox = getSandboxFrame(page);
     await installRafCounter(sandbox);
+    const injected = /injected render failure/;
 
-    const injectedErrorLogs: string[] = [];
-    page.on('pageerror', (err) => {
-        if (err.message.includes('injected render failure')) injectedErrorLogs.push(err.message);
-    });
-    page.on('console', (msg) => {
-        if (msg.type() === 'error' && msg.text().includes('injected render failure')) {
-            injectedErrorLogs.push(msg.text());
-        }
-    });
-
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(0);
 
     // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
+    const throwingSince = Date.now();
     await sandbox.evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.__originalFillRect = proto.fillRect;
@@ -935,987 +684,345 @@ test('a scene that throws in render() does not kill the render loop', async () =
         };
     });
 
-    // The loop keeps running while the scene throws, and the error is not logged every frame
+    // The loop keeps running while the scene throws...
     const framesWhileThrowing = await renderFramesWhilePumping(page, sandbox, 60);
     expect(framesWhileThrowing).toBeGreaterThan(0);
-    expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
-    expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
 
     await sandbox.evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.fillRect = proto.__originalFillRect;
         delete proto.__originalFillRect;
     });
+    const throwingMs = Date.now() - throwingSince;
+
+    // ...and the repeated error is reported at most once per 5 s (sandbox/main.ts throttle), not
+    // every frame. Bounded by how long the scene really threw, so a slow run cannot fail it.
+    const reports = errors.filter((e) => injected.test(e));
+    expect(reports.length).toBeGreaterThanOrEqual(1);
+    expect(reports.length).toBeLessThanOrEqual(Math.floor(throwingMs / 5000) + 1);
 
     // A subsequent scene renders normally
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'OrbitalRing',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
+    await switchScene(page, frame, sceneNames.OrbitalRing);
     expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
-    const pixels = await countNonBlackPixels(frame);
+    const pixels = await readCanvas(frame);
     expect(pixels.type).toBe('2d');
-    expect(pixels.count).toBeGreaterThan(0);
+    expect(pixels.nonBlack).toBeGreaterThan(0);
 
+    expectNoUnexpectedErrors(errors, [injected]);
     await page.close();
 });
 
-test('dynamic FPS matching - sandbox measures and reports frame rate', async () => {
-    // The sandbox render loop measures actual requestAnimationFrame timing,
-    // calculates FPS from a rolling average (120 samples, updated every 2s),
-    // and emits SetFpsEvent via postMessage → animationWindow → chrome.runtime.
-    // The offscreen document uses this to match its audio capture rate to the render rate.
+type FpsReport = { fps: number; target: string; action: string; receivedAt: number };
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    let sw = context.serviceWorkers()[0];
-    if (!sw) sw = await context.waitForEvent('serviceworker');
-
-    // Set up FPS event collector in the service worker BEFORE initializing the sandbox.
-    // FPS events flow: sandbox → postMessage → animationWindow → chrome.runtime.sendMessage
-    // The collector waits for 3 reports (FPS_UPDATE_INTERVAL=2s, so ~6s) or times out at 12s.
-    const fpsCollectorPromise = sw.evaluate(() => {
-        return new Promise<Array<{ fps: number; target: string; action: string; receivedAt: number }>>((resolve) => {
-            const collected: Array<{ fps: number; target: string; action: string; receivedAt: number }> = [];
-            const timeout = setTimeout(() => resolve(collected), 12000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push({
-                        fps: msg.fps,
-                        target: msg.target,
-                        action: msg.action,
-                        receivedAt: Date.now(),
-                    });
-                    if (collected.length >= 3) {
+/** Collect `count` set-fps messages on the runtime bus (sandbox → animation window → runtime),
+ *  or whatever arrived when `timeoutMs` runs out. */
+function collectFpsReports(sw: Worker, count: number, timeoutMs: number): Promise<FpsReport[]> {
+    return sw.evaluate(
+        ({ count, timeoutMs }) =>
+            new Promise<FpsReport[]>((resolve) => {
+                const collected: FpsReport[] = [];
+                const finish = () => {
+                    chrome.runtime.onMessage.removeListener(listener);
+                    resolve(collected);
+                };
+                const timeout = setTimeout(finish, timeoutMs);
+                function listener(msg: { fps?: unknown; target: string; action: string }) {
+                    if (msg.action !== 'set-fps' || typeof msg.fps !== 'number') return;
+                    collected.push({ fps: msg.fps, target: msg.target, action: msg.action, receivedAt: Date.now() });
+                    if (collected.length >= count) {
                         clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
+                        finish();
                     }
                 }
+                chrome.runtime.onMessage.addListener(listener);
+            }),
+        { count, timeoutMs },
+    );
+}
+
+/** Record the wall-clock time of every render-loop frame in the sandbox (the loop calls rAF once
+ *  per frame), optionally burning `busyMs` of CPU in each frame to simulate a heavy scene. */
+async function recordFrameTimes(sandbox: Frame, busyMs = 0) {
+    await sandbox.evaluate((busy) => {
+        const w = window as unknown as { __frameTimes: number[]; __originalRaf?: typeof requestAnimationFrame };
+        w.__frameTimes = [];
+        w.__originalRaf ??= window.requestAnimationFrame.bind(window);
+        const original = w.__originalRaf;
+        window.requestAnimationFrame = (cb: FrameRequestCallback) =>
+            original((t) => {
+                w.__frameTimes.push(Date.now());
+                const start = performance.now();
+                while (performance.now() - start < busy) {
+                    // burn CPU
+                }
+                cb(t);
             });
-        });
-    });
+    }, busyMs);
+}
 
-    // Initialize sandbox — sets sandboxEventMessageHolder.source,
-    // which enables the render loop to emit FPS events via postMessage
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(300);
+/** Frame rate the sandbox really rendered at between two times (Date.now() on the same machine). */
+async function measuredFps(sandbox: Frame, from: number, to: number): Promise<number> {
+    const frames = await sandbox.evaluate(
+        ({ from, to }) =>
+            (window as unknown as { __frameTimes: number[] }).__frameTimes.filter((t) => t > from && t <= to).length,
+        { from, to },
+    );
+    return (frames * 1000) / (to - from);
+}
 
-    // Set a scene so the render loop has active work
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
+/** The sandbox clamps what it reports to 30-120 fps (sandbox/main.ts). */
+function expectReportedFpsToMatch(reported: number, measured: number) {
+    const expected = Math.max(30, Math.min(120, measured));
+    expect(
+        Math.abs(reported - expected),
+        `reported ${reported} fps, measured ${measured.toFixed(1)} fps (expected ~${expected.toFixed(1)})`,
+    ).toBeLessThanOrEqual(Math.max(5, expected * 0.2));
+}
 
-    // Wait for FPS reports to arrive at the service worker
-    const fpsReports = await fpsCollectorPromise;
-    for (const _r of fpsReports) {
-    }
+test('dynamic FPS matching - sandbox measures and reports frame rate', async () => {
+    // The sandbox measures its real rAF frame interval (rolling 120 frames), and every 2 s posts
+    // set-fps via animationWindow → chrome.runtime to the offscreen document, which matches its
+    // audio capture rate to it.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const sandbox = getSandboxFrame(page);
 
-    // --- 1. FPS reports are emitted ---
-    expect(fpsReports.length).toBeGreaterThanOrEqual(1);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
+    await recordFrameTimes(sandbox);
+    const reports = await collectFpsReports(sw, 3, 12_000);
+    expect(reports).toHaveLength(3);
 
-    // --- 2. Message format is correct ---
-    for (const report of fpsReports) {
+    for (const report of reports) {
         expect(report.target).toBe('offscreen');
-        expect(report.action).toBe('set-fps');
-        expect(typeof report.fps).toBe('number');
         expect(Number.isInteger(report.fps)).toBe(true);
     }
 
-    // --- 3. FPS values are within the clamped range (30-120) ---
-    for (const report of fpsReports) {
-        expect(report.fps).toBeGreaterThanOrEqual(30);
-        expect(report.fps).toBeLessThanOrEqual(120);
+    // Reports arrive every ~2 s (FPS_UPDATE_INTERVAL), not every frame
+    for (let i = 1; i < reports.length; i++) {
+        const interval = reports[i].receivedAt - reports[i - 1].receivedAt;
+        expect(interval).toBeGreaterThan(1000);
+        expect(interval).toBeLessThan(5000);
     }
 
-    // --- 4. FPS is stable across multiple reports ---
-    if (fpsReports.length >= 2) {
-        const fpsValues = fpsReports.map((r) => r.fps);
-        const min = Math.min(...fpsValues);
-        const max = Math.max(...fpsValues);
-        const spread = max - min;
-        // In a stable environment, FPS shouldn't swing wildly between reports
-        expect(spread).toBeLessThan(30);
-    }
+    // The reported rate is the rate the loop really ran at over the last interval
+    const last = reports[reports.length - 1];
+    const measured = await measuredFps(sandbox, reports[reports.length - 2].receivedAt, last.receivedAt);
+    expectReportedFpsToMatch(last.fps, measured);
 
-    // --- 5. FPS reports arrive at roughly the expected interval (~2s) ---
-    if (fpsReports.length >= 2) {
-        const intervals: number[] = [];
-        for (let i = 1; i < fpsReports.length; i++) {
-            intervals.push(fpsReports[i].receivedAt - fpsReports[i - 1].receivedAt);
-        }
-        // Each interval should be roughly 2 seconds (FPS_UPDATE_INTERVAL = 2000ms)
-        // Allow generous tolerance for CI environments (1-5 seconds)
-        for (const interval of intervals) {
-            expect(interval).toBeGreaterThan(1000);
-            expect(interval).toBeLessThan(5000);
-        }
-    }
-
-    // --- 6. Verify expected capture interval calculation ---
-    // The offscreen document uses: captureInterval = clamp(round(1000/fps), 8, 33)
-    const fps = fpsReports[0].fps;
-    const expectedInterval = Math.max(8, Math.min(33, Math.round(1000 / fps)));
-    // Verify the interval maps to the valid capture range
-    expect(expectedInterval).toBeGreaterThanOrEqual(8); // 120fps max
-    expect(expectedInterval).toBeLessThanOrEqual(33); // 30fps min
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('FPS reporting survives scene transitions', async () => {
-    // Switching scenes destroys and recreates canvases via clean() → build().
-    // The RAF render loop and FPS measurement must continue uninterrupted
-    // across multiple scene transitions, and sandboxEventMessageHolder must
-    // remain valid so FPS events keep flowing.
+    // Switching scenes destroys and recreates canvases via clean() → build(); the render loop and
+    // its FPS reports must keep going.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    let sw = context.serviceWorkers()[0];
-    if (!sw) sw = await context.waitForEvent('serviceworker');
-
-    // Initialize sandbox
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(300);
-
-    // Cycle through a mix of 2D and WebGL scenes
-    const transitionScenes = ['RoundSpectrum', 'ChromaWave', 'ParticleCircle', 'SynthBars', 'SeventiesScene'];
-
-    for (const sceneName of transitionScenes) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'set-scene',
-            sceneName,
-            sceneSettings: {},
-        });
-        await page.waitForTimeout(400);
-        // Pump a few audio frames to exercise the scene
+    for (const sceneName of [
+        sceneNames.RoundSpectrum,
+        sceneNames.ChromaWave,
+        sceneNames.ParticleCircle,
+        sceneNames.SynthBars,
+        sceneNames.SeventiesScene,
+    ]) {
+        await switchScene(page, frame, sceneName);
         await pumpAudioFrames(page, 5);
     }
 
-    // After all transitions, collect FPS reports to verify the pipeline still works.
-    // Wait for 2 reports to confirm ongoing emission (not just a leftover from before).
-    const fpsAfterTransitions = await sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            const timeout = setTimeout(() => resolve(collected), 8000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                    if (collected.length >= 2) {
-                        clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
-                    }
-                }
-            });
-        });
-    });
+    // Two fresh reports after the last transition: emission is ongoing, not a leftover
+    const reports = await collectFpsReports(sw, 2, 8000);
+    expect(reports).toHaveLength(2);
 
-    // FPS reports must still be flowing after scene transitions
-    expect(fpsAfterTransitions.length).toBeGreaterThanOrEqual(1);
-
-    for (const fps of fpsAfterTransitions) {
-        expect(fps).toBeGreaterThanOrEqual(30);
-        expect(fps).toBeLessThanOrEqual(120);
-    }
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('FPS emission requires a valid message source', async () => {
-    // The render loop guards FPS emission with sandboxEventMessageHolder?.source.
-    // This test verifies the guard by: confirming FPS flows normally, nulling out
-    // the holder to stop emission, then restoring it to confirm events resume.
-    // (Note: animationWindow auto-sends animation-ready on load, so
-    // the holder is set before test code runs — we test by removing it at runtime.)
+    // The render loop guards FPS emission with sandboxEventMessageHolder?.source. Null the holder
+    // at runtime: emission stops; any message re-sets it: emission resumes.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    // A light 2D scene: the default (Butterchurn) can render slower than the 100 ms frame-time
+    // cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
+    // Phase 1: FPS events are flowing
+    expect(await collectFpsReports(sw, 1, 6000)).toHaveLength(1);
 
-    let sw = context.serviceWorkers()[0];
-    if (!sw) sw = await context.waitForEvent('serviceworker');
-
-    // Use a light 2D scene: the default (Butterchurn) can render slower than the
-    // 100 ms frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-
-    // Phase 1: Confirm FPS events are flowing (auto-init already happened)
-    const initialFps = await sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            const timeout = setTimeout(() => resolve(collected), 6000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                    if (collected.length >= 1) {
-                        clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
-                    }
-                }
-            });
-        });
-    });
-    expect(initialFps.length).toBeGreaterThanOrEqual(1);
-
-    // Phase 2: Null out the message holder inside the sandbox iframe
+    // Phase 2: null the message holder inside the sandbox iframe
     await frame.locator('body').evaluate(() => {
-        (window as any).sandboxEventMessageHolder = null;
+        (window as unknown as { sandboxEventMessageHolder: unknown }).sandboxEventMessageHolder = null;
     });
     // Let any in-flight postMessage events settle before listening
     await page.waitForTimeout(200);
+    expect(await collectFpsReports(sw, 1, 3000)).toHaveLength(0);
 
-    // Collect FPS events for 3 seconds — should get none since the guard blocks
-    const disabledFps = await sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            setTimeout(() => resolve(collected), 3000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                }
-            });
-        });
-    });
-    expect(disabledFps).toHaveLength(0);
+    // Phase 3: any message to the sandbox re-sets the holder
+    const resumed = collectFpsReports(sw, 1, 6000);
+    await postToSandbox(page, { target: 'animation', action: 'show-fps-overlay', value: false });
+    expect(await resumed).toHaveLength(1);
 
-    // Phase 3: Restore by sending a message (re-sets sandboxEventMessageHolder)
-    const resumedFpsPromise = sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            const timeout = setTimeout(() => resolve(collected), 6000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                    if (collected.length >= 1) {
-                        clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
-                    }
-                }
-            });
-        });
-    });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    const resumedFps = await resumedFpsPromise;
-    expect(resumedFps.length).toBeGreaterThanOrEqual(1);
-    expect(resumedFps[0]).toBeGreaterThanOrEqual(30);
-    expect(resumedFps[0]).toBeLessThanOrEqual(120);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('FPS measurement reflects rendering load', async () => {
-    // Compare FPS from a lightweight 2D scene vs a heavy WebGL scene with
-    // active audio and high settings. Both must stay in the 30-120 range,
-    // validating that measurement tracks real frame times.
+    // Burn 20 ms of CPU in every frame: the loop cannot exceed 50 fps, and the reported rate must
+    // follow the real one down (a sandbox that reported a constant, or measured render time
+    // instead of the frame interval, fails here).
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const sandbox = getSandboxFrame(page);
 
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
+    await recordFrameTimes(sandbox, 20);
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
+    // The rolling window holds 120 frames (~3-4 s at this load); the third report covers only
+    // loaded frames.
+    const reports = await collectFpsReports(sw, 3, 15_000);
+    expect(reports).toHaveLength(3);
+    const last = reports[2];
+    const measured = await measuredFps(sandbox, reports[1].receivedAt, last.receivedAt);
 
-    let sw = context.serviceWorkers()[0];
-    if (!sw) sw = await context.waitForEvent('serviceworker');
+    expect(measured).toBeLessThanOrEqual(52);
+    expect(last.fps).toBeLessThanOrEqual(52);
+    expectReportedFpsToMatch(last.fps, measured);
 
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(300);
-
-    // --- Phase 1: Lightweight 2D scene (RoundSpectrum) ---
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-
-    // Pump audio to give the scene work and let FPS stabilize
-    await pumpAudioFrames(page, 60);
-
-    const lightFps = await sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            const timeout = setTimeout(() => resolve(collected), 6000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                    if (collected.length >= 2) {
-                        clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
-                    }
-                }
-            });
-        });
-    });
-
-    // --- Phase 2: Heavy WebGL scene (ChromaWave with cranked settings + loud audio) ---
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'ChromaWave',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(300);
-
-    // Apply demanding settings
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene-settings',
-        sceneSettings: {
-            audioSensitivity: 5.0,
-            intensity: 3.0,
-            waveFrequency: 15.0,
-            distortionAmount: 5.0,
-        },
-    });
-
-    // Pump loud audio to maximize GPU work
-    await pumpLoud(page, 60);
-
-    const heavyFps = await sw.evaluate(() => {
-        return new Promise<number[]>((resolve) => {
-            const collected: number[] = [];
-            const timeout = setTimeout(() => resolve(collected), 6000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.action === 'set-fps' && typeof msg.fps === 'number') {
-                    collected.push(msg.fps);
-                    if (collected.length >= 2) {
-                        clearTimeout(timeout);
-                        chrome.runtime.onMessage.removeListener(listener);
-                        resolve(collected);
-                    }
-                }
-            });
-        });
-    });
-
-    const lightAvg = lightFps.length > 0 ? Math.round(lightFps.reduce((a, b) => a + b, 0) / lightFps.length) : 0;
-    const heavyAvg = heavyFps.length > 0 ? Math.round(heavyFps.reduce((a, b) => a + b, 0) / heavyFps.length) : 0;
-
-    // Both phases must produce FPS reports
-    expect(lightFps.length).toBeGreaterThanOrEqual(1);
-    expect(heavyFps.length).toBeGreaterThanOrEqual(1);
-
-    // All values must be within the clamped range
-    for (const fps of [...lightFps, ...heavyFps]) {
-        expect(fps).toBeGreaterThanOrEqual(30);
-        expect(fps).toBeLessThanOrEqual(120);
-    }
-
-    // The capture interval derived from each FPS must be in valid range
-    for (const fps of [...lightFps, ...heavyFps]) {
-        const interval = Math.max(8, Math.min(33, Math.round(1000 / fps)));
-        expect(interval).toBeGreaterThanOrEqual(8);
-        expect(interval).toBeLessThanOrEqual(33);
-    }
-
-    // Log the implied capture rate difference
-    const _lightInterval = Math.max(8, Math.min(33, Math.round(1000 / lightAvg)));
-    const _heavyInterval = Math.max(8, Math.min(33, Math.round(1000 / heavyAvg)));
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('switching scenes does not leak canvas elements', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Mix of 2D and WebGL scenes (WormScene excluded — known to stall renderer)
-    const leakTestScenes = ['RoundSpectrum', 'SynthBars', 'ParticleCircle', 'ChromaWave', 'NeuralWeb', 'CosmicAurora'];
-
+    const leakTestScenes = [
+        sceneNames.RoundSpectrum,
+        sceneNames.SynthBars,
+        sceneNames.ParticleCircle,
+        sceneNames.ChromaWave,
+        sceneNames.NeuralWeb,
+        sceneNames.CosmicAurora,
+    ];
     for (const sceneName of leakTestScenes) {
-        try {
-            await withTimeout(async () => {
-                await postToSandbox(page, {
-                    target: 'animation',
-                    action: 'set-scene',
-                    sceneName,
-                    sceneSettings: {},
-                });
-                await page.waitForTimeout(600);
-                await pumpAudioFrames(page, 10);
-
-                const canvasCount = await frame.locator('canvas').count();
-                expect(canvasCount).toBe(1);
-            }, PER_SCENE_TIMEOUT);
-        } catch (_err: any) {}
+        await withTimeout(async () => {
+            await switchScene(page, frame, sceneName);
+            await pumpAudioFrames(page, 10);
+            expect(await frame.locator('canvas').count(), `canvases after switching to ${sceneName}`).toBe(1);
+        }, PER_SCENE_TIMEOUT).catch((err: Error) => {
+            throw new Error(`${sceneName}: ${err.message}`);
+        });
     }
 
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('scenes handle malformed audio data without crashing', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Set up a scene and confirm valid audio works first
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     await pumpAudioFrames(page, 10);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
 
-    const canvasBefore = await frame.locator('canvas').count();
-    expect(canvasBefore).toBeGreaterThanOrEqual(1);
-
-    // --- Safe inputs: these should produce zero critical errors ---
-    const errorsBeforeSafe = errors.length;
-
-    // Empty array
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: createStereoAudioData([], Date.now()),
-    });
-    await page.waitForTimeout(50);
-
-    // Short array (3 bins instead of 256)
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: createStereoAudioData([128, 200, 50], Date.now()),
-    });
-    await page.waitForTimeout(50);
-
-    // Long array (1024 bins)
-    const longArray: number[] = [];
-    for (let i = 0; i < 1024; i++) {
-        longArray.push(Math.round(128 + 127 * Math.sin(i / 50)));
-    }
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: createStereoAudioData(longArray, Date.now()),
-    });
-    await page.waitForTimeout(50);
-
-    // Out-of-range values (negatives, > 255, floats)
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: createStereoAudioData([-10, 0, 128, 255, 300, 999, -100, 1.5, 254.9, NaN], Date.now()),
-    });
-    await page.waitForTimeout(50);
-
+    // Odd but well-typed arrays: must not raise any error
+    const longArray = Array.from({ length: 1024 }, (_, i) => Math.round(128 + 127 * Math.sin(i / 50)));
+    await postAudioFrames(page, [
+        { timeByteArray: [] },
+        { timeByteArray: [128, 200, 50] },
+        { timeByteArray: longArray },
+        { timeByteArray: [-10, 0, 128, 255, 300, 999, -100, 1.5, 254.9, Number.NaN] },
+    ]);
     // Missing timestamp
     await postToSandbox(page, {
         target: 'animation',
         action: 'update-audio-data',
-        audioData: generateAudioData(0),
+        audioData: audioFrame('normal', sineSignal(0)),
     });
-    await page.waitForTimeout(50);
+    await pumpAudioFrames(page, 5);
+    expectNoUnexpectedErrors(errors);
 
-    const safePhaseErrors = errors.slice(errorsBeforeSafe);
-    const safeCritical = safePhaseErrors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(safeCritical).toHaveLength(0);
-
-    // --- Crashable inputs: document behavior, don't assert zero errors ---
-    const errorsBeforeCrashable = errors.length;
-
-    // null audioData
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: null,
-    });
-    await page.waitForTimeout(50);
-
-    // null timeByteArray
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: { timeByteArray: null, timestamp: Date.now() },
-    });
-    await page.waitForTimeout(50);
-
-    // missing timeByteArray field entirely
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'update-audio-data',
-        audioData: { timestamp: Date.now() },
-    });
-    await page.waitForTimeout(50);
-
-    const crashablePhaseErrors = errors.slice(errorsBeforeCrashable);
-    if (crashablePhaseErrors.length > 0) {
+    // Wrongly typed DTOs (production never sends these): errors are acceptable here...
+    const errorsBeforeGarbage = errors.length;
+    for (const audioData of [null, { timeByteArray: null, timestamp: Date.now() }, { timestamp: Date.now() }]) {
+        await postToSandbox(page, { target: 'animation', action: 'update-audio-data', audioData });
     }
+    await pumpSilence(page, 1);
 
-    // --- Recovery: pump valid audio and verify scene still renders ---
+    // ...but valid audio afterwards must bring the scene back, with no new errors
     await pumpAudioFrames(page, 20);
-    await page.waitForTimeout(100);
-
-    const canvasAfter = await frame.locator('canvas').count();
-    expect(canvasAfter).toBeGreaterThanOrEqual(1);
+    const errorsAfterRecovery = errors.length;
+    await pumpAudioFrames(page, 20, 'normal', 20);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
+    expect(errors.slice(errorsAfterRecovery), 'errors after valid audio resumed').toEqual([]);
+    expectNoUnexpectedErrors(errors.slice(0, errorsBeforeGarbage));
 
     await page.close();
 });
 
 test('non-existent scene name does not crash or change current scene', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Set up a known scene and verify it works
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     await pumpAudioFrames(page, 10);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
+    await markCurrentCanvas(frame);
 
-    const canvasBefore = await frame.locator('canvas').count();
-    expect(canvasBefore).toBe(1);
-
-    // Capture pixel state of the current scene
-    const pixelsBefore = await countNonBlackPixels(frame);
-
-    // Send a set-scene with a completely bogus name
     await postToSandbox(page, {
         target: 'animation',
         action: 'set-scene',
         sceneName: 'TotallyFakeScene_DoesNotExist',
         sceneSettings: {},
     });
-    await page.waitForTimeout(600);
-
-    // Canvas count should still be 1 — the current scene must not be destroyed
-    const canvasAfter = await frame.locator('canvas').count();
-    expect(canvasAfter).toBe(1);
-
-    // The scene should still accept audio without crashing
-    const errorsBeforeAudio = errors.length;
     await pumpAudioFrames(page, 20);
-    await page.waitForTimeout(100);
 
-    const audioErrors = errors
-        .slice(errorsBeforeAudio)
-        .filter((e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'));
-    expect(audioErrors).toHaveLength(0);
+    // The same canvas (same scene instance) is still there, and still draws
+    await expect(frame.locator('canvas')).toHaveCount(1);
+    expect(await frame.locator('canvas[data-test-marker]').count()).toBe(1);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
 
-    // Verify the scene still renders (pixels are present)
-    const pixelsAfter = await countNonBlackPixels(frame);
-    // If the original scene was rendering, it should still be rendering
-    if (pixelsBefore.count > 0) {
-        expect(pixelsAfter.count).toBeGreaterThan(0);
-    }
-
-    // No critical errors from the bogus scene name
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    await page.close();
-});
-
-test('audio buffered during scene transition reaches the new scene', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Start with RoundSpectrum and pump silence to establish baseline
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
-    await pumpSilence(page, 20);
-
-    // Now switch to ParticleCircle and immediately blast loud audio
-    // during the scene build window. The SceneManager should buffer
-    // audio during buildingScene=true and apply it once build completes.
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'ParticleCircle',
-        sceneSettings: {},
-    });
-    // Don't wait for build — immediately send loud audio to test buffering
-    for (let f = 0; f < 10; f++) {
-        const loud: number[] = [];
-        for (let i = 0; i < 256; i++) {
-            loud.push(Math.round(200 + 55 * Math.sin((i / 256) * Math.PI * 4 + f * 0.1)));
-        }
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'update-audio-data',
-            audioData: createStereoAudioData(loud, Date.now()),
-        });
-        // No wait — fire as fast as possible to overlap with build
-    }
-
-    // Wait for the scene build to complete
-    await page.waitForTimeout(800);
-
-    // Pump a few more frames so the scene renders with the audio
-    await pumpLoud(page, 20);
-    await page.waitForTimeout(100);
-
-    // The new scene should have a canvas and be rendering content
-    const canvasCount = await frame.locator('canvas').count();
-    expect(canvasCount).toBe(1);
-
-    const pixels = await countNonBlackPixels(frame);
-    // ParticleCircle with loud audio should produce visible output
-    expect(pixels.count).toBeGreaterThan(0);
-
-    // No critical errors during the transition + buffered audio
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    await page.close();
-});
-
-test('settings update during scene build does not crash', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Start with a WebGL scene
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'ChromaWave',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
-    await pumpAudioFrames(page, 10);
-
-    // Switch to a different scene and immediately fire settings updates
-    // during the build window. SceneManager.updateSettings guards with
-    // buildingScene and should silently drop the update.
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'SynthBars',
-        sceneSettings: {},
-    });
-    // Fire settings update immediately — scene is likely still building
-    for (let i = 0; i < 5; i++) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'set-scene-settings',
-            sceneSettings: {
-                audioSensitivity: 2.0 + i,
-                intensity: 1.0 + i * 0.5,
-            },
-        });
-        // No wait between — fire rapidly
-    }
-
-    // Wait for build to complete
-    await page.waitForTimeout(800);
-
-    // Now apply settings after the build — this should succeed
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene-settings',
-        sceneSettings: {
-            audioSensitivity: 3.0,
-        },
-    });
-    await page.waitForTimeout(200);
-
-    // Pump audio to verify the scene works
-    await pumpAudioFrames(page, 20);
-    await page.waitForTimeout(100);
-
-    // Canvas should exist and scene should be functional
-    const canvasCount = await frame.locator('canvas').count();
-    expect(canvasCount).toBe(1);
-
-    // No critical errors from the race condition
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    await page.close();
-});
-
-test('every registered scene builds canvas within timeout', async () => {
-    // Stricter per-scene test: every scene in the registry must create
-    // a canvas and maintain a healthy context. Unlike the cycle test,
-    // this fails on ANY scene that doesn't build within the timeout.
-    let page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    let frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const failures: { scene: string; reason: string }[] = [];
-
-    for (const sceneName of SCENES) {
-        try {
-            await withTimeout(async () => {
-                await postToSandbox(page, {
-                    target: 'animation',
-                    action: 'set-scene',
-                    sceneName,
-                    sceneSettings: {},
-                });
-                await page.waitForTimeout(getSceneBuildDelay(sceneName));
-
-                // Canvas must exist
-                const canvasCount = await frame.locator('canvas').count();
-                if (canvasCount < 1) {
-                    failures.push({ scene: sceneName, reason: 'no canvas created' });
-                    return;
-                }
-
-                // Exactly 1 canvas (no leaks from previous scene)
-                if (canvasCount > 1) {
-                    failures.push({ scene: sceneName, reason: `${canvasCount} canvases (leak)` });
-                    return;
-                }
-
-                // Check WebGL context health (if applicable)
-                const contextHealth = await frame
-                    .locator('canvas')
-                    .first()
-                    .evaluate((canvas: HTMLCanvasElement) => {
-                        const gl = (canvas.getContext('webgl') ||
-                            canvas.getContext('webgl2')) as WebGLRenderingContext | null;
-                        if (!gl) return { hasWebGL: false, contextLost: false };
-                        return { hasWebGL: true, contextLost: gl.isContextLost() };
-                    });
-
-                if (contextHealth.hasWebGL && contextHealth.contextLost) {
-                    failures.push({ scene: sceneName, reason: 'WebGL context lost after build' });
-                    return;
-                }
-
-                // Scene must handle a few frames of audio without page error
-                const pageErrors: string[] = [];
-                const errorListener = (err: Error) => pageErrors.push(err.message);
-                page.on('pageerror', errorListener);
-
-                await pumpAudioFrames(page, 5);
-                await page.waitForTimeout(50);
-
-                page.off('pageerror', errorListener);
-
-                const criticalErrors = pageErrors.filter(
-                    (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-                );
-                if (criticalErrors.length > 0) {
-                    failures.push({ scene: sceneName, reason: `errors: ${criticalErrors.join('; ')}` });
-                }
-            }, PER_SCENE_TIMEOUT);
-        } catch (_err: any) {
-            failures.push({ scene: sceneName, reason: 'timed out' });
-
-            // Recover: close broken page, open fresh one
-            try {
-                await page.close();
-            } catch {
-                /* already closed */
-            }
-            page = await context.newPage();
-            await page.setViewportSize({ width: 1600, height: 900 });
-            await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-            frame = page.frameLocator('#theFrame');
-            await frame.locator('body').waitFor({ state: 'attached' });
-            await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-            await page.waitForTimeout(1000);
-        }
-    }
-
-    // Every scene must pass — report all failures
-    if (failures.length > 0) {
-        const report = failures.map((f) => `  ${f.scene}: ${f.reason}`).join('\n');
-        expect(failures, `Scenes failed to build:\n${report}`).toHaveLength(0);
-    }
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('non-animation target messages do not trigger scene changes', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Set up RoundSpectrum as the active scene
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     await pumpAudioFrames(page, 10);
+    await markCurrentCanvas(frame);
 
-    const canvasBefore = await frame.locator('canvas').count();
-    expect(canvasBefore).toBe(1);
-
-    // Send messages with non-animation targets — sandbox should ignore them
-    // (line 60 in sandbox/main.ts: if target !== messageTarget.animation return)
+    // sandbox/main.ts ignores messages whose target is not 'animation'
     const nonAnimationMessages = [
         { target: 'settings', action: 'set-scene', sceneName: 'SynthBars', sceneSettings: {} },
         { target: 'offscreen', action: 'set-scene', sceneName: 'ChromaWave', sceneSettings: {} },
         { target: 'background', action: 'set-scene', sceneName: 'ParticleCircle', sceneSettings: {} },
-        { target: 'settings', action: 'update-audio-data', audioData: createStereoAudioData(new Array(256).fill(255)) },
-        { target: 'offscreen', action: 'set-scene-settings', sceneSettings: { audioSensitivity: 99 } },
         { target: '', action: 'set-scene', sceneName: 'SynthBars', sceneSettings: {} },
+        { target: 'settings', action: 'update-audio-data', audioData: audioFrame('normal', () => 255) },
+        { target: 'offscreen', action: 'set-scene-settings', sceneSettings: { audioSensitivity: 99 } },
     ];
-
     for (const msg of nonAnimationMessages) {
         await postToSandbox(page, msg);
-        await page.waitForTimeout(50);
     }
-
-    // Canvas count should still be 1 — no scene change occurred
-    const canvasAfter = await frame.locator('canvas').count();
-    expect(canvasAfter).toBe(1);
-
-    // The original scene should still work — pump audio and check
     await pumpAudioFrames(page, 10);
-    await page.waitForTimeout(100);
 
-    const finalCanvas = await frame.locator('canvas').count();
-    expect(finalCanvas).toBe(1);
+    // Still the original scene instance
+    await expect(frame.locator('canvas')).toHaveCount(1);
+    expect(await frame.locator('canvas[data-test-marker]').count()).toBe(1);
+    expect((await readCanvas(frame)).type).toBe('2d');
 
-    // No critical errors from the ignored messages
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('rapid scene switching does not leak canvases or crash', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Set initial scene and let it stabilize
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(600);
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     await pumpAudioFrames(page, 10);
 
-    // Fire 12 rapid scene switches with only 50ms between each
-    // Alternates 2D/WebGL to avoid instanceof guard
+    // 12 switches 50 ms apart, alternating 2D and WebGL
     const rapidScenes = [
         'SynthBars',
         'ParticleCircle',
@@ -1931,128 +1038,53 @@ test('rapid scene switching does not leak canvases or crash', async () => {
         'HexagonPulse',
     ];
     for (const sceneName of rapidScenes) {
-        await postToSandbox(page, {
-            target: 'animation',
-            action: 'set-scene',
-            sceneName,
-            sceneSettings: {},
-        });
+        await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings: {} });
         await page.waitForTimeout(50);
     }
-
-    // Wait for everything to settle
     await page.waitForTimeout(2000);
+    await expect(frame.locator('canvas')).toHaveCount(1);
 
-    // Assert: exactly 1 canvas
-    const canvasCount = await frame.locator('canvas').count();
-    expect(canvasCount).toBe(1);
-
-    // Assert: no critical errors
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    // Assert: final scene accepts audio without crashing
-    const errorsBeforeAudio = errors.length;
+    // The final scene (HexagonPulse, 2D) takes audio and draws
     await pumpAudioFrames(page, 20);
-    await page.waitForTimeout(100);
-    const audioErrors = errors
-        .slice(errorsBeforeAudio)
-        .filter((e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'));
-    expect(audioErrors).toHaveLength(0);
+    const final = await readCanvas(frame);
+    expect(final.type).toBe('2d');
+    expect(final.nonBlack).toBeGreaterThan(0);
 
-    // Assert: WebGL context not lost (if the final scene uses WebGL)
-    const contextInfo = await frame
-        .locator('canvas')
-        .first()
-        .evaluate((canvas: HTMLCanvasElement) => {
-            const gl = (canvas.getContext('webgl') || canvas.getContext('webgl2')) as WebGLRenderingContext | null;
-            if (!gl) return { hasWebGL: false, contextLost: false };
-            return { hasWebGL: true, contextLost: gl.isContextLost() };
-        });
-    if (contextInfo.hasWebGL) {
-        expect(contextInfo.contextLost).toBe(false);
-    }
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('scene selection persists across page reload', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    // Initialize settings UI
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
+    const first = await openAnimationPage();
 
     // Save selectedScene through the sandbox proxy (the real code path)
-    await frame.locator('body').evaluate(() => {
+    await first.frame.locator('body').evaluate(() => {
         window.parent.postMessage(
             { action: 'save-settings', key: 'selectedScene', value: JSON.stringify('ChromaWave') },
             '*',
         );
     });
-    await page.waitForTimeout(200);
+    await expect
+        .poll(() => first.page.evaluate(() => localStorage.getItem('audio-visualizer-settings-selectedScene')))
+        .toBe(JSON.stringify('ChromaWave'));
+    await first.page.close();
 
-    // Verify the proxy wrote to localStorage
-    const saved = await page.evaluate(() => {
-        return localStorage.getItem('audio-visualizer-settings-selectedScene');
-    });
-    expect(saved).toBe(JSON.stringify('ChromaWave'));
+    // A new animation window opens on ChromaWave: the selector shows it and a WebGL1 canvas
+    // (the default, Butterchurn, is WebGL2) draws
+    const { page, frame, errors } = await openAnimationPage();
+    expect(await selectedSceneInUi(frame)).toBe('ChromaWave');
+    await pumpAudioFrames(page, 10);
+    const r = await readCanvas(frame);
+    expect(r.type).toBe('webgl');
+    expect(r.nonBlack).toBeGreaterThan(0);
 
-    // Close and reopen the animation window page
-    const url = page.url();
+    expectNoUnexpectedErrors([...first.errors, ...errors]);
     await page.close();
-
-    const page2 = await context.newPage();
-    await page2.setViewportSize({ width: 1600, height: 900 });
-    await page2.goto(url);
-
-    const frame2 = page2.frameLocator('#theFrame');
-    await frame2.locator('body').waitFor({ state: 'attached' });
-
-    // Wait for the auto-init from animationWindow/main.js (sends animation-ready on load)
-    await page2.waitForTimeout(1500);
-
-    // Verify localStorage still has ChromaWave after reload
-    const storedScene = await page2.evaluate(() => {
-        return localStorage.getItem('audio-visualizer-settings-selectedScene');
-    });
-    expect(JSON.parse(storedScene!)).toBe('ChromaWave');
-
-    // Pump audio frames and verify canvas exists (scene loaded from persisted selection)
-    await pumpAudioFrames(page2, 10);
-    await page2.waitForTimeout(200);
-
-    const canvasCount = await frame2.locator('canvas').count();
-    expect(canvasCount).toBeGreaterThanOrEqual(1);
-
-    await page2.close();
 });
 
 test('custom preset round-trip: save, switch, restore', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Use a 2D-canvas scene (RoundSpectrum) so countNonBlackPixels readback is reliable.
-    // WebGL scenes fail readback because preserveDrawingBuffer is false by default — the
-    // back buffer can be cleared between render and getImageData, returning 0 even when
-    // the visible canvas is fully painted.
     // Spread defaults first: IScene.updateSettings does wholesale replacement (not merge),
     // so partial settings would produce undefined fields and break rendering.
     const customSettings = {
@@ -2064,151 +1096,66 @@ test('custom preset round-trip: save, switch, restore', async () => {
         glowIntensity: 30,
     };
 
-    // Establish baseline with default RoundSpectrum
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(500);
+    // Baseline with default RoundSpectrum
+    await switchScene(page, frame, sceneNames.RoundSpectrum);
     await pumpAudioFrames(page, 30);
-    await page.waitForTimeout(100);
+    const defaultPixels = await readCanvas(frame);
 
-    const defaultPixels = await countNonBlackPixels(frame);
-
-    // Save the custom preset to localStorage
     await page.evaluate((settings) => {
         localStorage.setItem(
             'audio-visualizer-settings-customPresets',
-            JSON.stringify({
-                MyPreset: {
-                    baseScene: 'RoundSpectrum',
-                    settings,
-                },
-            }),
+            JSON.stringify({ MyPreset: { baseScene: 'RoundSpectrum', settings } }),
         );
     }, customSettings);
 
     // Apply the custom settings
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: customSettings,
-    });
-    await page.waitForTimeout(500);
+    await switchScene(page, frame, sceneNames.RoundSpectrum, customSettings);
     await pumpAudioFrames(page, 30);
-    await page.waitForTimeout(100);
+    const customPixels = await readCanvas(frame);
 
-    const customPixels = await countNonBlackPixels(frame);
-
-    // Both readbacks should return real counts (2D ctx is reliable, unlike WebGL readPixels)
     expect(defaultPixels.type).toBe('2d');
     expect(customPixels.type).toBe('2d');
-    expect(defaultPixels.count).toBeGreaterThan(0);
-    expect(customPixels.count).toBeGreaterThanOrEqual(defaultPixels.count);
+    expect(defaultPixels.nonBlack).toBeGreaterThan(0);
+    expect(customPixels.nonBlack).toBeGreaterThanOrEqual(defaultPixels.nonBlack);
 
-    // Switch to SynthBars and back to verify round-trip
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'SynthBars',
-        sceneSettings: {},
-    });
-    await page.waitForTimeout(500);
+    // Switch away and back
+    await switchScene(page, frame, sceneNames.SynthBars);
     await pumpAudioFrames(page, 15);
-
-    // Restore RoundSpectrum with custom settings
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene',
-        sceneName: 'RoundSpectrum',
-        sceneSettings: customSettings,
-    });
-    await page.waitForTimeout(500);
+    await switchScene(page, frame, sceneNames.RoundSpectrum, customSettings);
     await pumpAudioFrames(page, 30);
-    await page.waitForTimeout(100);
 
-    // Verify canvas exists and scene renders after round-trip
-    const canvasAfterRestore = await frame.locator('canvas').count();
-    expect(canvasAfterRestore).toBeGreaterThanOrEqual(1);
-
-    const restoredPixels = await countNonBlackPixels(frame);
+    const restoredPixels = await readCanvas(frame);
+    expect(restoredPixels.canvases).toBe(1);
     expect(restoredPixels.type).toBe('2d');
-    expect(restoredPixels.count).toBeGreaterThan(0);
+    expect(restoredPixels.nonBlack).toBeGreaterThan(0);
 
-    // No critical errors during the round-trip
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    // Clean up
-    await page.evaluate(() => {
-        localStorage.removeItem('audio-visualizer-settings-customPresets');
-    });
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('stale custom preset falls back to default scene', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    // Write stale preset reference and empty presets map to localStorage BEFORE sandbox init
-    await page.evaluate(() => {
-        localStorage.setItem('audio-visualizer-settings-selectedScene', JSON.stringify('custom:DeletedPreset'));
-        localStorage.setItem('audio-visualizer-settings-customPresets', JSON.stringify({}));
+    await seedLocalStorage({
+        selectedScene: JSON.stringify('custom:DeletedPreset'),
+        customPresets: JSON.stringify({}),
     });
 
-    // Reload the page so the animation window reads the stale values on init
-    await page.reload();
+    const { page, frame, errors } = await openAnimationPage();
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
+    // The default scene (first in sceneNames: Butterchurn) is selected, built and saved
+    const defaultScene = Object.values(sceneNames)[0];
+    expect(await selectedSceneInUi(frame)).toBe(defaultScene);
+    await expect
+        .poll(() => page.evaluate(() => localStorage.getItem('audio-visualizer-settings-selectedScene')))
+        .toBe(JSON.stringify(defaultScene));
+    await pumpAudioFrames(page, 15, audioShapeFor(defaultScene));
+    expect((await readCanvas(frame)).type).toBe('webgl2');
 
-    const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(err.message));
-
-    // Wait for auto-init (animationWindow/main.js sends animation-ready on load)
-    await page.waitForTimeout(1500);
-
-    // Pump audio frames
-    await pumpAudioFrames(page, 15);
-    await page.waitForTimeout(200);
-
-    // A scene should have loaded despite the stale preset
-    const canvasCount = await frame.locator('canvas').count();
-    expect(canvasCount).toBeGreaterThanOrEqual(1);
-
-    // No critical TypeError/ReferenceError
-    const criticalErrors = errors.filter(
-        (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
-    );
-    expect(criticalErrors).toHaveLength(0);
-
-    // Clean up
-    await page.evaluate(() => {
-        localStorage.removeItem('audio-visualizer-settings-selectedScene');
-        localStorage.removeItem('audio-visualizer-settings-customPresets');
-    });
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('sandbox settings writes reach localStorage via proxy', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    // Initialize sandbox so sandboxEventMessageHolder is set
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
+    const { page, frame, errors } = await openAnimationPage();
 
     // From within the sandbox iframe, post a save-settings message to the parent
     await frame.locator('body').evaluate(() => {
@@ -2218,34 +1165,16 @@ test('sandbox settings writes reach localStorage via proxy', async () => {
         );
     });
 
-    // Wait for the message to be processed
-    await page.waitForTimeout(200);
+    await expect
+        .poll(() => page.evaluate(() => localStorage.getItem('audio-visualizer-settings-testProxyKey')))
+        .toBe(JSON.stringify({ test: true }));
 
-    // Read from the animation window's localStorage and verify
-    const storedValue = await page.evaluate(() => {
-        return localStorage.getItem('audio-visualizer-settings-testProxyKey');
-    });
-    expect(storedValue).toBe(JSON.stringify({ test: true }));
-
-    // Clean up the test key
-    await page.evaluate(() => {
-        localStorage.removeItem('audio-visualizer-settings-testProxyKey');
-    });
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('butterchurn preset cycle updates settings state', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    // Initialize sandbox so sandboxEventMessageHolder is set
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
+    const { page, frame, errors } = await openAnimationPage();
 
     // Install the listener on the animation window page and wait until it is in place, so the
     // event cannot arrive first. The sandbox forwards butterchurn-preset-cycled to the parent.
@@ -2259,13 +1188,11 @@ test('butterchurn preset cycle updates settings state', async () => {
         });
     });
 
-    // Dispatch the butterchurn-preset-cycled CustomEvent inside the sandbox iframe
     await frame.locator('body').evaluate(() => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
-    // Verify the animation window received the forwarded message. 15 s because one test read
-    // of a page can take ~1-1.5 s on GPU-less CI.
+    // 15 s because one test read of a page can take ~1-1.5 s on GPU-less CI.
     const readReceived = () =>
         page.evaluate(
             () =>
@@ -2273,72 +1200,58 @@ test('butterchurn preset cycle updates settings state', async () => {
                     .__presetCycled,
         );
     await expect.poll(readReceived, { timeout: 15000 }).not.toBeNull();
-    const received = await readReceived();
-    expect(received!.target).toBe('settings');
-    expect(received!.action).toBe('butterchurn-preset-cycled');
-    expect(received!.preset).toBe('SomeNewPreset');
+    expect(await readReceived()).toEqual({
+        target: 'settings',
+        action: 'butterchurn-preset-cycled',
+        preset: 'SomeNewPreset',
+    });
 
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('malformed settings in localStorage does not crash', async () => {
-    const page = await context.newPage();
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
-    // Seed corruption before the sandbox reads settings
-    await page.evaluate(() => {
-        localStorage.setItem('audio-visualizer-settings-selectedScene', '{not valid json');
-        localStorage.setItem('audio-visualizer-settings-customPresets', 'null');
-    });
+    // Falls back to the default scene, which builds and draws
+    const { page, frame, errors } = await openAnimationPage();
+    const defaultScene = Object.values(sceneNames)[0];
+    expect(await selectedSceneInUi(frame)).toBe(defaultScene);
+    await pumpAudioFrames(page, 15, audioShapeFor(defaultScene));
+    const r = await readCanvas(frame);
+    expect(r.canvases).toBe(1);
+    expect(r.nonBlack).toBeGreaterThan(0);
 
-    await page.reload();
-
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
-    const canvasCount = await frame.locator('canvas').count();
-    expect(canvasCount).toBeGreaterThanOrEqual(1);
-
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
 test('rapid scene switching does not exhaust WebGL context limit', async () => {
-    const page = await context.newPage();
-    await page.setViewportSize({ width: 1600, height: 900 });
-    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const { page, frame, errors } = await openAnimationPage();
+    const warnings: string[] = [];
+    page.on('console', (msg) => {
+        if (msg.type() === 'warning') warnings.push(msg.text());
+    });
 
-    const frame = page.frameLocator('#theFrame');
-    await frame.locator('body').waitFor({ state: 'attached' });
-
-    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
-    await page.waitForTimeout(1000);
-
+    // 42 builds; Chrome keeps at most 16 live WebGL contexts per page and drops the oldest
     for (let pass = 0; pass < 2; pass++) {
         for (const sceneName of SCENES) {
-            await postToSandbox(page, {
-                target: 'animation',
-                action: 'set-scene',
-                sceneName,
-                sceneSettings: {},
-            });
-            await page.waitForTimeout(sceneName === sceneNames.Butterchurn ? getSceneBuildDelay(sceneName) : 100);
+            await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings: {} });
+            await page.waitForTimeout(sceneName === sceneNames.Butterchurn ? 1000 : 100);
         }
     }
 
-    const contextOk = await frame
-        .locator('canvas')
-        .first()
-        .evaluate((c: HTMLCanvasElement) => {
-            const gl = c.getContext('webgl') || c.getContext('webgl2') || c.getContext('2d');
-            if (!gl) return false;
-            if ('isContextLost' in gl) return !(gl as WebGLRenderingContext).isContextLost();
-            return true;
-        });
-    expect(contextOk).toBe(true);
+    // A WebGL scene built after all that still gets a live context and draws
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    await pumpAudioFrames(page, 20);
+    const r = await readCanvas(frame);
+    expect(r.type).toBe('webgl');
+    expect(r.contextLost).toBe(false);
+    expect(r.nonBlack).toBeGreaterThan(0);
 
+    // Chrome warns when it has to evict a context, i.e. scenes do not release theirs
+    expect(warnings.filter((w) => /too many active webgl contexts/i.test(w))).toEqual([]);
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
@@ -2360,8 +1273,7 @@ test.describe('capture source live switching', () => {
                 '--autoplay-policy=no-user-gesture-required',
             ],
         });
-        let sw = captureContext.serviceWorkers()[0];
-        if (!sw) sw = await captureContext.waitForEvent('serviceworker');
+        const sw = await getServiceWorker(captureContext);
         captureExtensionId = sw.url().split('/')[2];
     });
 
@@ -2369,71 +1281,72 @@ test.describe('capture source live switching', () => {
         await captureContext?.close();
     });
 
-    test.beforeEach(async () => {
-        // captureSource is session-only and no longer touches chrome.storage — each new page
-        // starts clean because nothing persists the selection.
-    });
+    type Ack = { nonce: string; success: boolean; activeSource?: string };
 
-    test('Tab→Mic switch through extension action: success ack and mic audio frames flow', async () => {
-        // Open a regular page so chrome.tabs.query has something to seed the action click with.
+    /** Open the animation window the way a user does: the extension action. Background's onClicked
+     *  then seeds animationWindowId + tabId, the production state the restart paths need (opening
+     *  animationWindow.html directly leaves both null and forces the failure branches). */
+    async function openViaAction() {
+        // A regular page so chrome.tabs.query has something to seed the action click with
         const seedPage = await captureContext.newPage();
         await seedPage.goto('about:blank');
+        const sw = await getServiceWorker(captureContext);
 
-        const sw = captureContext.serviceWorkers()[0];
-        expect(sw).toBeDefined();
-
-        // Background creates the animation popup inside chrome.action.onClicked; wait for it to spawn.
         const animationPagePromise = captureContext.waitForEvent('page', {
             predicate: (p) => p.url().includes('/animationWindow.html'),
             timeout: 10_000,
         });
-
-        // Dispatch the extension action from the service worker so background runs its onClicked
-        // path and seeds animationWindowId + tabId — the production state the mic success path
-        // needs. Going to animationWindow.html directly leaves both null and forces the failure
-        // branch in micPrimeSucceeded, which gives false confidence (see prior test gap).
         await sw.evaluate(async () => {
             const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
             if (!tab) throw new Error('No active tab to seed action click');
-            const clicked = chrome.action.onClicked as unknown as {
-                dispatch?: (t: chrome.tabs.Tab) => unknown;
-            };
+            const clicked = chrome.action.onClicked as unknown as { dispatch?: (t: chrome.tabs.Tab) => unknown };
             if (typeof clicked.dispatch !== 'function') {
                 throw new Error('chrome.action.onClicked.dispatch is unavailable in this Chromium build');
             }
             clicked.dispatch(tab);
         });
 
-        const animationPage = await animationPagePromise;
-        await animationPage.setViewportSize({ width: 1600, height: 900 });
+        const page = await animationPagePromise;
+        const errors = collectErrors(page);
+        await page.setViewportSize({ width: 1600, height: 900 });
+        const frame = page.frameLocator('#theFrame');
+        await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+        return { seedPage, page, frame, errors };
+    }
 
-        const frame = animationPage.frameLocator('#theFrame');
-        await frame.locator('body').waitFor({ state: 'attached' });
-        // Settings UI build + initial scene (sends startStream, primes offscreen currentStreamType)
-        await animationPage.waitForTimeout(1500);
-
-        // Observe acks AND audio-frame messages that arrive through the chrome.runtime relay
-        await animationPage.evaluate(() => {
-            const w = window as unknown as {
-                __acks: Array<{ nonce: string; success: boolean; activeSource?: string }>;
-                __audioFrameCount: number;
-            };
+    /** Record restart-capture acks (and audio frames) arriving at the animation window. */
+    async function recordAcks(page: Page) {
+        await page.evaluate(() => {
+            const w = window as unknown as { __acks: Ack[]; __audioFrameCount: number };
             w.__acks = [];
             w.__audioFrameCount = 0;
-            chrome.runtime.onMessage.addListener(
-                (m: { action?: string; nonce?: string; success?: boolean; activeSource?: string }) => {
-                    if (m?.action === 'restart-capture-ack') {
-                        w.__acks.push({
-                            nonce: m.nonce ?? '',
-                            success: m.success ?? false,
-                            activeSource: m.activeSource,
-                        });
-                    } else if (m?.action === 'update-audio-data') {
-                        w.__audioFrameCount++;
-                    }
-                },
-            );
+            chrome.runtime.onMessage.addListener((m: Ack & { action?: string }) => {
+                if (m?.action === 'restart-capture-ack') {
+                    w.__acks.push({ nonce: m.nonce ?? '', success: m.success ?? false, activeSource: m.activeSource });
+                } else if (m?.action === 'update-audio-data') {
+                    w.__audioFrameCount++;
+                }
+            });
         });
+    }
+
+    const readAcks = (page: Page) => page.evaluate(() => (window as unknown as { __acks: Ack[] }).__acks);
+
+    async function captureSelect(frame: FrameLocator) {
+        return frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement | null;
+            return select ? { value: select.value, disabled: select.disabled } : null;
+        });
+    }
+
+    test('Tab→Mic switch through extension action: success ack and mic audio frames flow', async () => {
+        const { seedPage, page: animationPage, frame, errors } = await openViaAction();
+        // Settings UI build + initial scene (sends startStream, primes offscreen currentStreamType)
+        await animationPage.waitForTimeout(1500);
+        await recordAcks(animationPage);
 
         // Flip the dropdown from Tab to Microphone
         const flip = await frame.locator('body').evaluate(() => {
@@ -2449,22 +1362,14 @@ test.describe('capture source live switching', () => {
         // onChange handler synchronously disables the select before dispatching restart
         expect(flip.disabledAfter).toBe(true);
 
-        // Ack must arrive and indicate success — this is the production path the prior test missed.
+        // Ack must arrive and indicate success
         await animationPage.waitForFunction(
             () => (window as unknown as { __acks: unknown[] }).__acks.length > 0,
             null,
             { timeout: 5000 },
         );
-        const acks = await animationPage.evaluate(
-            () =>
-                (
-                    window as unknown as {
-                        __acks: Array<{ nonce: string; success: boolean; activeSource?: string }>;
-                    }
-                ).__acks,
-        );
+        const acks = await readAcks(animationPage);
         expect(acks.length).toBe(1);
-        expect(typeof acks[0].nonce).toBe('string');
         expect(acks[0].nonce.length).toBeGreaterThan(0);
         expect(acks[0].success).toBe(true);
         expect(acks[0].activeSource).toBe('microphone');
@@ -2472,56 +1377,35 @@ test.describe('capture source live switching', () => {
         // Dropdown re-enables once the ack is handled. The 15 s is for the test's reads, not the
         // app: on GPU-less CI one read of the frame takes ~1-1.5 s, while the app re-enables the
         // select within ~250 ms of the ack. A select that never re-enables still fails.
-        await expect
-            .poll(
-                async () =>
-                    frame.locator('body').evaluate(() => {
-                        const rows = Array.from(document.querySelectorAll('.cr'));
-                        const row = rows.find((r) => r.textContent?.includes('Capture source'));
-                        return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
-                    }),
-                { timeout: 15000 },
-            )
-            .toBe(false);
+        await expect.poll(async () => (await captureSelect(frame))?.disabled, { timeout: 15000 }).toBe(false);
 
         // Audio frames must continue flowing on the mic stream after the switch. The fake mic
         // (--use-fake-device-for-media-stream) drives getUserMedia in the offscreen document,
         // and offscreen's capture loop emits update-audio-data on the runtime bus.
-        const beforeCount = await animationPage.evaluate(
-            () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
-        );
+        const countFrames = () =>
+            animationPage.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
+        const beforeCount = await countFrames();
         await animationPage.waitForTimeout(1500);
-        const afterCount = await animationPage.evaluate(
-            () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
-        );
-        expect(afterCount - beforeCount).toBeGreaterThanOrEqual(10);
+        expect((await countFrames()) - beforeCount).toBeGreaterThanOrEqual(10);
 
+        expectNoUnexpectedErrors(errors);
         await animationPage.close();
         await seedPage.close();
     });
 
-    test('concurrent restart-capture rejects the second request with a nonce-matched ack', async () => {
-        const page = await captureContext.newPage();
-        await page.setViewportSize({ width: 1600, height: 900 });
-        await page.goto(`chrome-extension://${captureExtensionId}/animationWindow.html`);
-        const frame = page.frameLocator('#theFrame');
-        await frame.locator('body').waitFor({ state: 'attached' });
-        await page.waitForTimeout(800);
+    test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
+        const { seedPage, page, errors } = await openViaAction();
+        await recordAcks(page);
 
-        // Fire two restartCapture messages back-to-back via the runtime bus.
-        // Background's in-flight guard should immediately reject the second one.
-        const acks = await page.evaluate(async () => {
-            const collected: Array<{ nonce: string; success: boolean }> = [];
-            chrome.runtime.onMessage.addListener((m: { action?: string; nonce?: string; success?: boolean }) => {
-                if (m?.action === 'restart-capture-ack') {
-                    collected.push({ nonce: m.nonce ?? '', success: m.success ?? false });
-                }
-            });
+        // A (Tab→Mic) stays in flight while the animation window primes mic permission. B arrives
+        // meanwhile and must be rejected without disturbing A. Without background's in-flight guard,
+        // B would take over pendingRestartNonce and A would never be acked.
+        await page.evaluate(() => {
             chrome.runtime.sendMessage({
                 target: 'background',
                 action: 'restart-capture',
                 nonce: 'nonce-A',
-                source: 'tab',
+                source: 'microphone',
             });
             chrome.runtime.sendMessage({
                 target: 'background',
@@ -2529,23 +1413,22 @@ test.describe('capture source live switching', () => {
                 nonce: 'nonce-B',
                 source: 'tab',
             });
-            await new Promise((r) => setTimeout(r, 3000));
-            return collected;
         });
 
-        const noncesAcked = new Set(acks.map((a) => a.nonce));
-        expect(noncesAcked.has('nonce-A')).toBe(true);
-        expect(noncesAcked.has('nonce-B')).toBe(true);
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        const acks = await readAcks(page);
+        expect(acks.map((a) => a.nonce)).toEqual(['nonce-B', 'nonce-A']);
+        expect(acks[0].success).toBe(false);
+        expect(acks[1]).toEqual({ nonce: 'nonce-A', success: true, activeSource: 'microphone' });
 
-        // The guard explicitly rejects concurrent requests — nonce-B (arrives while A is in flight) must be success=false
-        const ackB = acks.find((a) => a.nonce === 'nonce-B');
-        expect(ackB?.success).toBe(false);
-
+        expectNoUnexpectedErrors(errors);
         await page.close();
+        await seedPage.close();
     });
 
     test('microphone permission failure emits failure ack and re-enables the dropdown', async () => {
         const page = await captureContext.newPage();
+        const errors = collectErrors(page);
         // Force the animation window's getUserMedia to reject — simulates user clicking "Block"
         await page.addInitScript(() => {
             const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -2559,28 +1442,11 @@ test.describe('capture source live switching', () => {
             };
         });
         await page.setViewportSize({ width: 1600, height: 900 });
-
-        const consoleErrors: string[] = [];
-        page.on('console', (m) => {
-            if (m.type() === 'error') consoleErrors.push(m.text());
-        });
-
         await page.goto(`chrome-extension://${captureExtensionId}/animationWindow.html`);
         const frame = page.frameLocator('#theFrame');
-        await frame.locator('body').waitFor({ state: 'attached' });
+        await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
         await page.waitForTimeout(1000);
-
-        await page.evaluate(() => {
-            (window as unknown as { __acks: Array<{ nonce: string; success: boolean }> }).__acks = [];
-            chrome.runtime.onMessage.addListener((m: { action?: string; nonce?: string; success?: boolean }) => {
-                if (m?.action === 'restart-capture-ack') {
-                    (window as unknown as { __acks: Array<{ nonce: string; success: boolean }> }).__acks.push({
-                        nonce: m.nonce ?? '',
-                        success: m.success ?? false,
-                    });
-                }
-            });
-        });
+        await recordAcks(page);
 
         await frame.locator('body').evaluate(() => {
             const rows = Array.from(document.querySelectorAll('.cr'));
@@ -2594,33 +1460,17 @@ test.describe('capture source live switching', () => {
         await page.waitForFunction(() => (window as unknown as { __acks: unknown[] }).__acks.length > 0, null, {
             timeout: 5000,
         });
-        const acks = await page.evaluate(
-            () => (window as unknown as { __acks: Array<{ nonce: string; success: boolean }> }).__acks,
-        );
-        expect(acks[0].success).toBe(false);
+        expect((await readAcks(page))[0].success).toBe(false);
 
-        // Dropdown must re-enable after the failure ack
-        await expect
-            .poll(
-                async () =>
-                    frame.locator('body').evaluate(() => {
-                        const rows = Array.from(document.querySelectorAll('.cr'));
-                        const row = rows.find((r) => r.textContent?.includes('Capture source'));
-                        return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
-                    }),
-                { timeout: 15000 },
-            )
-            .toBe(false);
+        // Dropdown must re-enable after the failure ack, back on Tab
+        await expect.poll(async () => (await captureSelect(frame))?.disabled, { timeout: 15000 }).toBe(false);
+        expect((await captureSelect(frame))?.value).toBe('tab');
 
-        // The mic-prime failure path logs a permission warning — proves we hit the denial branch, not the animationWindowId-null branch
-        expect(consoleErrors.some((e) => e.toLowerCase().includes('microphone permission denied'))).toBe(true);
-
-        const droppedBackToTab = await frame.locator('body').evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('.cr'));
-            const row = rows.find((r) => r.textContent?.includes('Capture source'));
-            return (row?.querySelector('select') as HTMLSelectElement | null)?.value ?? '';
-        });
-        expect(droppedBackToTab).toBe('tab');
+        // The mic-prime failure path logs this on purpose (animationWindow/main.js), proving the
+        // denial branch ran; nothing else may be logged
+        const denial = /Microphone permission denied/;
+        expect(errors.some((e) => denial.test(e))).toBe(true);
+        expectNoUnexpectedErrors(errors, [denial]);
 
         await page.close();
     });
