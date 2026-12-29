@@ -34,6 +34,12 @@ jobs:
         run: pnpm run check:scenes
       - name: Type check
         run: pnpm run compile
+      # A permission/CSP/commands change fails here until scripts/manifest-snapshot.json
+      # is updated in the same PR.
+      - name: Build extension
+        run: pnpm run build
+      - name: Manifest security snapshot
+        run: pnpm run check:manifest
 
   e2e:
     # Pinned (not ubuntu-latest): relies on the image's preinstalled xvfb-run.

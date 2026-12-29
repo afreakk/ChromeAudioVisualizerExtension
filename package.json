@@ -16,6 +16,7 @@
         "lint": "biome check",
         "lint:fix": "biome check --write",
         "check:scenes": "bash scripts/check-scene-registration.sh",
+        "check:manifest": "node scripts/check-manifest.mjs",
         "postinstall": "wxt prepare"
     },
     "devDependencies": {
