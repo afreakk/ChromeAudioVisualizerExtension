@@ -633,6 +633,11 @@ test('audio data and scene control flow over chrome.runtime to the animation win
     await page.close();
 });
 
+// Butterchurn now renders on the animation window's main thread. On GPU-less CI (SwiftShader)
+// each frame holds it for ~110-175 ms and every test read of the page takes ~300 ms, so this
+// test's ~65 round trips overran the generic 15 s budget. A real GPU takes ~1 ms per frame.
+const BUTTERCHURN_STEREO_TIMEOUT = 45_000;
+
 test('butterchurn stereo audio path builds and processes without errors', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
@@ -766,7 +771,7 @@ test('butterchurn stereo audio path builds and processes without errors', async 
             path: path.join(SCREENSHOTS_DIR, 'Butterchurn_stereo.png'),
             fullPage: true,
         });
-    }, PER_SCENE_TIMEOUT);
+    }, BUTTERCHURN_STEREO_TIMEOUT);
 
     // Check for critical JS errors during stereo audio processing
     const criticalPageErrors = pageErrors.filter(
@@ -2542,6 +2547,16 @@ test('embedded settings UI writes directly to localStorage (no proxy)', async ()
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
     await page.waitForTimeout(1000);
+    // Use a light 2D scene: the default (Butterchurn) holds the main thread for 110+ ms per
+    // frame on GPU-less CI (SwiftShader), which slows every click and read. The scene does
+    // not matter to this check.
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
 
     // Toggle "Show FPS" in the embedded dat.gui. Its onChange calls saveSettings(),
     // which now writes localStorage directly — the sandbox→parent postMessage save
