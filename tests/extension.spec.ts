@@ -2625,3 +2625,156 @@ test.describe('capture source live switching', () => {
         await page.close();
     });
 });
+
+// Regression coverage for #19: initiateStream() must release MediaStream tracks and close
+// any created AudioContext if setup throws after getUserMedia().
+test.describe('offscreen initiateStream cleanup on failure', () => {
+    async function runOffscreenFailureScenario(
+        failureMode: 'constructor-throws' | 'setup-throws' | 'close-rejects',
+    ): Promise<{ events: string[]; captureIsActive: boolean | undefined; recoverySent: boolean }> {
+        const page = await context.newPage();
+        try {
+            await page.addInitScript((mode: string) => {
+                const events: string[] = [];
+                (window as unknown as { __events: string[] }).__events = events;
+
+                const origSetTimeout = window.setTimeout.bind(window);
+                window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+                    events.push('recovery.scheduled');
+                    return origSetTimeout(handler, timeout, ...args);
+                }) as typeof window.setTimeout;
+
+                const fakeStream = {
+                    getTracks: () => [
+                        {
+                            stop: () => {
+                                events.push('track.stop');
+                            },
+                        },
+                        {
+                            stop: () => {
+                                events.push('track.stop');
+                            },
+                        },
+                    ],
+                } as unknown as MediaStream;
+
+                (navigator.mediaDevices as { getUserMedia: typeof navigator.mediaDevices.getUserMedia }).getUserMedia =
+                    async () => {
+                        events.push('getUserMedia');
+                        return fakeStream;
+                    };
+
+                class FailingAudioContext {
+                    constructor() {
+                        events.push('audioContext.construct');
+                        if (mode === 'constructor-throws') {
+                            throw new Error('Synthetic AudioContext constructor failure');
+                        }
+                    }
+
+                    createMediaStreamSource(): MediaStreamAudioSourceNode {
+                        events.push('audioContext.createMediaStreamSource');
+                        throw new Error('Synthetic createMediaStreamSource failure');
+                    }
+
+                    close(): Promise<void> {
+                        events.push('audioContext.close.start');
+                        return new Promise<void>((resolve, reject) => {
+                            origSetTimeout(() => {
+                                events.push('audioContext.close.end');
+                                if (mode === 'close-rejects') {
+                                    reject(new Error('Synthetic AudioContext close failure'));
+                                } else {
+                                    resolve();
+                                }
+                            }, 50);
+                        });
+                    }
+                }
+
+                (window as unknown as { AudioContext: unknown }).AudioContext = FailingAudioContext;
+            }, failureMode);
+
+            await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+            await page.waitForLoadState('load');
+
+            let sw = context.serviceWorkers()[0];
+            if (!sw) {
+                sw = await context.waitForEvent('serviceworker');
+            }
+
+            const recoveryPromise = sw.evaluate(() => {
+                return new Promise<boolean>((resolve) => {
+                    const timeout = setTimeout(() => {
+                        chrome.runtime.onMessage.removeListener(listener);
+                        resolve(false);
+                    }, 3000);
+                    function listener(msg: { target?: string; action?: string; source?: string }) {
+                        if (
+                            msg?.target === 'background' &&
+                            msg?.action === 'initiate-stream' &&
+                            msg?.source === 'tab'
+                        ) {
+                            clearTimeout(timeout);
+                            chrome.runtime.onMessage.removeListener(listener);
+                            resolve(true);
+                        }
+                    }
+                    chrome.runtime.onMessage.addListener(listener);
+                });
+            });
+
+            await sw.evaluate(() => {
+                chrome.runtime.sendMessage({
+                    target: 'offscreen',
+                    action: 'initiate-stream',
+                    streamId: 'fake-tab-stream-id',
+                    source: 'tab',
+                });
+            });
+
+            const recoverySent = await recoveryPromise;
+            const result = await page.evaluate(() => ({
+                events: (window as unknown as { __events: string[] }).__events,
+                captureIsActive: (window as unknown as { captureIsActive?: boolean }).captureIsActive,
+            }));
+
+            return { ...result, recoverySent };
+        } finally {
+            await page.close();
+        }
+    }
+
+    test('stops captured stream tracks before scheduling recovery when new AudioContext() throws', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('constructor-throws');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events.indexOf('track.stop')).toBeLessThan(events.indexOf('recovery.scheduled'));
+    });
+
+    test('stops tracks and closes AudioContext before scheduling recovery when graph setup throws', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('setup-throws');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events).toContain('audioContext.close.start');
+        expect(events).toContain('audioContext.close.end');
+        expect(events.lastIndexOf('track.stop')).toBeLessThan(events.indexOf('recovery.scheduled'));
+        expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
+    });
+
+    test('still schedules recovery if AudioContext.close() rejects during failure cleanup', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('close-rejects');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events).toContain('audioContext.close.start');
+        expect(events).toContain('audioContext.close.end');
+        expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
+    });
+});
