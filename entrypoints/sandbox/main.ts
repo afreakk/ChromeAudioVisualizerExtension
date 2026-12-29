@@ -2,8 +2,10 @@ import type { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
 import type { SetSceneSettingsEvent } from '@/src/scene/events/setSceneSettingsEvent';
 import type { IScene } from '@/src/scene/scene';
 import { SceneManager } from '@/src/scene/sceneManager';
+import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
+import { getRandomPreset } from '@/src/scene/scenes/butterchurn/setting';
 import { SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import {
     type AnimationReadyEvent,
@@ -40,11 +42,14 @@ let settingsUserInterface = new SettingsUserInterface(false);
 // Scene last switched to, so a lost WebGL context can rebuild it (see webglcontextlost below)
 let currentSceneName: string | null = null;
 let contextLossRebuildTimer: ReturnType<typeof setTimeout> | undefined;
+let contextLossRebuilt = false;
 function sceneSwitched(sceneName: string) {
     currentSceneName = sceneName;
-    // A scene switch replaces a scene whose context was lost: no rebuild needed
+    // A scene switch replaces a scene whose context was lost: no rebuild needed, and the next loss
+    // may rebuild again
     clearTimeout(contextLossRebuildTimer);
     contextLossRebuildTimer = undefined;
+    contextLossRebuilt = false;
 }
 
 // Consolidated message listener - handles all postMessage events
@@ -157,12 +162,12 @@ window.addEventListener(messageAction.setScene, (event) => {
 });
 
 // A lost WebGL context (GPU reset, driver update, sleep/resume, GPU process crash) leaves the scene
-// black until it is rebuilt. Rebuild it with a fresh instance and its current settings through the
-// normal scene switch. Capture phase, because context events don't bubble. Back off and give up
-// after a few rebuilds in a row, so an unavailable GPU can't cause a rebuild storm.
-const MAX_CONTEXT_LOSS_REBUILDS = 3;
-const CONTEXT_LOSS_QUIET_MS = 60_000; // a loss after this long without one starts a new count
-let contextLossRebuilds = 0;
+// black until it is rebuilt. Rebuild it once, with a fresh instance and its current settings, through
+// the normal scene switch. Capture phase, because context events don't bubble.
+// Only once per loss episode: if the scene itself reset the GPU, running it again could reset it again,
+// and Chrome blocks WebGL for the extension after a second context loss within 2 minutes (and turns
+// off GPU acceleration after 3 GPU process crashes). A user scene switch starts a new episode.
+const CONTEXT_LOSS_EPISODE_MS = 120_000; // a loss after this long without one starts a new episode
 let lastContextLossTime = -Infinity;
 // No preventDefault(): that asks the browser to restore the old context, which the fresh scene
 // instance never uses.
@@ -171,25 +176,37 @@ document.addEventListener(
     () => {
         if (contextLossRebuildTimer !== undefined) return;
         const now = Date.now(); // wall clock: performance.now() may not advance during system sleep
-        if (now - lastContextLossTime >= CONTEXT_LOSS_QUIET_MS) contextLossRebuilds = 0;
+        if (now - lastContextLossTime >= CONTEXT_LOSS_EPISODE_MS) contextLossRebuilt = false;
         lastContextLossTime = now;
-        if (contextLossRebuilds >= MAX_CONTEXT_LOSS_REBUILDS) {
+        if (contextLossRebuilt) {
             // biome-ignore lint/suspicious/noConsole: explain the black scene in the sandbox console
             console.warn('WebGL context lost again; not rebuilding the scene. Switch scene or reopen the window.');
             return;
         }
-        contextLossRebuilds++;
-        contextLossRebuildTimer = setTimeout(
-            () => {
-                contextLossRebuildTimer = undefined;
-                const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
-                if (createScene) sceneManager.setScene(createScene(), sceneManager.currentSettings);
-            },
-            1000 * 3 ** (contextLossRebuilds - 1), // 1s, 3s, 9s
-        );
+        contextLossRebuilt = true;
+        contextLossRebuildTimer = setTimeout(() => {
+            contextLossRebuildTimer = undefined;
+            rebuildAfterContextLoss();
+        }, 1000);
     },
     true,
 );
+
+function rebuildAfterContextLoss() {
+    const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
+    if (!createScene) return;
+    let settings = sceneManager.currentSettings;
+    const runningPreset = (settings as { preset?: unknown }).preset;
+    if (currentSceneName === sceneNames.Butterchurn && typeof runningPreset === 'string') {
+        // The running preset's shaders may be what reset the GPU: rebuild with another one, keeping
+        // the other settings, and let the settings UI follow as for automatic preset cycling.
+        let preset = getRandomPreset();
+        for (let i = 0; i < 10 && preset === runningPreset; i++) preset = getRandomPreset();
+        settings = { ...settings, preset };
+        window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: preset }));
+    }
+    sceneManager.setScene(createScene(), settings);
+}
 
 window.addEventListener(messageAction.setSceneSettings, (event) => {
     const customEvent = event as CustomEvent<{ event: SetSceneSettingsEvent }>;

@@ -1641,7 +1641,7 @@ test('a WebGL scene recovers from a lost context with its custom scene settings'
     await page.close();
 });
 
-test('butterchurn recovers when its WebGL context is lost', async () => {
+test('butterchurn recovers from a lost WebGL context with a different preset', async () => {
     const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
     const sandbox = getSandboxFrame(page);
     await installRafCounter(sandbox);
@@ -1649,20 +1649,24 @@ test('butterchurn recovers when its WebGL context is lost', async () => {
     expect((await readCanvas(frame)).type).toBe('webgl2');
 
     await markAllCanvases(sandbox);
+    const presetAtLoss = await butterchurnPreset(frame);
+    expect(presetAtLoss).toBeTruthy();
     expect(await loseSceneWebGLContext(sandbox, 'webgl2')).toBe(true);
 
-    // A fresh Butterchurn (new canvas, live WebGL2 context) replaces the dead one and renders
+    // A fresh Butterchurn (new canvas, live WebGL2 context) replaces the dead one and renders...
     expect(await waitForFreshWebGLCanvas(sandbox, 30000, 'webgl2')).toBe(true);
     expect(await frame.locator('canvas').count()).toBe(1);
     expect(await renderFramesWhilePumping(page, sandbox, 30, 'butterchurn')).toBeGreaterThan(0);
-    const r = await readCanvas(frame);
-    expect(r.contextLost).toBe(false);
+    expect((await readCanvas(frame)).contextLost).toBe(false);
+    // ...with another preset than the one running at the loss (it may have reset the GPU); the
+    // settings UI follows it
+    await expect.poll(() => butterchurnPreset(frame)).not.toBe(presetAtLoss);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
-test('repeated WebGL context loss rebuilds a bounded number of times and keeps the window alive', async () => {
+test('repeated WebGL context loss rebuilds once, and again only after a scene switch', async () => {
     const { page, frame, errors } = await openAnimationPage();
     const sandbox = getSandboxFrame(page);
     await installRafCounter(sandbox);
@@ -1690,19 +1694,25 @@ test('repeated WebGL context loss rebuilds a bounded number of times and keeps t
     expect(await loseSceneWebGLContext(sandbox)).toBe(true);
 
     const rebuilds = () => sandbox.evaluate(() => (window as unknown as { __rebuilds: number }).__rebuilds);
-    // A few backed-off rebuilds (1 s, 3 s, 9 s), then it gives up
-    await expect.poll(rebuilds, { timeout: 30_000 }).toBe(3);
+    // One rebuild (1 s later); its loss gives up instead of rebuilding again
+    await expect.poll(rebuilds, { timeout: 10_000 }).toBe(1);
     await expect.poll(() => giveUpWarnings.length, { timeout: 10_000 }).toBe(1);
     // The window isn't frozen and no further rebuilds happen
-    expect(await renderFramesWhilePumping(page, sandbox, 120)).toBeGreaterThan(0);
-    expect(await rebuilds()).toBe(3);
+    expect(await renderFramesWhilePumping(page, sandbox, 240)).toBeGreaterThan(0);
+    expect(await rebuilds()).toBe(1);
     expect(giveUpWarnings).toHaveLength(1);
 
-    // Once the GPU is back, switching scene works again
+    // Once the GPU is back, switching scene works again...
     await sandbox.evaluate(() => (window as unknown as { __gpuDown: MutationObserver }).__gpuDown.disconnect());
     await switchScene(page, frame, sceneNames.ChromaWave);
     expect(await waitForFreshWebGLCanvas(sandbox, 5000)).toBe(true);
     expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
+
+    // ...and the switch started a new episode: the next loss is rebuilt again
+    await markAllCanvases(sandbox);
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+    expect(await waitForFreshWebGLCanvas(sandbox, 8000)).toBe(true);
+    expect(giveUpWarnings).toHaveLength(1);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
