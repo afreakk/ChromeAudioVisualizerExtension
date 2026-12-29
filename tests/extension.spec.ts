@@ -951,13 +951,15 @@ test('FPS emission requires a valid message source', async () => {
     // Phase 1: FPS events are flowing
     expect(await collectFpsReports(sw, 1, 6000)).toHaveLength(1);
 
-    // Phase 2: null the message holder inside the sandbox iframe
-    await frame.locator('body').evaluate(() => {
+    // Phase 2: null the message holder inside the sandbox iframe and watch two FPS intervals. A
+    // report already in flight when the holder was nulled can land a few ms later: count only
+    // reports received after that.
+    const watching = collectFpsReports(sw, Number.MAX_SAFE_INTEGER, 4500);
+    const nulledAt = await frame.locator('body').evaluate(() => {
         (window as unknown as { sandboxEventMessageHolder: unknown }).sandboxEventMessageHolder = null;
+        return Date.now();
     });
-    // Let any in-flight postMessage events settle before listening
-    await page.waitForTimeout(200);
-    expect(await collectFpsReports(sw, 1, 3000)).toHaveLength(0);
+    expect((await watching).filter((r) => r.receivedAt > nulledAt + 100)).toEqual([]);
 
     // Phase 3: any message to the sandbox re-sets the holder
     const resumed = collectFpsReports(sw, 1, 6000);
@@ -1145,11 +1147,21 @@ test('rapid scene switching does not leak canvases or crash', async () => {
         'ParticleCircle',
         'HexagonPulse',
     ];
+    // Each handled set-scene makes the sandbox post start-stream to the animation window
+    await page.evaluate(() => {
+        const w = window as unknown as { __scenesBuilt: number };
+        w.__scenesBuilt = 0;
+        window.addEventListener('message', (e: MessageEvent) => {
+            if (e.data?.action === 'start-stream') w.__scenesBuilt++;
+        });
+    });
     for (const sceneName of rapidScenes) {
         await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings: {} });
         await page.waitForTimeout(50);
     }
-    await page.waitForTimeout(2000);
+    await expect
+        .poll(() => page.evaluate(() => (window as unknown as { __scenesBuilt: number }).__scenesBuilt))
+        .toBe(rapidScenes.length);
     await expect(frame.locator('canvas')).toHaveCount(1);
 
     // The final scene (HexagonPulse, 2D) takes audio and draws
@@ -1439,9 +1451,13 @@ test.describe('capture source live switching', () => {
 
     test('Tab→Mic switch through extension action: success ack and mic audio frames flow', async () => {
         const { seedPage, page: animationPage, frame, errors } = await openViaAction();
-        // Settings UI build + initial scene (sends startStream, primes offscreen currentStreamType)
-        await animationPage.waitForTimeout(1500);
         await recordAcks(animationPage);
+        const countFrames = () =>
+            animationPage.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
+        // The initial scene is built, so the sandbox has sent start-stream (offscreen knows the
+        // stream type). Tab capture itself cannot start here: dispatching onClicked does not grant
+        // the activeTab invocation getMediaStreamId needs, so no tab frames are expected.
+        await frame.locator('canvas').first().waitFor({ state: 'attached' });
 
         // Flip the dropdown from Tab to Microphone
         const flip = await frame.locator('body').evaluate(() => {
@@ -1458,11 +1474,7 @@ test.describe('capture source live switching', () => {
         expect(flip.disabledAfter).toBe(true);
 
         // Ack must arrive and indicate success
-        await animationPage.waitForFunction(
-            () => (window as unknown as { __acks: unknown[] }).__acks.length > 0,
-            null,
-            { timeout: 5000 },
-        );
+        await expect.poll(async () => (await readAcks(animationPage)).length, { timeout: 15_000 }).toBeGreaterThan(0);
         const acks = await readAcks(animationPage);
         expect(acks.length).toBe(1);
         expect(acks[0].nonce.length).toBeGreaterThan(0);
@@ -1477,11 +1489,10 @@ test.describe('capture source live switching', () => {
         // Audio frames must continue flowing on the mic stream after the switch. The fake mic
         // (--use-fake-device-for-media-stream) drives getUserMedia in the offscreen document,
         // and offscreen's capture loop emits update-audio-data on the runtime bus.
-        const countFrames = () =>
-            animationPage.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
         const beforeCount = await countFrames();
-        await animationPage.waitForTimeout(1500);
-        expect((await countFrames()) - beforeCount).toBeGreaterThanOrEqual(10);
+        await expect
+            .poll(async () => (await countFrames()) - beforeCount, { timeout: 15_000 })
+            .toBeGreaterThanOrEqual(10);
 
         expectNoUnexpectedErrors(errors);
         await animationPage.close();
@@ -1540,7 +1551,6 @@ test.describe('capture source live switching', () => {
         await page.goto(`chrome-extension://${captureExtensionId}/animationWindow.html`);
         const frame = page.frameLocator('#theFrame');
         await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
-        await page.waitForTimeout(1000);
         await recordAcks(page);
 
         await frame.locator('body').evaluate(() => {
@@ -1552,9 +1562,7 @@ test.describe('capture source live switching', () => {
             select.dispatchEvent(new Event('change', { bubbles: true }));
         });
 
-        await page.waitForFunction(() => (window as unknown as { __acks: unknown[] }).__acks.length > 0, null, {
-            timeout: 5000,
-        });
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 15_000 }).toBeGreaterThan(0);
         expect((await readAcks(page))[0].success).toBe(false);
 
         // Dropdown must re-enable after the failure ack, back on Tab
