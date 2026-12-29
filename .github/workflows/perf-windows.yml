@@ -1,9 +1,11 @@
 name: Perf (Windows, no GPU)
-# Throwaway measurement for the perf/sandbox-iframe candidate: 12.2.3 vs 12.3.0 vs this branch in
-# Google Chrome Stable on a GPU-less Windows runner. Copied from perf/windows-warp.
+# Throwaway measurement for the perf/sandbox-iframe candidate: 12.2.3 vs 12.3.0 vs the current
+# head of perf/sandbox-iframe, in Google Chrome Stable on a GPU-less Windows runner. Copied from
+# perf/windows-warp. Lives on perf/sandbox-iframe-measure so the candidate PR holds only app and
+# test changes; re-run by pushing here or re-running a previous run.
 on:
   push:
-    branches: [perf/sandbox-iframe]
+    branches: [perf/sandbox-iframe-measure]
   workflow_dispatch:
     inputs:
       reps:
@@ -30,6 +32,10 @@ jobs:
         with:
           ref: release/12.3.0
           path: v1230
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: perf/sandbox-iframe
+          path: cand
       # release/12.3.0 and v12.2.3 have no packageManager field: pin the major like ci.yml.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -55,7 +61,8 @@ jobs:
       - name: Build 12.3.0
         working-directory: v1230
         run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5
-      - name: Build candidate (this branch)
+      - name: Build candidate (perf/sandbox-iframe)
+        working-directory: cand
         run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5
       - name: Install harness deps
         run: npm install --prefix perf --no-save --no-package-lock playwright-core@1.66.1
@@ -73,7 +80,7 @@ jobs:
         env:
           EXT_1223: ${{ github.workspace }}\v1223\.output\chrome-mv3
           EXT_1230: ${{ github.workspace }}\v1230\.output\chrome-mv3
-          EXT_CAND: ${{ github.workspace }}\.output\chrome-mv3
+          EXT_CAND: ${{ github.workspace }}\cand\.output\chrome-mv3
           CHROME_PATH: ${{ steps.cft.outputs.path }}
           OUTDIR: ${{ github.workspace }}\perf-results
           REPS: ${{ inputs.reps || '3' }}
