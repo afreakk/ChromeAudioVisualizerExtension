@@ -5,10 +5,14 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       npm-minor-patch:
         applies-to: version-updates
         patterns: ['*']
+        # wxt is 0.x: its minors can break, so it gets its own PRs.
+        exclude-patterns: [wxt]
         update-types: [minor, patch]
     ignore:
       # Must match the Chromium/driver from flake.lock (nixpkgs playwright-driver); bump both together.
@@ -19,6 +23,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     groups:
       actions-minor-patch:
         applies-to: version-updates
