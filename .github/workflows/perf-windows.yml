@@ -1,0 +1,91 @@
+name: Perf (Windows, no GPU)
+# Throwaway measurement for the perf/sandbox-iframe candidate: 12.2.3 vs 12.3.0 vs this branch in
+# Google Chrome Stable on a GPU-less Windows runner. Copied from perf/windows-warp.
+on:
+  push:
+    branches: [perf/sandbox-iframe]
+  workflow_dispatch:
+    inputs:
+      reps:
+        description: runs per cell
+        default: '3'
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v12.2.3
+          path: v1223
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: release/12.3.0
+          path: v1230
+      # release/12.3.0 and v12.2.3 have no packageManager field: pin the major like ci.yml.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Runner and Chrome info
+        shell: pwsh
+        run: |
+          "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion"
+          (Get-Item "C:\Program Files\Google\Chrome\Application\chrome.exe").VersionInfo.ProductVersion
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, VideoProcessor, CurrentHorizontalResolution, CurrentVerticalResolution | Format-List
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+          "{0:N1} GB RAM" -f ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+          "Chrome policies (HKLM/HKCU):"
+          reg query "HKLM\SOFTWARE\Policies\Google\Chrome" /s 2>$null
+          reg query "HKCU\SOFTWARE\Policies\Google\Chrome" /s 2>$null
+          $global:LASTEXITCODE = 0
+      - name: Build 12.2.3
+        working-directory: v1223
+        run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5
+      - name: Build 12.3.0
+        working-directory: v1230
+        run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5
+      - name: Build candidate (this branch)
+        run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5
+      - name: Install harness deps
+        run: npm install --prefix perf --no-save --no-package-lock playwright-core@1.66.1
+      - name: Chrome for Testing of the same version (fallback if Stable refuses to load the extension)
+        id: cft
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $v = (Get-Item "C:\Program Files\Google\Chrome\Application\chrome.exe").VersionInfo.ProductVersion
+          npx --yes @puppeteer/browsers@3.3.3 install "chrome@$v" --path "$env:RUNNER_TEMP\cft" | Tee-Object -FilePath cft.txt
+          $line = (Get-Content cft.txt | Select-Object -Last 1).Trim(); $p = $line.Substring($line.IndexOf(" ") + 1)
+          "path=$p" >> $env:GITHUB_OUTPUT
+      - name: Measure
+        timeout-minutes: 120
+        env:
+          EXT_1223: ${{ github.workspace }}\v1223\.output\chrome-mv3
+          EXT_1230: ${{ github.workspace }}\v1230\.output\chrome-mv3
+          EXT_CAND: ${{ github.workspace }}\.output\chrome-mv3
+          CHROME_PATH: ${{ steps.cft.outputs.path }}
+          OUTDIR: ${{ github.workspace }}\perf-results
+          REPS: ${{ inputs.reps || '3' }}
+        run: node perf/matrix.cjs
+      - name: Summary
+        if: always()
+        run: |
+          echo "Runner image: $ImageOS $ImageVersion" >> "$GITHUB_STEP_SUMMARY"
+          node perf/summarize.cjs perf-results | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-results
+          path: perf-results/
+          retention-days: 14
