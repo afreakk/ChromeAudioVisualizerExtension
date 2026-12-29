@@ -21,8 +21,9 @@ const EXTENSION_PATH = path.resolve(__dirname, '../.output/chrome-mv3');
 // time). A step pumps ~5 s of audio and reads the canvas 5 times; one read can take >1 s on CI.
 const PER_SCENE_TIMEOUT = 30_000;
 // Butterchurn on GPU-less CI (SwiftShader): ~5 s to build, ~5 s per full-canvas readback on a
-// slow runner, so it gets more room (it reads the canvas only twice).
-const BUTTERCHURN_TIMEOUT = 45_000;
+// slow runner, and up to 5 reads while a dark preset blends in. Its step took up to 35 s in 10 CI
+// runs, so it gets 90 s before it counts as hung.
+const BUTTERCHURN_TIMEOUT = 90_000;
 
 function sceneTimeout(sceneName: string): number {
     return sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT;
