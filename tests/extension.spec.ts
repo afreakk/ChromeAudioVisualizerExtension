@@ -602,17 +602,16 @@ test('audio data and scene control flow over chrome.runtime to the animation win
 
     // When the animation window builds a scene, sceneManager sends start-stream to
     // offscreen DIRECTLY over chrome.runtime (was sandbox→parent→runtime relay).
-    // The service worker can observe it. Start listening BEFORE triggering.
-    const reverseRelayPromise = sw.evaluate(() => {
-        return new Promise<boolean>((resolve) => {
-            const timeout = setTimeout(() => resolve(false), 5000);
-            chrome.runtime.onMessage.addListener(function listener(msg: any) {
-                if (msg.target === 'offscreen' && msg.action === 'start-stream') {
-                    clearTimeout(timeout);
-                    chrome.runtime.onMessage.removeListener(listener);
-                    resolve(true);
-                }
-            });
+    // The service worker can observe it. Install the listener and wait until it is in
+    // place before triggering, so the message cannot arrive first.
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as { __startStreamSeen: boolean };
+        g.__startStreamSeen = false;
+        chrome.runtime.onMessage.addListener(function listener(msg: { target?: string; action?: string }) {
+            if (msg?.target === 'offscreen' && msg?.action === 'start-stream') {
+                chrome.runtime.onMessage.removeListener(listener);
+                g.__startStreamSeen = true;
+            }
         });
     });
 
@@ -624,8 +623,12 @@ test('audio data and scene control flow over chrome.runtime to the animation win
         sceneSettings: {},
     });
 
-    const relayResult = await reverseRelayPromise;
-    expect(relayResult).toBe(true);
+    // 15 s because one test read can take ~1-1.5 s on GPU-less CI.
+    await expect
+        .poll(() => sw.evaluate(() => (globalThis as unknown as { __startStreamSeen: boolean }).__startStreamSeen), {
+            timeout: 15000,
+        })
+        .toBe(true);
 
     await page.close();
 });
@@ -2571,12 +2574,17 @@ test('butterchurn preset cycle is forwarded to the settings window over chrome.r
     // CustomEvent to the settings window over chrome.runtime (was sandbox→parent
     // postMessage). Observe the runtime message from the service worker. Install the
     // listener and wait until it is in place, so the message cannot arrive first.
+    // Match on the preset name: the default Butterchurn scene may cycle on its own.
     type Forwarded = { target: string; action: string; preset: string };
     await serviceWorker.evaluate(() => {
         const g = globalThis as unknown as { __presetCycled: Forwarded | null };
         g.__presetCycled = null;
         chrome.runtime.onMessage.addListener(function listener(msg: Forwarded | undefined) {
-            if (msg?.action === 'butterchurn-preset-cycled' && msg?.target === 'settings') {
+            if (
+                msg?.action === 'butterchurn-preset-cycled' &&
+                msg?.target === 'settings' &&
+                msg?.preset === 'SomeNewPreset'
+            ) {
                 chrome.runtime.onMessage.removeListener(listener);
                 g.__presetCycled = { target: msg.target, action: msg.action, preset: msg.preset };
             }
