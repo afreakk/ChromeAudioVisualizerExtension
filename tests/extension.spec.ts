@@ -1500,8 +1500,7 @@ test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D s
     await expect(notice).toContainText("WebGL isn't available");
     await expect(frame.locator('canvas'), 'no empty canvas left behind').toHaveCount(0);
 
-    let webGlScenes = 0;
-    let scenes2d = 0;
+    const noticeShownFor: string[] = [];
     for (const scene of SCENES) {
         // Pick it in the "Select Scene" dropdown; the embedded UI switches the scene synchronously.
         const canvases = await frame.locator('body').evaluate((body, name) => {
@@ -1516,18 +1515,29 @@ test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D s
         }, scene);
         await pumpAudioFrames(page, 10, audioShapeFor(scene));
         if (canvases.length > 0) {
-            scenes2d++;
             expect(canvases, `${scene}: one 2D canvas, none left over`).toEqual(['2d']);
             await expect(notice, `${scene} is 2D: no notice`).toHaveCount(0);
             expect((await readCanvas(frame)).nonBlack, `${scene} draws`).toBeGreaterThan(0);
         } else {
-            webGlScenes++;
             await expect(notice, `${scene} needs WebGL: notice`).toBeVisible();
+            noticeShownFor.push(scene);
         }
     }
-    // Both kinds were covered (10 WebGL scenes, 11 2D today)
-    expect(webGlScenes).toBeGreaterThan(0);
-    expect(scenes2d).toBeGreaterThan(0);
+    // Exactly the WebGL scenes went without a canvas and showed the notice; every other scene drew in 2D
+    expect(noticeShownFor.sort()).toEqual(
+        [
+            sceneNames.Butterchurn,
+            sceneNames.ChromaWave,
+            sceneNames.CircleBurst,
+            sceneNames.Dancing3DCubes,
+            sceneNames.DancingCubes3DSinus,
+            sceneNames.DancingHorizon,
+            sceneNames.FrostFire,
+            sceneNames.PsychedelicCube,
+            sceneNames.SunFlower,
+            sceneNames.SynthBars,
+        ].sort(),
+    );
 
     expectNoUnexpectedErrors(errors);
     await page.close();
