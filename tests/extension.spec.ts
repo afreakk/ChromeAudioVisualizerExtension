@@ -794,7 +794,9 @@ async function installRafCounter(page: Page) {
     });
 }
 
-/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames. */
+/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames.
+ *  Assert > 0, not a frame rate: a dead loop gives exactly 0, while Butterchurn on GPU-less CI
+ *  (SwiftShader) can manage as few as 5 frames in a 20-frame pump window. */
 async function renderFramesWhilePumping(page: Page, numFrames: number): Promise<number> {
     const getCount = () => page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
     const before = await getCount();
@@ -843,7 +845,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
 
     // Baseline: the loop runs on Butterchurn with stereo data
     const framesWithStereo = await renderFramesWhilePumping(page, 20);
-    expect(framesWithStereo).toBeGreaterThan(5);
+    expect(framesWithStereo).toBeGreaterThan(0);
 
     // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
     for (let f = 0; f < 30; f++) {
@@ -857,7 +859,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
 
     // The render loop must still be running on Butterchurn
     const framesAfterMono = await renderFramesWhilePumping(page, 30);
-    expect(framesAfterMono).toBeGreaterThan(5);
+    expect(framesAfterMono).toBeGreaterThan(0);
 
     // Switching to a 2D scene afterwards must render (the issue's "blank screen")
     await postToSandbox(page, {
@@ -868,7 +870,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
     });
     await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
     const framesOnNextScene = await renderFramesWhilePumping(page, 30);
-    expect(framesOnNextScene).toBeGreaterThan(5);
+    expect(framesOnNextScene).toBeGreaterThan(0);
     const pixels = await countNonBlackPixels(page);
     expect(pixels.type).toBe('2d');
     expect(pixels.count).toBeGreaterThan(0);
@@ -904,7 +906,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
         sceneSettings: {},
     });
     await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
-    expect(await renderFramesWhilePumping(page, 20)).toBeGreaterThan(5);
+    expect(await renderFramesWhilePumping(page, 20)).toBeGreaterThan(0);
 
     // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
     await page.evaluate(() => {
@@ -917,7 +919,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
 
     // The loop keeps running while the scene throws, and the error is not logged every frame
     const framesWhileThrowing = await renderFramesWhilePumping(page, 60);
-    expect(framesWhileThrowing).toBeGreaterThan(5);
+    expect(framesWhileThrowing).toBeGreaterThan(0);
     expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
     expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
 
@@ -935,7 +937,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
         sceneSettings: {},
     });
     await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
-    expect(await renderFramesWhilePumping(page, 30)).toBeGreaterThan(5);
+    expect(await renderFramesWhilePumping(page, 30)).toBeGreaterThan(0);
     const pixels = await countNonBlackPixels(page);
     expect(pixels.type).toBe('2d');
     expect(pixels.count).toBeGreaterThan(0);
@@ -2567,21 +2569,17 @@ test('butterchurn preset cycle is forwarded to the settings window over chrome.r
 
     // The animation window forwards the in-window 'butterchurn-preset-cycled'
     // CustomEvent to the settings window over chrome.runtime (was sandbox→parent
-    // postMessage). Observe the runtime message from the service worker.
-    const forwardedPromise = serviceWorker.evaluate(() => {
-        return new Promise<{ target: string; action: string; preset: string } | null>((resolve) => {
-            const timeout = setTimeout(() => resolve(null), 5000);
-            chrome.runtime.onMessage.addListener(function listener(msg: {
-                target?: string;
-                action?: string;
-                preset?: string;
-            }) {
-                if (msg?.action === 'butterchurn-preset-cycled' && msg?.target === 'settings') {
-                    clearTimeout(timeout);
-                    chrome.runtime.onMessage.removeListener(listener);
-                    resolve({ target: msg.target!, action: msg.action!, preset: msg.preset! });
-                }
-            });
+    // postMessage). Observe the runtime message from the service worker. Install the
+    // listener and wait until it is in place, so the message cannot arrive first.
+    type Forwarded = { target: string; action: string; preset: string };
+    await serviceWorker.evaluate(() => {
+        const g = globalThis as unknown as { __presetCycled: Forwarded | null };
+        g.__presetCycled = null;
+        chrome.runtime.onMessage.addListener(function listener(msg: Forwarded | undefined) {
+            if (msg?.action === 'butterchurn-preset-cycled' && msg?.target === 'settings') {
+                chrome.runtime.onMessage.removeListener(listener);
+                g.__presetCycled = { target: msg.target, action: msg.action, preset: msg.preset };
+            }
         });
     });
 
@@ -2590,8 +2588,11 @@ test('butterchurn preset cycle is forwarded to the settings window over chrome.r
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
-    const received = await forwardedPromise;
-    expect(received).not.toBeNull();
+    // 15 s because one test read can take ~1-1.5 s on GPU-less CI.
+    const readReceived = () =>
+        serviceWorker.evaluate(() => (globalThis as unknown as { __presetCycled: Forwarded | null }).__presetCycled);
+    await expect.poll(readReceived, { timeout: 15000 }).not.toBeNull();
+    const received = await readReceived();
     expect(received!.target).toBe('settings');
     expect(received!.action).toBe('butterchurn-preset-cycled');
     expect(received!.preset).toBe('SomeNewPreset');
@@ -2777,7 +2778,9 @@ test.describe('capture source live switching', () => {
         expect(acks[0].success).toBe(true);
         expect(acks[0].activeSource).toBe('microphone');
 
-        // Dropdown re-enables once the ack is handled
+        // Dropdown re-enables once the ack is handled. The 15 s is for the test's reads, not the
+        // app: on GPU-less CI one read of the frame takes ~1-1.5 s, while the app re-enables the
+        // select within ~250 ms of the ack. A select that never re-enables still fails.
         await expect
             .poll(
                 async () =>
@@ -2786,7 +2789,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
@@ -2910,7 +2913,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
