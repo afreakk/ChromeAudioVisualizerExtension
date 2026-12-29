@@ -1,0 +1,169 @@
+name: Release
+# Push a vX.Y.Z tag on a default-branch commit: builds, tests and zips the extension,
+# then attaches the zip + SHA-256 to a DRAFT GitHub Release for that tag.
+# workflow_dispatch and PRs touching the release tooling are dry runs: same build/test/zip,
+# uploaded as a run artifact only.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/check-manifest.mjs
+      - scripts/check-release-version.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash # -eo pipefail (the implicit default is plain -e)
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    # Distinct from ci.yml's required `check`/`e2e` checks.
+    name: release-build
+    # Pinned (not ubuntu-latest): relies on the image's preinstalled xvfb-run.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the default branch, for the merge-base check
+          persist-credentials: false
+      # pnpm version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      # No dependency cache: the release build must not restore state written by other runs.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+
+      # Dry runs only warn: the branch usually still carries the live version.
+      - name: Check version against tag and releases
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRICT: ${{ github.ref_type == 'tag' }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version=$(jq -r .version package.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          VERSION=$version bash scripts/check-release-version.sh
+          if [ -n "$TAG" ] && ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::Tag $TAG is not on $DEFAULT_BRANCH; tag the merge commit"
+            exit 1
+          fi
+
+      - name: Lint (Biome)
+        run: pnpm run lint
+      - name: Scene registration consistency
+        run: pnpm run check:scenes
+      - name: Type check
+        run: pnpm run compile
+      - name: Build extension
+        run: pnpm run build
+      - name: Manifest security snapshot
+        run: pnpm run check:manifest
+      - name: Built manifest version matches package.json
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          built=$(jq -r .version .output/chrome-mv3/manifest.json)
+          [ "$built" = "$VERSION" ] || { echo "::error::manifest.json version $built != package.json $VERSION"; exit 1; }
+
+      # Same E2E setup as ci.yml: Chromium from the flake, headed under xvfb, no retries.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Fetch Nix devShell (Playwright browsers)
+        run: nix develop --command true
+      - name: Playwright E2E
+        timeout-minutes: 20
+        run: >-
+          nix develop --command
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"
+          npx playwright test --forbid-only
+      - name: Upload Playwright artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-artifacts-${{ github.run_attempt }}
+          path: |
+            test-results/
+            tests/screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # `wxt zip` rebuilds, so keep the tested build and check the zip holds exactly those bytes.
+      - name: Zip
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cp -r .output/chrome-mv3 "$RUNNER_TEMP/tested"
+          pnpm run zip
+          zip=".output/audiovisualizer-$VERSION-chrome.zip"
+          mkdir "$RUNNER_TEMP/zipped"
+          unzip -q "$zip" -d "$RUNNER_TEMP/zipped"
+          diff -r "$RUNNER_TEMP/tested" "$RUNNER_TEMP/zipped"
+          mkdir dist
+          cp "$zip" dist/
+          name=$(basename "$zip")
+          (cd dist && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+          unzip -l "$zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chrome-zip
+          path: dist/
+          if-no-files-found: error
+          overwrite: true # a re-run replaces its own artifact
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chrome-zip
+          path: dist
+      # Repeat the version check: only this job's token can see draft releases.
+      - name: Check version against releases (drafts included)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STRICT: true
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: bash scripts/check-release-version.sh
+      # A draft is safe to refill (re-run after a half-failed publish). A published release is
+      # never touched: the store may already have those bytes, and the zip isn't byte-reproducible.
+      - name: Create or update the draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # List via the API: /releases/tags/<tag> doesn't return drafts.
+          drafts=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .draft')
+          if grep -qx false <<< "$drafts"; then
+            echo "::error::Release $TAG is already published; refusing to replace its assets. Bump the version."
+            exit 1
+          elif grep -qx true <<< "$drafts"; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --generate-notes
+          fi
