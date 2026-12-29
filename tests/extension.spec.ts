@@ -643,31 +643,76 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
     await page.close();
 });
 
-test('scene settings propagate to the running scene', async () => {
+test('a slider in the embedded settings UI changes the running scene', async () => {
+    // The in-window settings UI applies changes through a CustomEvent (settingsManager.setSceneSettings,
+    // isExternalUi false), not postMessage: drive a real dat.gui slider as a user does.
     const { page, frame, errors } = await openAnimationPage();
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    await pumpAudioFrames(page, 30);
 
-    // Full settings objects, as the settings UI sends them (settingsManager.setSceneSettings)
+    const intensityRow = frame.locator('.dg li.cr').filter({
+        has: frame.locator('.property-name', { hasText: /^Intensity$/ }),
+    });
+    const slider = intensityRow.locator('.slider');
+    // Clicking a dat.gui slider sets the value under the pointer: left edge = min, right edge = max
+    async function clickSlider(edge: 'left' | 'right') {
+        const box = await slider.boundingBox();
+        if (!box) throw new Error('Intensity slider is not visible');
+        await slider.click({ position: { x: edge === 'left' ? 1 : box.width - 1, y: box.height / 2 } });
+    }
+
+    await clickSlider('left');
+    expect(Number(await intensityRow.locator('input').inputValue())).toBeLessThan(0.4);
+    await pumpAudioFrames(page, 30, 'normal', 30);
+    const dim = await readCanvas(frame);
+
+    await clickSlider('right');
+    expect(Number(await intensityRow.locator('input').inputValue())).toBeGreaterThan(1.9);
+    await pumpAudioFrames(page, 30, 'normal', 60);
+    const bright = await readCanvas(frame);
+
+    // ChromaWave multiplies its colour by intensity (0.3 vs 2); measured ~360 vs ~610, while an
+    // ignored change leaves both equal
+    expect(dim.type).toBe('webgl');
+    expect(
+        bright.brightness,
+        `brightness at intensity min ${dim.brightness.toFixed(1)}, max ${bright.brightness.toFixed(1)}`,
+    ).toBeGreaterThan(dim.brightness * 1.3 + 1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('scene settings from the external settings window reach the running scene', async () => {
+    // The pop-out settings window sends set-scene-settings over chrome.runtime with the scene's full
+    // settings object; animationWindow/main.js relays it into the sandbox. Sent from the service
+    // worker here, so it takes the same chrome.runtime → relay → postMessage route.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const sendSettings = (sceneSettings: object) =>
+        sw.evaluate(
+            (settings) =>
+                chrome.runtime.sendMessage({
+                    target: 'animation',
+                    action: 'set-scene-settings',
+                    sceneSettings: settings,
+                }),
+            sceneSettings,
+        );
+
     await switchScene(page, frame, sceneNames.ChromaWave);
     await pumpAudioFrames(page, 30);
     expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
 
     // ChromaWave multiplies its colour by `intensity`: 0 must turn the canvas black
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene-settings',
-        sceneSettings: { ...new ChromaWaveSetting(), intensity: 0 },
-    });
+    await sendSettings({ ...new ChromaWaveSetting(), intensity: 0 });
     await pumpAudioFrames(page, 30, 'normal', 30);
     const dark = await readCanvas(frame);
     expect(dark.type).toBe('webgl');
     expect(dark.nonBlack).toBe(0);
 
     // ...and a different full settings object brings it back
-    await postToSandbox(page, {
-        target: 'animation',
-        action: 'set-scene-settings',
-        sceneSettings: { ...new ChromaWaveSetting(), patternStyle: 2, distortionAmount: 3.0 },
-    });
+    await sendSettings({ ...new ChromaWaveSetting(), patternStyle: 2, distortionAmount: 3.0 });
     await pumpAudioFrames(page, 30, 'normal', 60);
     const lit = await readCanvas(frame);
     expect(lit.nonBlack).toBeGreaterThan(0);
