@@ -1642,15 +1642,76 @@ test('a WebGL scene recovers from a lost context with its custom scene settings'
 });
 
 test('butterchurn recovers from a lost WebGL context with a different preset', async () => {
-    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(startOnScene, LIGHT_SCENE);
+    // Record every preset butterchurn loads, by its equation and shader source (unique for each of
+    // the 100 bundled presets, and the same in butterchurn's copies of it): loadPreset() starts with
+    // Object.assign({}, presetMap).
+    await page.addInitScript(() => {
+        type Eqs = { init_eqs_str?: string; frame_eqs_str?: string; point_eqs_str?: string };
+        type PresetMap = Eqs & { pixel_eqs_str?: string; warp?: string; comp?: string; shapes: Eqs[]; waves: Eqs[] };
+        const w = window as unknown as { __loadedPresets: string[] };
+        w.__loadedPresets = [];
+        const assign = Object.assign;
+        Object.assign = ((target: object, ...sources: object[]) => {
+            const p = sources[0] as Partial<PresetMap> | undefined;
+            if (p && typeof p.frame_eqs_str === 'string' && Array.isArray(p.shapes) && Array.isArray(p.waves)) {
+                const eqs = (e: Eqs) => `${e.init_eqs_str ?? ''}${e.frame_eqs_str ?? ''}${e.point_eqs_str ?? ''}`;
+                w.__loadedPresets.push(
+                    [
+                        p.init_eqs_str,
+                        p.frame_eqs_str,
+                        p.pixel_eqs_str,
+                        p.warp,
+                        p.comp,
+                        ...p.shapes.map(eqs),
+                        ...p.waves.map(eqs),
+                    ].join('|'),
+                );
+            }
+            return assign(target, ...sources);
+        }) as typeof Object.assign;
+    });
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await frame.locator('canvas').first().waitFor({ state: 'attached' });
     const sandbox = getSandboxFrame(page);
     await installRafCounter(sandbox);
+    // Warm up WebGL first: on GPU-less CI a fresh browser loses its first WebGL context about 0.6 s
+    // after creating it, and that loss would take this window's one rebuild. The switch to
+    // Butterchurn afterwards is a user scene switch, which starts a new loss episode.
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    await page.waitForTimeout(2500);
+    expect(await waitForFreshWebGLCanvas(sandbox, 10000), 'ChromaWave has a live context').toBe(true);
+    await switchScene(page, frame, sceneNames.Butterchurn);
+
+    // Settings as the pop-out settings window sends them (a copy, not the embedded UI's object), with
+    // automatic cycling off, so only the rebuild can change the preset
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: {
+            preset: await butterchurnPreset(frame),
+            blendLength: 0,
+            cycleSeconds: 3600,
+            cyclePresets: false,
+        },
+    });
     await pumpLoud(page, 30, 'butterchurn');
-    expect((await readCanvas(frame)).type).toBe('webgl2');
+    const before = await readCanvas(frame);
+    expect(before.type).toBe('webgl2');
+    expect(before.contextLost, 'no loss before the one under test').toBe(false);
 
     await markAllCanvases(sandbox);
+    // The preset running at the loss: the last one loaded
+    const loads = () => sandbox.evaluate(() => (window as unknown as { __loadedPresets: string[] }).__loadedPresets);
+    const loadedBefore = await loads();
+    const presetSourceAtLoss = loadedBefore.at(-1);
+    expect(presetSourceAtLoss, 'a preset was loaded').toBeTruthy();
     const presetAtLoss = await butterchurnPreset(frame);
-    expect(presetAtLoss).toBeTruthy();
     expect(await loseSceneWebGLContext(sandbox, 'webgl2')).toBe(true);
 
     // A fresh Butterchurn (new canvas, live WebGL2 context) replaces the dead one and renders...
@@ -1658,8 +1719,11 @@ test('butterchurn recovers from a lost WebGL context with a different preset', a
     expect(await frame.locator('canvas').count()).toBe(1);
     expect(await renderFramesWhilePumping(page, sandbox, 30, 'butterchurn')).toBeGreaterThan(0);
     expect((await readCanvas(frame)).contextLost).toBe(false);
-    // ...with another preset than the one running at the loss (it may have reset the GPU); the
-    // settings UI follows it
+    // ...and loaded another preset than the one running at the loss (it may have reset the GPU)
+    const reloads = (await loads()).slice(loadedBefore.length).map((p) => p === presetSourceAtLoss);
+    expect(reloads.length, 'the rebuilt scene loaded a preset').toBeGreaterThan(0);
+    expect(reloads, 'presets loaded after the loss: same as at the loss?').not.toContain(true);
+    // The settings UI follows it
     await expect.poll(() => butterchurnPreset(frame)).not.toBe(presetAtLoss);
 
     expectNoUnexpectedErrors(errors);
