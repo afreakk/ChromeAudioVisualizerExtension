@@ -152,9 +152,16 @@ function unexpectedErrors(errors: string[], allowed: RegExp[] = []): string[] {
     return errors.filter((e) => !patterns.some((p) => p.test(e)));
 }
 
+/** Unique errors with their counts, so a per-frame error does not flood the report. */
+function summarizeErrors(errors: string[]): string {
+    const counts = new Map<string, number>();
+    for (const e of errors) counts.set(e, (counts.get(e) ?? 0) + 1);
+    return [...counts].map(([e, n]) => (n > 1 ? `${e} (x${n})` : e)).join(' | ');
+}
+
 function expectNoUnexpectedErrors(errors: string[], allowed: RegExp[] = []) {
     const unexpected = unexpectedErrors(errors, allowed);
-    expect(unexpected, `unexpected page/console errors:\n${unexpected.join('\n')}`).toEqual([]);
+    expect(unexpected, `unexpected page/console errors: ${summarizeErrors(unexpected)}`).toEqual([]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -426,8 +433,15 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
             ({ page, frame, errors } = await openAnimationPage());
         }
         const sceneErrors = unexpectedErrors(errors.slice(errorsBefore));
-        if (sceneErrors.length > 0) problems.push(`errors: ${sceneErrors.join(' | ')}`);
+        if (sceneErrors.length > 0) problems.push(`errors: ${summarizeErrors(sceneErrors)}`);
         if (problems.length > 0) failures.push(`${sceneName}: ${problems.join('; ')}`);
+    }
+
+    // The last scene's clean() runs only on the next switch: switch once more to check it too
+    await switchScene(page, frame, SCENES[0]);
+    const canvasesAfterLast = await frame.locator('canvas').count();
+    if (canvasesAfterLast !== 1) {
+        failures.push(`${SCENES[SCENES.length - 1]}: ${canvasesAfterLast} canvases after switching away (leak)`);
     }
     console.log(`Non-black samples per scene:\n  ${drawn.join('\n  ')}`);
 
@@ -904,6 +918,8 @@ test('switching scenes does not leak canvas elements', async () => {
         sceneNames.ChromaWave,
         sceneNames.NeuralWeb,
         sceneNames.CosmicAurora,
+        // and one more switch, so the previous scene's clean() is checked too
+        sceneNames.RoundSpectrum,
     ];
     for (const sceneName of leakTestScenes) {
         await withTimeout(async () => {
