@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, chromium, expect, type Page, test, type Worker } from '@playwright/test';
+import { type BrowserContext, chromium, expect, type Frame, type Page, test, type Worker } from '@playwright/test';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
@@ -80,10 +80,10 @@ function getSceneBuildDelay(sceneName: string): number {
 
 /**
  * Drive the animation window the way the real app does: broadcast a chrome.runtime
- * message from the service worker. The merged animation window's
- * chrome.runtime.onMessage (filtered to target 'animation') receives it — the exact
- * path offscreen audio and the external settings window use now that the sandbox
- * iframe is gone. (The `_page` arg is kept so existing call sites are untouched.)
+ * message from the service worker. The animation window's chrome.runtime.onMessage
+ * relays it into the sandboxed scene iframe, which filters to target 'animation' —
+ * the exact path offscreen audio and the external settings window use.
+ * (The `_page` arg is kept so existing call sites are untouched.)
  */
 async function postToSandbox(_page: any, message: object) {
     await serviceWorker.evaluate((msg: object) => {
@@ -135,10 +135,22 @@ async function pumpLoud(page: any, numFrames: number) {
     }
 }
 
+/**
+ * The sandboxed iframe (sandbox.html) of an animation window page. Scenes, the render loop and
+ * the embedded dat.gui live there; the page itself only relays (chrome.runtime, localStorage).
+ * Throws if the page has no sandbox frame, so a test can never silently read the wrong document.
+ */
+function sceneFrame(page: Page): Frame {
+    const frame = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
+    if (!frame) throw new Error(`no sandbox.html frame in ${page.url()}`);
+    return frame;
+}
+
 /** Count non-black pixels on the scene canvas via getImageData (2D) or readPixels (WebGL).
  *  Returns pixel count and detected context type. */
 async function countNonBlackPixels(page: Page): Promise<{ count: number; type: string }> {
-    return page.locator('body').evaluate((body: HTMLElement) => {
+    const frame = sceneFrame(page);
+    return frame.locator('body').evaluate((body: HTMLElement) => {
         const canvases = Array.from(body.querySelectorAll('canvas'));
         const canvas =
             canvases.find((c) => c.style.position === 'fixed' && c.width > 100 && c.height > 100) || canvases[0];
@@ -210,23 +222,44 @@ test('extension loads and service worker is active', async () => {
     expect(extensionId).toMatch(/^[a-z]{32}$/);
 });
 
-test('animation window renders scenes directly (no sandbox iframe) with dat.gui', async () => {
+test('animation window renders scenes in an out-of-process sandbox iframe with dat.gui', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
-
-    // The sandbox iframe is gone — scenes render directly in this window.
     await page.waitForTimeout(1000);
-    expect(await page.locator('#theFrame').count()).toBe(0);
-    expect(await page.locator('iframe').count()).toBe(0);
 
-    // The embedded dat.gui (class 'dg') is built directly on the page on load.
-    const guiCount = await page.locator('.dg').count();
-    expect(guiCount).toBeGreaterThan(0);
+    // Scenes render in the sandboxed iframe; the page itself only relays.
+    expect(await page.locator('iframe#theFrame').count()).toBe(1);
+    expect(await page.locator('canvas').count()).toBe(0);
+    expect(await page.locator('.dg').count()).toBe(0);
 
-    // The default scene builds a canvas directly on the page.
-    const canvasCount = await page.locator('canvas').count();
-    expect(canvasCount).toBeGreaterThanOrEqual(1);
+    // The embedded dat.gui (class 'dg') and the default scene's canvas are built in the frame.
+    expect(await sceneFrame(page).locator('.dg').count()).toBeGreaterThan(0);
+    expect(await sceneFrame(page).locator('canvas').count()).toBeGreaterThanOrEqual(1);
+
+    // The frame is a sandboxed page (opaque origin, no localStorage) ...
+    const sandboxed = await sceneFrame(page).evaluate(() => {
+        let storageThrows = false;
+        try {
+            void window.localStorage;
+        } catch {
+            storageThrows = true;
+        }
+        return { origin: window.origin, storageThrows };
+    });
+    expect(sandboxed).toEqual({ origin: 'null', storageThrows: true });
+
+    // ... that Chromium runs out of process (its own CDP target), so a scene blocking its main
+    // thread cannot starve the offscreen audio capture in the extension renderer.
+    const cdp = await context.newCDPSession(page);
+    const { targetInfos } = (await cdp.send('Target.getTargets')) as {
+        targetInfos: { type: string; url: string }[];
+    };
+    await cdp.detach();
+    const sandboxTargets = targetInfos.filter(
+        (t) => t.url === `chrome-extension://${extensionId}/sandbox.html` && t.type === 'iframe',
+    );
+    expect(sandboxTargets).toHaveLength(1);
 
     await page.close();
 });
@@ -257,11 +290,11 @@ test('cycle through all scenes with synthetic audio and capture', async () => {
                 await page.waitForTimeout(50);
 
                 // Check canvas exists
-                const canvasCount = await page.locator('canvas').count();
+                const canvasCount = await sceneFrame(page).locator('canvas').count();
                 expect(canvasCount).toBeGreaterThanOrEqual(1);
 
                 // Verify canvas has proper dimensions and WebGL context is healthy
-                const canvasInfo = await page
+                const canvasInfo = await sceneFrame(page)
                     .locator('canvas')
                     .first()
                     .evaluate((canvas: HTMLCanvasElement) => {
@@ -348,7 +381,7 @@ test('scene settings propagate without errors', async () => {
     await pumpAudioFrames(page, 30);
 
     // Canvas should exist after scene build
-    const canvasBefore = await page.locator('canvas').count();
+    const canvasBefore = await sceneFrame(page).locator('canvas').count();
     expect(canvasBefore).toBeGreaterThanOrEqual(1);
 
     // Apply modified settings — verify no crash or error
@@ -367,11 +400,11 @@ test('scene settings propagate without errors', async () => {
     await pumpAudioFrames(page, 30, 100);
 
     // Canvas should still exist after settings change (no crash)
-    const canvasAfter = await page.locator('canvas').count();
+    const canvasAfter = await sceneFrame(page).locator('canvas').count();
     expect(canvasAfter).toBeGreaterThanOrEqual(1);
 
     // Verify WebGL context is still valid (not lost)
-    const contextValid = await page
+    const contextValid = await sceneFrame(page)
         .locator('canvas')
         .first()
         .evaluate((canvas: HTMLCanvasElement) => {
@@ -424,7 +457,7 @@ test('no WebGL errors across all scenes', async () => {
                 await pumpAudioFrames(page, 5);
 
                 // Check for WebGL errors on the page
-                const glError = await page
+                const glError = await sceneFrame(page)
                     .locator('canvas')
                     .first()
                     .evaluate((canvas: HTMLCanvasElement) => {
@@ -540,9 +573,9 @@ test('scenes visually react to audio input', async () => {
 });
 
 test('audio data and scene control flow over chrome.runtime to the animation window', async () => {
-    // No sandbox iframe: the offscreen document broadcasts audio over chrome.runtime
-    // and the animation window's onMessage (target 'animation') feeds the scene
-    // directly. We send from the service worker to simulate the offscreen document.
+    // The offscreen document broadcasts audio over chrome.runtime; the animation window's
+    // onMessage relays it into the sandbox frame, whose listener (target 'animation') feeds
+    // the scene. We send from the service worker to simulate the offscreen document.
 
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
@@ -600,8 +633,8 @@ test('audio data and scene control flow over chrome.runtime to the animation win
     // and produced more visible pixels with loud audio than silence
     expect(afterLoud.count).toBeGreaterThan(afterSilence.count);
 
-    // When the animation window builds a scene, sceneManager sends start-stream to
-    // offscreen DIRECTLY over chrome.runtime (was sandbox→parent→runtime relay).
+    // When the sandbox frame builds a scene, sceneManager posts start-stream to the animation
+    // window, which sends it on to offscreen over chrome.runtime.
     // The service worker can observe it. Install the listener and wait until it is in
     // place before triggering, so the message cannot arrive first.
     await sw.evaluate(() => {
@@ -633,7 +666,7 @@ test('audio data and scene control flow over chrome.runtime to the animation win
     await page.close();
 });
 
-// Butterchurn now renders on the animation window's main thread. On GPU-less CI (SwiftShader)
+// Butterchurn renders on the sandbox frame's main thread. On GPU-less CI (SwiftShader)
 // each frame holds it for ~110-175 ms and every test read of the page takes ~300 ms, so this
 // test's ~65 round trips overran the generic 15 s budget. A real GPU takes ~1 ms per frame.
 const BUTTERCHURN_STEREO_TIMEOUT = 45_000;
@@ -671,7 +704,7 @@ test('butterchurn stereo audio path builds and processes without errors', async 
         await page.waitForTimeout(1000); // Butterchurn needs extra build time for WASM compile + presets
 
         // Verify canvas was created
-        const canvasCount = await page.locator('canvas').count();
+        const canvasCount = await sceneFrame(page).locator('canvas').count();
         expect(canvasCount).toBeGreaterThanOrEqual(1);
 
         // Generate stereo audio data (1024 bins, 0-255) with distinct L/R channels
@@ -714,13 +747,13 @@ test('butterchurn stereo audio path builds and processes without errors', async 
         }
 
         // Verify canvas still exists after pumping audio
-        const canvasAfter = await page.locator('canvas').count();
+        const canvasAfter = await sceneFrame(page).locator('canvas').count();
         expect(canvasAfter).toBeGreaterThanOrEqual(1);
 
         // butterchurn 3.x renders WebGL into an internal OffscreenCanvas and blits to
         // the scene's output canvas as a 2D context. So the scene canvas is now 2D —
         // verify a 2D context exists and is painted (non-black) rather than WebGL.
-        const contextInfo = await page
+        const contextInfo = await sceneFrame(page)
             .locator('canvas')
             .first()
             .evaluate((canvas: HTMLCanvasElement) => {
@@ -755,10 +788,10 @@ test('butterchurn stereo audio path builds and processes without errors', async 
         }
 
         // Final check: canvas still present and WebGL context still healthy
-        const finalCanvasCount = await page.locator('canvas').count();
+        const finalCanvasCount = await sceneFrame(page).locator('canvas').count();
         expect(finalCanvasCount).toBeGreaterThanOrEqual(1);
 
-        const finalContextInfo = await page
+        const finalContextInfo = await sceneFrame(page)
             .locator('canvas')
             .first()
             .evaluate((canvas: HTMLCanvasElement) => {
@@ -786,11 +819,11 @@ test('butterchurn stereo audio path builds and processes without errors', async 
     await page.close();
 });
 
-/** Count requestAnimationFrame calls on the animation window. The render loop re-arms itself via
- *  rAF every frame; dat.gui captured its own rAF reference at load and scenes don't call it, so a
- *  counter that stops advancing means the render loop is dead. */
+/** Count requestAnimationFrame calls in the sandbox frame (which hosts the render loop). The loop
+ *  re-arms itself via rAF every frame; dat.gui captured its own rAF reference at load and scenes
+ *  don't call it, so a counter that stops advancing means the render loop is dead. */
 async function installRafCounter(page: Page) {
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         const w = window as unknown as { __rafCalls?: number };
         if (w.__rafCalls !== undefined) return;
         w.__rafCalls = 0;
@@ -806,7 +839,7 @@ async function installRafCounter(page: Page) {
  *  Assert > 0, not a frame rate: a dead loop gives exactly 0, while Butterchurn on GPU-less CI
  *  (SwiftShader) can manage as few as 5 frames in a 20-frame pump window. */
 async function renderFramesWhilePumping(page: Page, numFrames: number): Promise<number> {
-    const getCount = () => page.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
+    const getCount = () => sceneFrame(page).evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
     const before = await getCount();
     await pumpLoud(page, numFrames);
     return (await getCount()) - before;
@@ -845,7 +878,7 @@ test('butterchurn survives normal-format (mono) audio data and later scenes stil
         sceneSettings: {},
     });
     await page.waitForTimeout(getSceneBuildDelay('Butterchurn'));
-    const replaced = await page.evaluate(() => {
+    const replaced = await sceneFrame(page).evaluate(() => {
         const all = [...document.querySelectorAll('canvas')];
         return all.length > 0 && all.every((c) => !c.dataset.oldScene);
     });
@@ -917,7 +950,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
     expect(await renderFramesWhilePumping(page, 20)).toBeGreaterThan(0);
 
     // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.__originalFillRect = proto.fillRect;
         proto.fillRect = () => {
@@ -931,7 +964,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
     expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
     expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
 
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.fillRect = proto.__originalFillRect;
         delete proto.__originalFillRect;
@@ -954,9 +987,9 @@ test('a scene that throws in render() does not kill the render loop', async () =
 });
 
 test('butterchurn: every bundled preset loads under the extension CSP and renders', async () => {
-    // The whole point of butterchurn 3.x: every bundled preset must compile its
-    // Milkdrop equations to WASM under the extension-page CSP ('wasm-unsafe-eval',
-    // NOT 'unsafe-eval') and render — no EvalError, no silent per-preset load failure.
+    // Every bundled preset must compile its Milkdrop equations to WASM under the CSP of
+    // the page that renders scenes (the sandbox page's default CSP) and render — no
+    // EvalError, no silent per-preset load failure.
     test.setTimeout(180_000); // ~100+ presets, each compiled + rendered for a few frames
 
     const page = await context.newPage();
@@ -1013,7 +1046,7 @@ test('butterchurn: every bundled preset loads under the extension CSP and render
         }
         await page.waitForTimeout(40);
 
-        const nonBlack = await page.evaluate(() => {
+        const nonBlack = await sceneFrame(page).evaluate(() => {
             const canvas = document.body.querySelector('canvas') as HTMLCanvasElement | null;
             if (!canvas) return -1;
             const ctx = canvas.getContext('2d'); // butterchurn 3.x output canvas is 2D
@@ -1051,9 +1084,9 @@ test('butterchurn: every bundled preset loads under the extension CSP and render
 });
 
 test('dynamic FPS matching - animation window measures and reports frame rate', async () => {
-    // The animation window's render loop measures actual requestAnimationFrame timing,
+    // The sandbox frame's render loop measures actual requestAnimationFrame timing,
     // calculates FPS from a rolling average (120 samples, updated every 2s), and emits
-    // SetFpsEvent directly via chrome.runtime.sendMessage (target 'offscreen').
+    // set-fps (target 'offscreen'), which the animation window sends on over chrome.runtime.
     // The offscreen document uses this to match its audio capture rate to the render rate.
 
     const page = await context.newPage();
@@ -1063,9 +1096,8 @@ test('dynamic FPS matching - animation window measures and reports frame rate', 
     let sw = context.serviceWorkers()[0];
     if (!sw) sw = await context.waitForEvent('serviceworker');
 
-    // Set up an FPS-event collector in the service worker. The animation window emits
-    // SetFpsEvent directly via chrome.runtime.sendMessage (target 'offscreen'), which the
-    // service worker observes.
+    // Set up an FPS-event collector in the service worker, which observes the relayed
+    // set-fps messages (target 'offscreen').
     // The collector waits for 3 reports (FPS_UPDATE_INTERVAL=2s, so ~6s) or times out at 12s.
     const fpsCollectorPromise = sw.evaluate(() => {
         return new Promise<Array<{ fps: number; target: string; action: string; receivedAt: number }>>((resolve) => {
@@ -1352,7 +1384,7 @@ test('switching scenes does not leak canvas elements', async () => {
                 await page.waitForTimeout(600);
                 await pumpAudioFrames(page, 10);
 
-                const canvasCount = await page.locator('canvas').count();
+                const canvasCount = await sceneFrame(page).locator('canvas').count();
                 expect(canvasCount).toBe(1);
             }, PER_SCENE_TIMEOUT);
         } catch (_err: any) {}
@@ -1386,7 +1418,7 @@ test('scenes handle malformed audio data without crashing', async () => {
     await page.waitForTimeout(600);
     await pumpAudioFrames(page, 10);
 
-    const canvasBefore = await page.locator('canvas').count();
+    const canvasBefore = await sceneFrame(page).locator('canvas').count();
     expect(canvasBefore).toBeGreaterThanOrEqual(1);
 
     // --- Safe inputs: these should produce zero critical errors ---
@@ -1477,7 +1509,7 @@ test('scenes handle malformed audio data without crashing', async () => {
     await pumpAudioFrames(page, 20);
     await page.waitForTimeout(100);
 
-    const canvasAfter = await page.locator('canvas').count();
+    const canvasAfter = await sceneFrame(page).locator('canvas').count();
     expect(canvasAfter).toBeGreaterThanOrEqual(1);
 
     await page.close();
@@ -1503,7 +1535,7 @@ test('non-existent scene name does not crash or change current scene', async () 
     await page.waitForTimeout(600);
     await pumpAudioFrames(page, 10);
 
-    const canvasBefore = await page.locator('canvas').count();
+    const canvasBefore = await sceneFrame(page).locator('canvas').count();
     expect(canvasBefore).toBe(1);
 
     // Capture pixel state of the current scene
@@ -1519,7 +1551,7 @@ test('non-existent scene name does not crash or change current scene', async () 
     await page.waitForTimeout(600);
 
     // Canvas count should still be 1 — the current scene must not be destroyed
-    const canvasAfter = await page.locator('canvas').count();
+    const canvasAfter = await sceneFrame(page).locator('canvas').count();
     expect(canvasAfter).toBe(1);
 
     // The scene should still accept audio without crashing
@@ -1599,7 +1631,7 @@ test('audio buffered during scene transition reaches the new scene', async () =>
     await page.waitForTimeout(100);
 
     // The new scene should have a canvas and be rendering content
-    const canvasCount = await page.locator('canvas').count();
+    const canvasCount = await sceneFrame(page).locator('canvas').count();
     expect(canvasCount).toBe(1);
 
     const pixels = await countNonBlackPixels(page);
@@ -1675,7 +1707,7 @@ test('settings update during scene build does not crash', async () => {
     await page.waitForTimeout(100);
 
     // Canvas should exist and scene should be functional
-    const canvasCount = await page.locator('canvas').count();
+    const canvasCount = await sceneFrame(page).locator('canvas').count();
     expect(canvasCount).toBe(1);
 
     // No critical errors from the race condition
@@ -1711,7 +1743,7 @@ test('every registered scene builds canvas within timeout', async () => {
                 await page.waitForTimeout(getSceneBuildDelay(sceneName));
 
                 // Canvas must exist
-                const canvasCount = await page.locator('canvas').count();
+                const canvasCount = await sceneFrame(page).locator('canvas').count();
                 if (canvasCount < 1) {
                     failures.push({ scene: sceneName, reason: 'no canvas created' });
                     return;
@@ -1724,7 +1756,7 @@ test('every registered scene builds canvas within timeout', async () => {
                 }
 
                 // Check WebGL context health (if applicable)
-                const contextHealth = await page
+                const contextHealth = await sceneFrame(page)
                     .locator('canvas')
                     .first()
                     .evaluate((canvas: HTMLCanvasElement) => {
@@ -1801,7 +1833,7 @@ test('non-animation target messages do not trigger scene changes', async () => {
     await page.waitForTimeout(600);
     await pumpAudioFrames(page, 10);
 
-    const canvasBefore = await page.locator('canvas').count();
+    const canvasBefore = await sceneFrame(page).locator('canvas').count();
     expect(canvasBefore).toBe(1);
 
     // Send messages with non-animation targets — the animation window should ignore
@@ -1821,14 +1853,14 @@ test('non-animation target messages do not trigger scene changes', async () => {
     }
 
     // Canvas count should still be 1 — no scene change occurred
-    const canvasAfter = await page.locator('canvas').count();
+    const canvasAfter = await sceneFrame(page).locator('canvas').count();
     expect(canvasAfter).toBe(1);
 
     // The original scene should still work — pump audio and check
     await pumpAudioFrames(page, 10);
     await page.waitForTimeout(100);
 
-    const finalCanvas = await page.locator('canvas').count();
+    const finalCanvas = await sceneFrame(page).locator('canvas').count();
     expect(finalCanvas).toBe(1);
 
     // No critical errors from the ignored messages
@@ -1890,7 +1922,7 @@ test('rapid scene switching does not leak canvases or crash', async () => {
     await page.waitForTimeout(2000);
 
     // Assert: exactly 1 canvas
-    const canvasCount = await page.locator('canvas').count();
+    const canvasCount = await sceneFrame(page).locator('canvas').count();
     expect(canvasCount).toBe(1);
 
     // Assert: no critical errors
@@ -1909,7 +1941,7 @@ test('rapid scene switching does not leak canvases or crash', async () => {
     expect(audioErrors).toHaveLength(0);
 
     // Assert: WebGL context not lost (if the final scene uses WebGL)
-    const contextInfo = await page
+    const contextInfo = await sceneFrame(page)
         .locator('canvas')
         .first()
         .evaluate((canvas: HTMLCanvasElement) => {
@@ -1930,8 +1962,8 @@ test('scene selection persists across page reload', async () => {
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
     await page.waitForTimeout(1000);
 
-    // Persist a scene selection the way saveSettings does now — straight to the page's
-    // own localStorage. The sandbox postMessage save-relay is gone; this IS the path.
+    // Persist a scene selection in the animation window's localStorage (where the save
+    // relay writes the sandbox's saveSettings calls).
     await page.evaluate(() => {
         localStorage.setItem('audio-visualizer-settings-selectedScene', JSON.stringify('ChromaWave'));
     });
@@ -1947,8 +1979,8 @@ test('scene selection persists across page reload', async () => {
     await page2.setViewportSize({ width: 1600, height: 900 });
     await page2.goto(url);
 
-    // The window reads localStorage directly on load (no animation-ready handshake)
-    // and builds the persisted scene.
+    // On load the window sends its stored settings to the sandbox frame (animation-ready),
+    // which builds the persisted scene.
     await page2.waitForTimeout(1500);
 
     // Verify localStorage still has ChromaWave after reload
@@ -1959,7 +1991,7 @@ test('scene selection persists across page reload', async () => {
     await pumpAudioFrames(page2, 10);
     await page2.waitForTimeout(200);
 
-    const canvasCount = await page2.locator('canvas').count();
+    const canvasCount = await sceneFrame(page2).locator('canvas').count();
     expect(canvasCount).toBeGreaterThanOrEqual(1);
 
     await page2.close();
@@ -2057,7 +2089,7 @@ test('custom preset round-trip: save, switch, restore', async () => {
     await page.waitForTimeout(100);
 
     // Verify canvas exists and scene renders after round-trip
-    const canvasAfterRestore = await page.locator('canvas').count();
+    const canvasAfterRestore = await sceneFrame(page).locator('canvas').count();
     expect(canvasAfterRestore).toBeGreaterThanOrEqual(1);
 
     const restoredPixels = await countNonBlackPixels(page);
@@ -2095,7 +2127,7 @@ test('stale custom preset falls back to default scene', async () => {
     const errors: string[] = [];
     page.on('pageerror', (err) => errors.push(err.message));
 
-    // The window reads localStorage and builds its scene on load (no handshake)
+    // The window hands its stored settings to the sandbox frame on load, which builds its scene
     await page.waitForTimeout(1500);
 
     // Pump audio frames
@@ -2103,7 +2135,7 @@ test('stale custom preset falls back to default scene', async () => {
     await page.waitForTimeout(200);
 
     // A scene should have loaded despite the stale preset
-    const canvasCount = await page.locator('canvas').count();
+    const canvasCount = await sceneFrame(page).locator('canvas').count();
     expect(canvasCount).toBeGreaterThanOrEqual(1);
 
     // No critical TypeError/ReferenceError
@@ -2123,33 +2155,36 @@ test('stale custom preset falls back to default scene', async () => {
 
 /** The embedded dat.gui "Select Scene" dropdown. */
 function sceneDropdown(page: Page) {
-    return page.locator('.dg li.cr').filter({ hasText: 'Select Scene' }).locator('select');
+    return sceneFrame(page).locator('.dg li.cr').filter({ hasText: 'Select Scene' }).locator('select');
 }
 
 /** Open the (collapsed-by-default) "Custom Scenes" folder of the embedded dat.gui. */
 async function openCustomScenesFolder(page: Page) {
-    const title = page.locator('.dg li.title').filter({ hasText: /^Custom Scenes$/ });
+    const title = sceneFrame(page)
+        .locator('.dg li.title')
+        .filter({ hasText: /^Custom Scenes$/ });
     if (await title.evaluate((el) => el.parentElement?.classList.contains('closed'))) await title.click();
 }
 
 /** Save the current scene settings as a custom scene through the embedded dat.gui. */
 async function saveAsNewSceneViaGui(page: Page, name: string) {
     await openCustomScenesFolder(page);
-    const input = page.locator('.dg li.cr.string').filter({ hasText: 'New Scene Name' }).locator('input');
+    const input = sceneFrame(page).locator('.dg li.cr.string').filter({ hasText: 'New Scene Name' }).locator('input');
     await input.fill(name);
     await input.press('Enter'); // dat.gui commits string controllers on change/blur
-    await clickGuiButton(page, 'Save as New Scene');
+    await clickGuiButton(sceneFrame(page), 'Save as New Scene');
 }
 
-/** Click a dat.gui function controller (button) by its label. dat.gui listens on the <li>;
- *  dispatch the click directly because the tall panel can overlap its own rows. */
-async function clickGuiButton(page: Page, label: string) {
-    await page.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
+/** Click a dat.gui function controller (button) by its label, in the sandbox frame (embedded UI)
+ *  or the external settings window page. dat.gui listens on the <li>; dispatch the click directly
+ *  because the tall panel can overlap its own rows. */
+async function clickGuiButton(root: Page | Frame, label: string) {
+    await root.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
 }
 
 /** Mark the current canvases so a later check can tell whether the scene was really replaced. */
 async function markCurrentCanvases(page: Page) {
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         for (const c of document.querySelectorAll('canvas')) c.dataset.oldScene = '1';
     });
 }
@@ -2161,7 +2196,7 @@ async function markCurrentCanvases(page: Page) {
  */
 async function sceneSwitchProblems(page: Page): Promise<string[]> {
     const problems: string[] = [];
-    const replaced = await page
+    const replaced = await sceneFrame(page)
         .waitForFunction(
             () => {
                 const all = [...document.querySelectorAll('canvas')];
@@ -2174,14 +2209,14 @@ async function sceneSwitchProblems(page: Page): Promise<string[]> {
         .catch(() => false);
     if (!replaced) problems.push('old scene canvas still present (scene did not change)');
     if (
-        (await page
+        (await sceneFrame(page)
             .locator('.dg li.title')
             .filter({ hasText: /^Scene Settings$/ })
             .count()) !== 1
     ) {
         problems.push('Scene Settings folder missing');
     }
-    if ((await page.locator('.dg li.cr.function').filter({ hasText: 'Reset Settings' }).count()) !== 1) {
+    if ((await sceneFrame(page).locator('.dg li.cr.function').filter({ hasText: 'Reset Settings' }).count()) !== 1) {
         problems.push('Scene Settings folder not populated (no Reset Settings)');
     }
     return problems;
@@ -2265,7 +2300,7 @@ test('leaving Butterchurn does not leak its preset into the next scene or a save
     const errors = collectSceneErrors(page);
     const presetCycled: string[] = [];
     await page.exposeFunction('__onPresetCycled', (p: string) => presetCycled.push(p));
-    await page.evaluate(() =>
+    await sceneFrame(page).evaluate(() =>
         window.addEventListener('butterchurn-preset-cycled', (e) =>
             (window as unknown as { __onPresetCycled: (p: string) => void }).__onPresetCycled(
                 (e as CustomEvent<string>).detail,
@@ -2309,8 +2344,8 @@ test('deleting a custom scene while on OrbitalRing switches cleanly', async () =
     // Delete needs two clicks (arm + confirm), then falls back to the first scene.
     await markCurrentCanvases(page);
     await openCustomScenesFolder(page);
-    await clickGuiButton(page, 'Delete Scene');
-    await clickGuiButton(page, 'Click again to confirm');
+    await clickGuiButton(sceneFrame(page), 'Delete Scene');
+    await clickGuiButton(sceneFrame(page), 'Click again to confirm');
     await expect(sceneDropdown(page)).toHaveValue(sceneNames.Butterchurn);
     expect(await sceneSwitchProblems(page)).toEqual([]);
     expect(errors).toEqual([]);
@@ -2404,16 +2439,12 @@ test('custom Butterchurn scene saved on a dropped preset loads a stable fallback
     page.on('console', (msg) => {
         if (msg.type() === 'error' && /Failed to load butterchurn preset/.test(msg.text())) errors.push(msg.text());
     });
-    const presetDropdown = page
-        .locator('.dg li.cr')
-        .filter({ hasText: /^preset/ })
-        .locator('select');
-
     const resolved: string[] = [];
     for (let load = 0; load < 3; load++) {
         await openAnimationWindowOn(page, 'custom:OldGhostCity');
-        expect(await page.locator('canvas').count()).toBeGreaterThanOrEqual(1);
-        resolved.push(await presetDropdown.inputValue());
+        expect(await sceneFrame(page).locator('canvas').count()).toBeGreaterThanOrEqual(1);
+        // Look the frame up after each reload: a reload replaces the sandbox frame.
+        resolved.push(await butterchurnPresetDropdown(page).inputValue());
     }
 
     expect(resolved[0]).not.toBe('');
@@ -2448,7 +2479,7 @@ async function openButterchurnCustomScene(page: Page, name: string, preset: stri
 }
 
 function butterchurnPresetDropdown(page: Page) {
-    return page
+    return sceneFrame(page)
         .locator('.dg li.cr')
         .filter({ hasText: /^preset/ })
         .locator('select');
@@ -2518,7 +2549,7 @@ test('butterchurn still reports render errors that are not WASM traps, without s
     expect(pageErrors).toEqual([]);
 
     // butterchurn 3 blits every frame to the 2D output canvas with drawImage
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.__originalDrawImage = proto.drawImage;
         proto.drawImage = () => {
@@ -2526,7 +2557,7 @@ test('butterchurn still reports render errors that are not WASM traps, without s
         };
     });
     await pumpAudioFrames(page, 60, 20);
-    await page.evaluate(() => {
+    await sceneFrame(page).evaluate(() => {
         const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
         proto.drawImage = proto.__originalDrawImage;
         delete proto.__originalDrawImage;
@@ -2542,7 +2573,7 @@ test('butterchurn still reports render errors that are not WASM traps, without s
     await page.close();
 });
 
-test('embedded settings UI writes directly to localStorage (no proxy)', async () => {
+test('embedded settings UI saves to localStorage through the animation window relay', async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
@@ -2558,10 +2589,10 @@ test('embedded settings UI writes directly to localStorage (no proxy)', async ()
     });
     await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
 
-    // Toggle "Show FPS" in the embedded dat.gui. Its onChange calls saveSettings(),
-    // which now writes localStorage directly — the sandbox→parent postMessage save
-    // relay is gone. Read the checkbox's current state, flip it, assert it persisted.
-    const checkbox = page
+    // Toggle "Show FPS" in the embedded dat.gui (sandbox frame, no localStorage). Its onChange
+    // calls saveSettings(), which posts the save to the animation window, which writes it to
+    // localStorage. Read the checkbox's current state, flip it, assert it persisted.
+    const checkbox = sceneFrame(page)
         .locator('.dg li.cr.boolean')
         .filter({ hasText: 'Show FPS' })
         .locator('input[type="checkbox"]');
@@ -2585,9 +2616,9 @@ test('butterchurn preset cycle is forwarded to the settings window over chrome.r
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
     await page.waitForTimeout(1000);
 
-    // The animation window forwards the in-window 'butterchurn-preset-cycled'
-    // CustomEvent to the settings window over chrome.runtime (was sandbox→parent
-    // postMessage). Observe the runtime message from the service worker. Install the
+    // The sandbox frame forwards its 'butterchurn-preset-cycled' CustomEvent to the
+    // settings window: posted to the animation window, which sends it on over
+    // chrome.runtime. Observe the runtime message from the service worker. Install the
     // listener and wait until it is in place, so the message cannot arrive first.
     // Match on the preset name: the default Butterchurn scene may cycle on its own.
     type Forwarded = { target: string; action: string; preset: string };
@@ -2606,8 +2637,8 @@ test('butterchurn preset cycle is forwarded to the settings window over chrome.r
         });
     });
 
-    // Dispatch the CustomEvent on the page, as the cycling butterchurn scene does.
-    await page.evaluate(() => {
+    // Dispatch the CustomEvent in the sandbox frame, as the cycling butterchurn scene does.
+    await sceneFrame(page).evaluate(() => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
@@ -2637,7 +2668,7 @@ test('malformed settings in localStorage does not crash', async () => {
 
     await page.waitForTimeout(1000);
 
-    const canvasCount = await page.locator('canvas').count();
+    const canvasCount = await sceneFrame(page).locator('canvas').count();
     expect(canvasCount).toBeGreaterThanOrEqual(1);
 
     await page.close();
@@ -2662,7 +2693,7 @@ test('rapid scene switching does not exhaust WebGL context limit', async () => {
         }
     }
 
-    const contextOk = await page
+    const contextOk = await sceneFrame(page)
         .locator('canvas')
         .first()
         .evaluate((c: HTMLCanvasElement) => {
@@ -2768,15 +2799,17 @@ test.describe('capture source live switching', () => {
         });
 
         // Flip the dropdown from Tab to Microphone
-        const flip = await animationPage.locator('body').evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('.cr'));
-            const row = rows.find((r) => r.textContent?.includes('Capture source'));
-            const select = (row?.querySelector('select') as HTMLSelectElement | null) ?? null;
-            if (!select) return { ok: false, disabledAfter: false };
-            select.value = 'microphone';
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-            return { ok: true, disabledAfter: select.disabled };
-        });
+        const flip = await sceneFrame(animationPage)
+            .locator('body')
+            .evaluate(() => {
+                const rows = Array.from(document.querySelectorAll('.cr'));
+                const row = rows.find((r) => r.textContent?.includes('Capture source'));
+                const select = (row?.querySelector('select') as HTMLSelectElement | null) ?? null;
+                if (!select) return { ok: false, disabledAfter: false };
+                select.value = 'microphone';
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+                return { ok: true, disabledAfter: select.disabled };
+            });
         expect(flip.ok).toBe(true);
         // onChange handler synchronously disables the select before dispatching restart
         expect(flip.disabledAfter).toBe(true);
@@ -2807,11 +2840,13 @@ test.describe('capture source live switching', () => {
         await expect
             .poll(
                 async () =>
-                    animationPage.locator('body').evaluate(() => {
-                        const rows = Array.from(document.querySelectorAll('.cr'));
-                        const row = rows.find((r) => r.textContent?.includes('Capture source'));
-                        return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
-                    }),
+                    sceneFrame(animationPage)
+                        .locator('body')
+                        .evaluate(() => {
+                            const rows = Array.from(document.querySelectorAll('.cr'));
+                            const row = rows.find((r) => r.textContent?.includes('Capture source'));
+                            return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
+                        }),
                 { timeout: 15000 },
             )
             .toBe(false);
@@ -2910,14 +2945,16 @@ test.describe('capture source live switching', () => {
             });
         });
 
-        await page.locator('body').evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('.cr'));
-            const row = rows.find((r) => r.textContent?.includes('Capture source'));
-            const select = (row?.querySelector('select') as HTMLSelectElement | null) ?? null;
-            if (!select) throw new Error('capture source select not found');
-            select.value = 'microphone';
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-        });
+        await sceneFrame(page)
+            .locator('body')
+            .evaluate(() => {
+                const rows = Array.from(document.querySelectorAll('.cr'));
+                const row = rows.find((r) => r.textContent?.includes('Capture source'));
+                const select = (row?.querySelector('select') as HTMLSelectElement | null) ?? null;
+                if (!select) throw new Error('capture source select not found');
+                select.value = 'microphone';
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            });
 
         await page.waitForFunction(() => (window as unknown as { __acks: unknown[] }).__acks.length > 0, null, {
             timeout: 5000,
@@ -2931,11 +2968,13 @@ test.describe('capture source live switching', () => {
         await expect
             .poll(
                 async () =>
-                    page.locator('body').evaluate(() => {
-                        const rows = Array.from(document.querySelectorAll('.cr'));
-                        const row = rows.find((r) => r.textContent?.includes('Capture source'));
-                        return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
-                    }),
+                    sceneFrame(page)
+                        .locator('body')
+                        .evaluate(() => {
+                            const rows = Array.from(document.querySelectorAll('.cr'));
+                            const row = rows.find((r) => r.textContent?.includes('Capture source'));
+                            return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
+                        }),
                 { timeout: 15000 },
             )
             .toBe(false);
@@ -2943,11 +2982,13 @@ test.describe('capture source live switching', () => {
         // The mic-prime failure path logs a permission warning — proves we hit the denial branch, not the animationWindowId-null branch
         expect(consoleErrors.some((e) => e.toLowerCase().includes('microphone permission denied'))).toBe(true);
 
-        const droppedBackToTab = await page.locator('body').evaluate(() => {
-            const rows = Array.from(document.querySelectorAll('.cr'));
-            const row = rows.find((r) => r.textContent?.includes('Capture source'));
-            return (row?.querySelector('select') as HTMLSelectElement | null)?.value ?? '';
-        });
+        const droppedBackToTab = await sceneFrame(page)
+            .locator('body')
+            .evaluate(() => {
+                const rows = Array.from(document.querySelectorAll('.cr'));
+                const row = rows.find((r) => r.textContent?.includes('Capture source'));
+                return (row?.querySelector('select') as HTMLSelectElement | null)?.value ?? '';
+            });
         expect(droppedBackToTab).toBe('tab');
 
         await page.close();

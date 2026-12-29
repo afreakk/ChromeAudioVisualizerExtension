@@ -7,11 +7,10 @@ export default defineConfig({
     },
     manifest: {
         permissions: ['tabCapture', 'offscreen'],
-        // butterchurn 3.x compiles Milkdrop equations to WASM (eel-wasm), which needs
-        // 'wasm-unsafe-eval'. WXT 0.20.x already defaults extension pages to this; we
-        // pin it explicitly so the visualizer can render scenes directly in the
-        // animation window (no sandboxed iframe). The prod build emits no `sandbox`
-        // key once the sandbox entrypoint is gone.
+        // Chrome's MV3 default for extension pages, pinned. Scenes (incl. butterchurn 3.x,
+        // which compiles Milkdrop equations to WASM) render in entrypoints/sandbox, which
+        // WXT lists under `sandbox.pages`; Chrome's default sandbox CSP ('unsafe-eval')
+        // allows the WASM compile, so no sandbox CSP is set here.
         content_security_policy: {
             extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
         },

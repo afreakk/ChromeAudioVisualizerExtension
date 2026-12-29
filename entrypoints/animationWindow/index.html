@@ -6,10 +6,6 @@
         <link rel="icon" href="icon/icon128.png" sizes="48x48">
         <link rel="icon" href="icon/icon256.png" sizes="128x128">
         <style>
-            /* Black backdrop on the root only. Scenes append a position:fixed,
-               z-index:-1 canvas filling the viewport; a block-level <body>
-               background would paint OVER that negative-z canvas and hide the
-               scene, so keep <body> transparent and put the backdrop on <html>. */
             html {
                 background: #000;
             }
@@ -21,13 +17,31 @@
                 height: 100%;
                 overflow: hidden;
             }
-            canvas {
-                display: block;
-            }
         </style>
     </head>
 
     <body>
+        <!-- Scenes and the embedded dat.gui render in this sandboxed page, which Chromium
+             runs in its own renderer process (see entrypoints/sandbox/main.ts). -->
+        <iframe
+            id="theFrame"
+            src="./sandbox.html"
+            frameborder="0"
+            style="
+                overflow: hidden;
+                overflow-x: hidden;
+                overflow-y: hidden;
+                height: 100%;
+                width: 100%;
+                position: absolute;
+                top: 0%;
+                left: 0px;
+                right: 0px;
+                bottom: 0px;
+            "
+            height="100%"
+            width="100%"
+        ></iframe>
         <script type="module" src="./main.ts"></script>
     </body>
 </html>

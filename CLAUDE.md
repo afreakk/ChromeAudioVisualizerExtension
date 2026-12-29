@@ -24,25 +24,32 @@ See [TESTING.md](TESTING.md) for full details. Tests use Playwright to load the 
 | Entrypoint | File Path | Purpose |
 |------------|-----------|---------|
 | background | `entrypoints/background.ts` | Service worker - tab capture, messaging |
-| animation | `entrypoints/animationWindow/main.ts` | Hosts SceneManager + scenes + embedded dat.gui; renders **all** scenes directly (no sandbox iframe) |
+| animation | `entrypoints/animationWindow/main.ts` | Hosts the sandbox iframe; relays chrome.runtime ↔ iframe, settings (localStorage), fullscreen, mic prime |
+| sandbox | `entrypoints/sandbox/main.ts` | Sandboxed iframe: SceneManager + **all** scenes + embedded dat.gui + render loop |
 | offscreen | `entrypoints/offscreenWindow/main.ts` | Captures + analyses audio via Web Audio API |
 | settings | `entrypoints/settingsWindow/main.ts` | External (pop-out) settings UI window using dat.gui |
 
-> butterchurn 3.x compiles its Milkdrop equations to WASM (`'wasm-unsafe-eval'`), so scenes no
-> longer need a sandboxed iframe. The old `entrypoints/sandbox/` entrypoint and its cross-frame
-> relay are gone; scenes render directly in the animation window.
+> Scenes render in a sandboxed iframe because Chromium runs it in its own renderer process.
+> Without a GPU, scene rendering blocks its main thread on GPU readbacks; rendered in the
+> animation window, that starved the offscreen document's audio capture (same extension
+> renderer process). Sandboxed pages have no `chrome.*` APIs and no `localStorage`, so the
+> animation window relays for them (`src/utils/runtimeBridge.ts`, `src/utils/settings.ts`).
+> The default sandbox CSP allows butterchurn 3's WASM compile.
 
 ### Message Flow
 
 ```
 Tab Audio → background.ts → offscreenWindow (audio capture + analysis)
 offscreenWindow → animationWindow (per-frame audio over chrome.runtime, target 'animation')
-                → SceneManager → scene.updateAudioData() → scene.render()
+                → postMessage → sandbox iframe → SceneManager → scene.updateAudioData() → scene.render()
 ```
 
-All cross-context messages go directly over `chrome.runtime`; the animation window's
-`chrome.runtime.onMessage` filters `target === 'animation'`. The embedded dat.gui drives the
-in-window scene through a registered `EmbeddedUiHost` (direct calls via
+The animation window posts every `chrome.runtime` message it receives into the sandbox iframe,
+which filters `target === 'animation'`; messages the iframe posts back are sent on over
+`chrome.runtime` when they target background, offscreen or settings. On load the animation window
+sends the iframe its stored settings (`animation-ready`), relays `storage` events into it, and
+writes its `saveSettings` calls to `localStorage`. The embedded dat.gui drives the
+in-frame scene through a registered `EmbeddedUiHost` (direct calls via
 `src/userInterface/settings/settingsManager.ts`), not `CustomEvent`s; only the external settings
 popup goes over `chrome.runtime`. (A `butterchurn-preset-cycled` `CustomEvent` is still used as a
 narrow preset-cycle sync notification.) Audio data is sent as `NormalAudioDataDto` or
@@ -278,12 +285,13 @@ ctx.fillRect(0, 0, width, height);
 | `src/utils/settings.ts` | localStorage-backed settings cache (cross-window sync via `storage` events) |
 | `src/scene/sceneRegistry.ts` | Scene registry — register new scenes here |
 | `src/userInterface/settings/settingsUserInterface.ts` | Settings UI (dat.gui), embedded + external |
-| `entrypoints/animationWindow/main.ts` | Animation window: SceneManager + scenes + embedded dat.gui |
+| `entrypoints/animationWindow/main.ts` | Animation window: hosts + relays for the sandbox iframe |
+| `entrypoints/sandbox/main.ts` | Sandbox iframe: SceneManager + scenes + embedded dat.gui |
 
 ## Debugging
 
-- Scenes run directly in the animation window - inspect it in devtools (no iframe)
-- butterchurn compile/CSP errors surface in the animation window console
+- Scenes run in the sandbox iframe - pick `sandbox.html` in the devtools console's context menu
+- butterchurn compile/CSP errors surface in the sandbox frame's console
 - `pnpm run compile` for type checking
 - Scene rendering: `src/scene/sceneManager.ts`
 - Audio processing: `entrypoints/offscreenWindow/main.ts`

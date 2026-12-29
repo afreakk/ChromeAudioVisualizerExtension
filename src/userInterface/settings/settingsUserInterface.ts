@@ -20,6 +20,7 @@ import {
     loadAllPresets,
     savePreset,
 } from '@/src/utils/presetManager';
+import { addRuntimeMessageListener, sendRuntimeMessage } from '@/src/utils/runtimeBridge';
 import { loadSettings, saveSettings } from '@/src/utils/settings';
 import { getEmbeddedUiHost, setSceneSettings } from './settingsManager';
 
@@ -38,7 +39,7 @@ export class SettingsUserInterface {
     private currentSettings: ISceneSetting = {};
     private pendingRestartNonce: string | null = null;
     private initialCaptureSource: captureSource = captureSource.tab;
-    private runtimeAckListener: ((message: unknown) => void) | null = null;
+    private removeAckListener: (() => void) | null = null;
 
     constructor(isExternalUI: boolean, initialCaptureSource: captureSource = captureSource.tab) {
         this.isExternalUI = isExternalUI;
@@ -60,9 +61,9 @@ export class SettingsUserInterface {
     private sendRestartCapture(source: captureSource): void {
         const nonce = crypto.randomUUID();
         this.pendingRestartNonce = nonce;
-        // Both the embedded (animation-window) UI and the external popup are
-        // top-level extension pages, so both reach the background via chrome.runtime.
-        chrome.runtime.sendMessage(restartCaptureMessage(nonce, source));
+        // The external popup sends over chrome.runtime; the embedded UI (in the sandboxed
+        // scene iframe) posts to the animation window, which relays it.
+        sendRuntimeMessage(restartCaptureMessage(nonce, source));
     }
 
     private handleRestartCaptureAck(nonce: unknown, success: unknown, activeSource: unknown): void {
@@ -93,10 +94,10 @@ export class SettingsUserInterface {
     }
 
     private registerRestartCaptureAckListener(): void {
-        // Both UIs (embedded animation window + external popup) receive the ack
-        // over chrome.runtime; nonce-matching in handleRestartCaptureAck ignores
-        // acks for restarts this instance didn't initiate.
-        this.runtimeAckListener = (message: unknown) => {
+        // Both UIs (embedded, relayed by the animation window, and the external popup)
+        // receive the ack; nonce-matching in handleRestartCaptureAck ignores acks for
+        // restarts this instance didn't initiate.
+        this.removeAckListener = addRuntimeMessageListener((message: unknown) => {
             const m = message as {
                 target?: string;
                 action?: string;
@@ -110,8 +111,7 @@ export class SettingsUserInterface {
             if (m.action === messageAction.restartCaptureAck) {
                 this.handleRestartCaptureAck(m.nonce, m.success, m.activeSource);
             }
-        };
-        chrome.runtime.onMessage.addListener(this.runtimeAckListener);
+        });
     }
     public buildScene() {
         this.gui = new dat.GUI();
@@ -121,7 +121,7 @@ export class SettingsUserInterface {
                 .add(
                     {
                         openInWindow: () => {
-                            chrome.runtime.sendMessage(
+                            sendRuntimeMessage(
                                 settingsWindowMessage(messageTarget.background, messageAction.openSettingsWindow),
                             );
                         },
@@ -412,9 +412,9 @@ export class SettingsUserInterface {
             this.gui = null;
         }
 
-        if (this.runtimeAckListener) {
-            chrome.runtime.onMessage.removeListener(this.runtimeAckListener);
-            this.runtimeAckListener = null;
+        if (this.removeAckListener) {
+            this.removeAckListener();
+            this.removeAckListener = null;
         }
 
         this.captureSourceController = null;

@@ -16,6 +16,10 @@ export enum messageAction {
     toggleFullScreen = 'toggle-full-screen',
     setFps = 'set-fps',
     showFpsOverlay = 'show-fps-overlay',
+    // Animation window <-> sandboxed scene iframe only (window.postMessage, never chrome.runtime)
+    saveSettings = 'save-settings',
+    updateSettingsCache = 'update-settings-cache',
+    animationReady = 'animation-ready',
     restartCapture = 'restart-capture',
     restartCaptureAck = 'restart-capture-ack',
     primeMicrophone = 'prime-microphone',

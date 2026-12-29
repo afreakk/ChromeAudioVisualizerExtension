@@ -33,19 +33,19 @@ Tests use Playwright's persistent browser context to load the extension into Chr
 
 ### How Scenes Are Tested
 
-Scenes render directly in the animation window — the sandboxed iframe was removed once
-butterchurn moved to a WASM build (`'wasm-unsafe-eval'`). Tests bypass `chrome.tabCapture`
+Scenes render in the animation window's sandboxed iframe (`sandbox.html`, its own renderer
+process); tests read scene and dat.gui state through `sceneFrame(page)`. Tests bypass `chrome.tabCapture`
 (which needs a real user gesture and tab audio) by broadcasting synthetic audio from the
 service worker over `chrome.runtime`, exactly the path the offscreen document and external
 settings window use:
 
 ```
 Test → serviceWorker chrome.runtime.sendMessage → animation window chrome.runtime.onMessage
-     → SceneManager → scene.updateAudioData() → scene.render()
+     → postMessage → sandbox iframe → SceneManager → scene.updateAudioData() → scene.render()
 ```
 
-The `postToSandbox()` helper drives this (the name is historical — it now broadcasts from the
-SW, not to an iframe). Synthetic audio is a mix of sine waves at different frequencies,
+The `postToSandbox()` helper drives this (it broadcasts from the SW; the animation window relays
+into the iframe). Synthetic audio is a mix of sine waves at different frequencies,
 producing 256 bins of values 0-255 — the same format as `NormalAudioDataDto`.
 
 ### What Cannot Be Tested This Way
@@ -72,11 +72,12 @@ producing 256 bins of values 0-255 — the same format as `NormalAudioDataDto`.
 **1. Extension loads and service worker is active**
 Verifies the extension installs in Chromium, the MV3 service worker registers, and the extension ID is a valid 32-character string.
 
-**2. Animation window renders scenes directly (no sandbox iframe) with dat.gui**
-Opens `animationWindow.html` and confirms there is no `#theFrame`/iframe, the embedded dat.gui
-(`.dg`) is built directly on the page, and the default scene's `<canvas>` is present.
+**2. Animation window renders scenes in an out-of-process sandbox iframe with dat.gui**
+Opens `animationWindow.html` and confirms the page holds only `#theFrame`, the embedded dat.gui
+(`.dg`) and the default scene's `<canvas>` are in the frame, the frame is sandboxed (opaque
+origin, no localStorage) and is its own CDP `iframe` target (out of process).
 
-A butterchurn all-presets test also loads every bundled preset under the extension-page CSP,
+A butterchurn all-presets test also loads every bundled preset under the sandbox page's CSP,
 asserting none throws an `EvalError`/CSP/WASM-compile error and each renders non-black (catches
 silent per-preset failures).
 
