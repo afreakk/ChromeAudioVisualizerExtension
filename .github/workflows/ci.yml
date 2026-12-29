@@ -34,7 +34,7 @@ jobs:
         run: pnpm run check:scenes
       - name: Type check
         run: pnpm run compile
-      # A permission/CSP/commands change fails here until scripts/manifest-snapshot.json
+      # Any manifest change (permissions, CSP, commands, ...) fails here until scripts/manifest-snapshot.json
       # is updated in the same PR.
       - name: Build extension
         run: pnpm run build
