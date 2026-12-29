@@ -37,6 +37,16 @@ window.sandboxEventMessageHolder = null;
 // Initialize settings UI
 let settingsUserInterface = new SettingsUserInterface(false);
 
+// Scene last switched to, so a lost WebGL context can rebuild it (see webglcontextlost below)
+let currentSceneName: string | null = null;
+let contextLossRebuildTimer: ReturnType<typeof setTimeout> | undefined;
+function sceneSwitched(sceneName: string) {
+    currentSceneName = sceneName;
+    // A scene switch replaces a scene whose context was lost: no rebuild needed
+    clearTimeout(contextLossRebuildTimer);
+    contextLossRebuildTimer = undefined;
+}
+
 // Consolidated message listener - handles all postMessage events
 window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
     // Store message for potential reply (used by custom event listeners)
@@ -86,6 +96,7 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             const setSceneMessage = message as MessageEvent<SetSceneEvent>;
             const createScene = sceneFactoryMap.get(setSceneMessage.data.sceneName);
             if (createScene) {
+                sceneSwitched(setSceneMessage.data.sceneName);
                 sceneManager.setScene(createScene(), setSceneMessage.data.sceneSettings);
             }
             break;
@@ -140,9 +151,45 @@ window.addEventListener(messageAction.setScene, (event) => {
     const sceneEvent = customEvent.detail.event;
     const createScene = sceneFactoryMap.get(sceneEvent.sceneName);
     if (createScene) {
+        sceneSwitched(sceneEvent.sceneName);
         sceneManager.setScene(createScene(), sceneEvent.sceneSettings as ISceneSetting);
     }
 });
+
+// A lost WebGL context (GPU reset, driver update, sleep/resume, GPU process crash) leaves the scene
+// black until it is rebuilt. Rebuild it with a fresh instance and its current settings through the
+// normal scene switch. Capture phase, because context events don't bubble. Back off and give up
+// after a few rebuilds in a row, so an unavailable GPU can't cause a rebuild storm.
+const MAX_CONTEXT_LOSS_REBUILDS = 3;
+const CONTEXT_LOSS_QUIET_MS = 60_000; // a loss after this long without one starts a new count
+let contextLossRebuilds = 0;
+let lastContextLossTime = -Infinity;
+// No preventDefault(): that asks the browser to restore the old context, which the fresh scene
+// instance never uses.
+document.addEventListener(
+    'webglcontextlost',
+    () => {
+        if (contextLossRebuildTimer !== undefined) return;
+        const now = Date.now(); // wall clock: performance.now() may not advance during system sleep
+        if (now - lastContextLossTime >= CONTEXT_LOSS_QUIET_MS) contextLossRebuilds = 0;
+        lastContextLossTime = now;
+        if (contextLossRebuilds >= MAX_CONTEXT_LOSS_REBUILDS) {
+            // biome-ignore lint/suspicious/noConsole: explain the black scene in the sandbox console
+            console.warn('WebGL context lost again; not rebuilding the scene. Switch scene or reopen the window.');
+            return;
+        }
+        contextLossRebuilds++;
+        contextLossRebuildTimer = setTimeout(
+            () => {
+                contextLossRebuildTimer = undefined;
+                const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
+                if (createScene) sceneManager.setScene(createScene(), sceneManager.currentSettings);
+            },
+            1000 * 3 ** (contextLossRebuilds - 1), // 1s, 3s, 9s
+        );
+    },
+    true,
+);
 
 window.addEventListener(messageAction.setSceneSettings, (event) => {
     const customEvent = event as CustomEvent<{ event: SetSceneSettingsEvent }>;
