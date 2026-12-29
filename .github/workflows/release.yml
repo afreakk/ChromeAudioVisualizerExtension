@@ -149,21 +149,50 @@ jobs:
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.build.outputs.version }}
         run: bash scripts/check-release-version.sh
-      # A draft is safe to refill (re-run after a half-failed publish). A published release is
-      # never touched: the store may already have those bytes, and the zip isn't byte-reproducible.
-      - name: Create or update the draft GitHub Release
+      # A draft is refilled after a half-failed run, but only with the asset names it is missing:
+      # an existing zip may already be downloaded for the store, and the zip isn't
+      # byte-reproducible. A published release is never touched.
+      - name: Create or refill the draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           # List via the API: /releases/tags/<tag> doesn't return drafts.
-          drafts=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == env.TAG) | .draft')
-          if grep -qx false <<< "$drafts"; then
-            echo "::error::Release $TAG is already published; refusing to replace its assets. Bump the version."
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.tag_name == env.TAG) | {draft, assets: [.assets[].name]}' | jq -s .)
+          case $(jq length <<< "$releases") in
+            0)
+              gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --generate-notes
+              exit 0 ;;
+            1) ;;
+            *) echo "::error::Several releases use tag $TAG; delete the extra drafts"; exit 1 ;;
+          esac
+          if [ "$(jq '.[0].draft' <<< "$releases")" != true ]; then
+            echo "::error::Release $TAG is already published; refusing to touch it. Bump the version."
             exit 1
-          elif grep -qx true <<< "$drafts"; then
-            gh release upload "$TAG" dist/* --clobber
+          fi
+
+          zip="audiovisualizer-$VERSION-chrome.zip"
+          has() { jq -e --arg n "$1" '.[0].assets | index($n)' <<< "$releases" > /dev/null; }
+          if has "$zip"; then
+            echo "Keeping the draft's existing $zip"
+            rm "dist/$zip"
+            if has "$zip.sha256"; then
+              echo "Keeping the draft's existing $zip.sha256"
+              rm "dist/$zip.sha256"
+            else
+              # The checksum must describe the kept zip, not this run's rebuild.
+              gh release download "$TAG" --pattern "$zip" --dir kept
+              (cd kept && sha256sum "$zip" > "../dist/$zip.sha256")
+            fi
+          elif has "$zip.sha256"; then
+            echo "::error::Draft $TAG has $zip.sha256 but no $zip; delete that asset (or the draft) and re-run"
+            exit 1
+          fi
+          if [ -n "$(ls -A dist)" ]; then
+            gh release upload "$TAG" dist/*
           else
-            gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --generate-notes
+            echo "Draft $TAG already has all assets; nothing uploaded"
           fi

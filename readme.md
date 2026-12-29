@@ -44,9 +44,10 @@ The store zip comes from CI, never from a laptop build.
    `git tag vX.Y.Z <sha> && git push origin vX.Y.Z`.
 3. Wait for the **Release** workflow (lint, type check, build, E2E, zip). It creates a **draft**
    GitHub Release with the zip. It fails if the tag doesn't match the version, isn't on
-   `wxt-and-manifest-v3`, or the version isn't above the highest GitHub Release. Re-running it
-   refills a draft but never touches a published release; for a code fix, bump the version and tag
-   again.
+   `wxt-and-manifest-v3`, or the version isn't above the highest GitHub Release (a leftover draft for
+   a higher version counts, so delete it). Re-running it only adds assets a draft is missing and never
+   touches a published release; for a code fix, bump the version and tag again.
+   Don't re-run the workflow after you've downloaded the zip.
 4. Download `audiovisualizer-X.Y.Z-chrome.zip` from the draft. `sha256sum -c` against the attached
    `.sha256` only catches a corrupt download.
 5. Smoke test that zip in real Chrome (~5 min): unzip, load it unpacked at `chrome://extensions`
