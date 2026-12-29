@@ -264,6 +264,115 @@ test('animation window renders scenes in an out-of-process sandbox iframe with d
     await page.close();
 });
 
+test('dat.gui keyboard shortcut works without a click (the scene frame has focus)', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const gui = sceneFrame(page).locator('.dg.main').first();
+    await expect(gui).toBeVisible();
+
+    // No click anywhere: dat.gui's "h" toggles the panel only if the frame has keyboard focus.
+    await page.keyboard.press('h');
+    await expect(gui).toBeHidden();
+    await page.keyboard.press('h');
+    await expect(gui).toBeVisible();
+
+    await page.close();
+});
+
+test('a reloaded scene frame gets the stored settings again (sandbox-ready handshake)', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await expect(sceneFrame(page).locator('.dg.main')).toHaveCount(1);
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    // Store a selection, then reload only the frame: it can get it only via the handshake.
+    await page.evaluate(() =>
+        localStorage.setItem('audio-visualizer-settings-selectedScene', JSON.stringify('RoundSpectrum')),
+    );
+    await sceneFrame(page).evaluate(() => {
+        (window as unknown as { __beforeReload: boolean }).__beforeReload = true;
+    });
+    // Reload the frame from the parent (the window's own load event does not fire again).
+    // A reload from inside the out-of-process frame works too, but Playwright loses the frame.
+    await page.evaluate(() => {
+        const frame = document.getElementById('theFrame') as HTMLIFrameElement;
+        frame.setAttribute('src', frame.getAttribute('src') ?? '');
+    });
+    // Wait for the new document (the marker is gone) to finish building its UI
+    await expect
+        .poll(
+            () =>
+                sceneFrame(page)
+                    .evaluate(
+                        () =>
+                            !(window as unknown as { __beforeReload?: boolean }).__beforeReload &&
+                            document.querySelector('.dg.main') !== null,
+                    )
+                    .catch(() => false),
+            { timeout: 15000 },
+        )
+        .toBe(true);
+    await expect(sceneDropdown(page)).toHaveValue('RoundSpectrum');
+    // Built once: one panel, one scene canvas
+    await expect(sceneFrame(page).locator('.dg.main')).toHaveCount(1);
+    await expect(sceneFrame(page).locator('canvas')).toHaveCount(1);
+    expect(errors).toEqual([]);
+
+    await page.evaluate(() => localStorage.removeItem('audio-visualizer-settings-selectedScene'));
+    await page.close();
+});
+
+test('the animation window relays only what the scene frame needs', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    await expect(sceneFrame(page).locator('.dg.main')).toHaveCount(1);
+
+    await sceneFrame(page).evaluate(() => {
+        const w = window as unknown as { __relayed: string[] };
+        w.__relayed = [];
+        window.addEventListener('message', (e: MessageEvent<{ target?: string; action?: string } | null>) => {
+            if (e.source === window.parent && e.data?.action?.startsWith('relay-probe')) {
+                w.__relayed.push(`${e.data.target}:${e.data.action}`);
+            }
+        });
+    });
+    // Runtime traffic for other contexts must stay out of the frame (e.g. offscreen's
+    // initiate-stream carries a capture stream ID). Probe actions no context acts on.
+    for (const target of ['offscreen', 'background', 'settings', '']) {
+        await postToSandbox(page, { target, action: 'relay-probe-other', streamId: 'must-not-reach-the-frame' });
+    }
+    await postToSandbox(page, { target: 'animation', action: 'relay-probe-animation' });
+    const relayed = () => sceneFrame(page).evaluate(() => (window as unknown as { __relayed: string[] }).__relayed);
+    await expect.poll(relayed).toEqual(['animation:relay-probe-animation']);
+
+    // The capture-source restart ack (target settings) reaches the embedded UI in the frame
+    await sceneFrame(page).evaluate(() => {
+        const w = window as unknown as { __acks: string[] };
+        w.__acks = [];
+        window.addEventListener('message', (e: MessageEvent<{ action?: string; nonce?: string } | null>) => {
+            if (e.source === window.parent && e.data?.action === 'restart-capture-ack')
+                w.__acks.push(e.data.nonce ?? '');
+        });
+    });
+    await postToSandbox(page, {
+        target: 'settings',
+        action: 'restart-capture-ack',
+        nonce: 'relay-probe-nonce',
+        success: false,
+        activeSource: 'tab',
+    });
+    await expect
+        .poll(() => sceneFrame(page).evaluate(() => (window as unknown as { __acks: string[] }).__acks))
+        .toEqual(['relay-probe-nonce']);
+    expect(await relayed()).toEqual(['animation:relay-probe-animation']);
+
+    await page.close();
+});
+
 test('cycle through all scenes with synthetic audio and capture', async () => {
     let page = await context.newPage();
     await page.setViewportSize({ width: 1600, height: 900 });
@@ -986,7 +1095,7 @@ test('a scene that throws in render() does not kill the render loop', async () =
     await page.close();
 });
 
-test('butterchurn: every bundled preset loads under the extension CSP and renders', async () => {
+test('butterchurn: every bundled preset compiles to WASM and renders in the sandbox (default sandbox CSP)', async () => {
     // Every bundled preset must compile its Milkdrop equations to WASM under the CSP of
     // the page that renders scenes (the sandbox page's default CSP) and render — no
     // EvalError, no silent per-preset load failure.
@@ -1372,6 +1481,8 @@ test('switching scenes does not leak canvas elements', async () => {
     // Mix of 2D and WebGL scenes (WormScene excluded — known to stall renderer)
     const leakTestScenes = ['RoundSpectrum', 'SynthBars', 'ParticleCircle', 'ChromaWave', 'NeuralWeb', 'CosmicAurora'];
 
+    // Record per scene and assert after the loop: an expect() inside the try would be swallowed.
+    const canvasCounts: Record<string, number | string> = {};
     for (const sceneName of leakTestScenes) {
         try {
             await withTimeout(async () => {
@@ -1384,11 +1495,13 @@ test('switching scenes does not leak canvas elements', async () => {
                 await page.waitForTimeout(600);
                 await pumpAudioFrames(page, 10);
 
-                const canvasCount = await sceneFrame(page).locator('canvas').count();
-                expect(canvasCount).toBe(1);
+                canvasCounts[sceneName] = await sceneFrame(page).locator('canvas').count();
             }, PER_SCENE_TIMEOUT);
-        } catch (_err: any) {}
+        } catch (err) {
+            canvasCounts[sceneName] = `failed: ${String(err)}`;
+        }
     }
+    expect(canvasCounts).toEqual(Object.fromEntries(leakTestScenes.map((name) => [name, 1])));
 
     const criticalErrors = errors.filter(
         (e) => e.includes('TypeError') || e.includes('ReferenceError') || e.includes('Cannot read'),
@@ -2775,14 +2888,13 @@ test.describe('capture source live switching', () => {
         // Settings UI build + initial scene (sends startStream, primes offscreen currentStreamType)
         await animationPage.waitForTimeout(1500);
 
-        // Observe acks AND audio-frame messages that arrive through the chrome.runtime relay
+        // Observe acks on the runtime bus, and the audio frames that reach the sandbox frame
+        // (where the scene consumes them) through the animation window's relay
         await animationPage.evaluate(() => {
             const w = window as unknown as {
                 __acks: Array<{ nonce: string; success: boolean; activeSource?: string }>;
-                __audioFrameCount: number;
             };
             w.__acks = [];
-            w.__audioFrameCount = 0;
             chrome.runtime.onMessage.addListener(
                 (m: { action?: string; nonce?: string; success?: boolean; activeSource?: string }) => {
                     if (m?.action === 'restart-capture-ack') {
@@ -2791,11 +2903,16 @@ test.describe('capture source live switching', () => {
                             success: m.success ?? false,
                             activeSource: m.activeSource,
                         });
-                    } else if (m?.action === 'update-audio-data') {
-                        w.__audioFrameCount++;
                     }
                 },
             );
+        });
+        await sceneFrame(animationPage).evaluate(() => {
+            const w = window as unknown as { __audioFrameCount: number };
+            w.__audioFrameCount = 0;
+            window.addEventListener('message', (e: MessageEvent<{ action?: string } | null>) => {
+                if (e.source === window.parent && e.data?.action === 'update-audio-data') w.__audioFrameCount++;
+            });
         });
 
         // Flip the dropdown from Tab to Microphone
@@ -2854,11 +2971,11 @@ test.describe('capture source live switching', () => {
         // Audio frames must continue flowing on the mic stream after the switch. The fake mic
         // (--use-fake-device-for-media-stream) drives getUserMedia in the offscreen document,
         // and offscreen's capture loop emits update-audio-data on the runtime bus.
-        const beforeCount = await animationPage.evaluate(
+        const beforeCount = await sceneFrame(animationPage).evaluate(
             () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
         );
         await animationPage.waitForTimeout(1500);
-        const afterCount = await animationPage.evaluate(
+        const afterCount = await sceneFrame(animationPage).evaluate(
             () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
         );
         expect(afterCount - beforeCount).toBeGreaterThanOrEqual(10);
