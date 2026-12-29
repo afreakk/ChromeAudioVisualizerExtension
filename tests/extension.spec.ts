@@ -150,7 +150,7 @@ function sceneFrame(page: Page): Frame {
  *  Returns pixel count and detected context type. */
 async function countNonBlackPixels(page: Page): Promise<{ count: number; type: string }> {
     const frame = sceneFrame(page);
-    return frame.locator('body').evaluate((body: HTMLElement) => {
+    return frame.locator('body').evaluate(async (body: HTMLElement) => {
         const canvases = Array.from(body.querySelectorAll('canvas'));
         const canvas =
             canvases.find((c) => c.style.position === 'fixed' && c.width > 100 && c.height > 100) || canvases[0];
@@ -169,18 +169,31 @@ async function countNonBlackPixels(page: Page): Promise<{ count: number; type: s
             return nonBlack;
         };
 
-        // Try 2D context first (butterchurn 3.x output + all 2D scenes)
+        // Try 2D context first (all 2D scenes)
         const ctx = canvas.getContext('2d');
         if (ctx) {
             const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
             return { count: countBuffer(data, width, height), type: '2d' };
         }
 
-        // Otherwise WebGL (unreliable under SwiftShader — back buffer isn't preserved)
-        const gl = (canvas.getContext('webgl') || canvas.getContext('webgl2')) as WebGLRenderingContext | null;
+        // Otherwise WebGL (incl. Butterchurn). Without preserveDrawingBuffer the drawing buffer
+        // is cleared once a frame is presented, so read it inside a requestAnimationFrame
+        // callback: the render loop re-arms its callback first, so it has drawn this frame and
+        // the buffer still holds exactly what is about to be shown.
+        const gl = (canvas.getContext('webgl2') || canvas.getContext('webgl')) as WebGL2RenderingContext | null;
         if (gl) {
+            const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+            const target = isGl2 ? gl.READ_FRAMEBUFFER : gl.FRAMEBUFFER;
             const px = new Uint8Array(canvas.width * canvas.height * 4);
-            gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            await new Promise<void>((resolve) =>
+                requestAnimationFrame(() => {
+                    const bound = gl.getParameter(isGl2 ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
+                    gl.bindFramebuffer(target, null);
+                    gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, px);
+                    gl.bindFramebuffer(target, bound);
+                    resolve();
+                }),
+            );
             return { count: countBuffer(px, canvas.width, canvas.height), type: 'webgl' };
         }
 
@@ -859,26 +872,11 @@ test('butterchurn stereo audio path builds and processes without errors', async 
         const canvasAfter = await sceneFrame(page).locator('canvas').count();
         expect(canvasAfter).toBeGreaterThanOrEqual(1);
 
-        // butterchurn 3.x renders WebGL into an internal OffscreenCanvas and blits to
-        // the scene's output canvas as a 2D context. So the scene canvas is now 2D —
-        // verify a 2D context exists and is painted (non-black) rather than WebGL.
-        const contextInfo = await sceneFrame(page)
-            .locator('canvas')
-            .first()
-            .evaluate((canvas: HTMLCanvasElement) => {
-                const ctx = canvas.getContext('2d');
-                if (!ctx) return { has2d: false, nonBlack: 0 };
-                const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                let nonBlack = 0;
-                const stepPx = Math.max(1, Math.floor((width * height) / 40000));
-                for (let p = 0; p < width * height; p += stepPx) {
-                    const i = p * 4;
-                    if (data[i] + data[i + 1] + data[i + 2] > 10) nonBlack++;
-                }
-                return { has2d: true, nonBlack };
-            });
-        expect(contextInfo.has2d).toBe(true);
-        expect(contextInfo.nonBlack).toBeGreaterThan(0);
+        // Butterchurn renders WebGL2 straight into the scene canvas (renderDirectToCanvas, see
+        // patches/butterchurn@3.0.0-beta.5.patch). Verify it is a WebGL canvas and it is painted.
+        const contextInfo = await countNonBlackPixels(page);
+        expect(contextInfo.type).toBe('webgl');
+        expect(contextInfo.count).toBeGreaterThan(0);
 
         // Pump another 30 frames to ensure sustained stereo audio does not cause issues
         for (let f = 30; f < 60; f++) {
@@ -904,9 +902,10 @@ test('butterchurn stereo audio path builds and processes without errors', async 
             .locator('canvas')
             .first()
             .evaluate((canvas: HTMLCanvasElement) => {
-                return { has2d: !!canvas.getContext('2d') };
+                const gl = canvas.getContext('webgl2');
+                return { hasWebGL2: !!gl, contextLost: gl ? gl.isContextLost() : null };
             });
-        expect(finalContextInfo.has2d).toBe(true);
+        expect(finalContextInfo).toEqual({ hasWebGL2: true, contextLost: false });
 
         // Take a screenshot for visual inspection
         await page.screenshot({
@@ -1155,20 +1154,9 @@ test('butterchurn: every bundled preset compiles to WASM and renders in the sand
         }
         await page.waitForTimeout(40);
 
-        const nonBlack = await sceneFrame(page).evaluate(() => {
-            const canvas = document.body.querySelector('canvas') as HTMLCanvasElement | null;
-            if (!canvas) return -1;
-            const ctx = canvas.getContext('2d'); // butterchurn 3.x output canvas is 2D
-            if (!ctx) return -2;
-            const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            let n = 0;
-            const step = Math.max(1, Math.floor((width * height) / 40000));
-            for (let p = 0; p < width * height; p += step) {
-                const i = p * 4;
-                if (data[i] + data[i + 1] + data[i + 2] > 10) n++;
-            }
-            return n;
-        });
+        const pixels = await countNonBlackPixels(page);
+        expect(pixels.type).toBe('webgl'); // butterchurn draws straight into the scene canvas
+        const nonBlack = pixels.count;
         if (nonBlack <= 5) blackPresets.push(preset);
     }
 
@@ -2661,19 +2649,19 @@ test('butterchurn still reports render errors that are not WASM traps, without s
     await pumpAudioFrames(page, 20);
     expect(pageErrors).toEqual([]);
 
-    // butterchurn 3 blits every frame to the 2D output canvas with drawImage
+    // butterchurn's renderToScreen() clears the canvas (gl.clear) on every frame
     await sceneFrame(page).evaluate(() => {
-        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
-        proto.__originalDrawImage = proto.drawImage;
-        proto.drawImage = () => {
+        const proto = WebGL2RenderingContext.prototype as unknown as Record<string, unknown>;
+        proto.__originalClear = proto.clear;
+        proto.clear = () => {
             throw new TypeError('injected non-wasm render failure');
         };
     });
     await pumpAudioFrames(page, 60, 20);
     await sceneFrame(page).evaluate(() => {
-        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
-        proto.drawImage = proto.__originalDrawImage;
-        delete proto.__originalDrawImage;
+        const proto = WebGL2RenderingContext.prototype as unknown as Record<string, unknown>;
+        proto.clear = proto.__originalClear;
+        delete proto.__originalClear;
     });
 
     expect(pageErrors.some((e) => e.includes('injected non-wasm render failure'))).toBe(true);

@@ -48,6 +48,10 @@ export class Butterchurn implements IScene {
             // Compile Milkdrop equations to WASM only — the `new Function` JS
             // fallback would need 'unsafe-eval', which MV3 extension pages ban.
             onlyUseWASM: true,
+            // Draw WebGL2 straight into this canvas (patches/butterchurn@3.0.0-beta.5.patch).
+            // Stock 3.x renders into an OffscreenCanvas and drawImage()s it into a 2D canvas each
+            // frame; without a GPU that is a ~90 ms synchronous readback that blocks this thread.
+            renderDirectToCanvas: true,
         });
     }
     updateSettings(settings: ButterchurnSetting): void {

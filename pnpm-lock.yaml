@@ -4,13 +4,18 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  butterchurn@3.0.0-beta.5:
+    hash: 30319a63ec80ea6935b6fa2aeb3497e9188d630e4351f30feecc89f19eae20c8
+    path: patches/butterchurn@3.0.0-beta.5.patch
+
 importers:
 
   .:
     dependencies:
       butterchurn:
         specifier: 3.0.0-beta.5
-        version: 3.0.0-beta.5
+        version: 3.0.0-beta.5(patch_hash=30319a63ec80ea6935b6fa2aeb3497e9188d630e4351f30feecc89f19eae20c8)
       butterchurn-presets:
         specifier: 3.0.0-beta.4
         version: 3.0.0-beta.4
@@ -2367,7 +2372,7 @@ snapshots:
     dependencies:
       '@babel/runtime': 7.28.2
 
-  butterchurn@3.0.0-beta.5:
+  butterchurn@3.0.0-beta.5(patch_hash=30319a63ec80ea6935b6fa2aeb3497e9188d630e4351f30feecc89f19eae20c8):
     dependencies:
       '@assemblyscript/loader': 0.17.14
       ecma-proposal-math-extensions: 0.0.2

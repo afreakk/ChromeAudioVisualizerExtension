@@ -30,6 +30,9 @@ declare module 'butterchurn' {
                 // ('wasm-unsafe-eval', not 'unsafe-eval'). loadPreset rejects if a
                 // preset lacks WASM support.
                 onlyUseWASM?: boolean;
+                // Added by patches/butterchurn@3.0.0-beta.5.patch: create the WebGL2 context on
+                // `canvas` itself instead of an internal OffscreenCanvas blitted to a 2D canvas.
+                renderDirectToCanvas?: boolean;
             },
         ): ButterchurnVisualizer;
     };

@@ -1,0 +1,41 @@
+diff --git a/dist/butterchurn.js b/dist/butterchurn.js
+index bc11139fbe6e0757842662f9d3a59e07c9866468..b480ecda19f8280783400a20570a637947f4faaf 100644
+--- a/dist/butterchurn.js
++++ b/dist/butterchurn.js
+@@ -12104,7 +12104,14 @@ class Visualizer {
+ 
+     const vizWidth = opts.width || 1200;
+     const vizHeight = opts.height || 900;
+-    if (window.OffscreenCanvas) {
++    if (opts.renderDirectToCanvas) {
++      // Render WebGL2 straight into the visible canvas (as butterchurn 2.x did). Avoids the
++      // per-frame drawImage(OffscreenCanvas) into a 2D canvas, which without a GPU is a
++      // synchronous GPU->CPU readback on the main thread.
++      this.internalCanvas = canvas;
++      this.internalCanvas.width = vizWidth;
++      this.internalCanvas.height = vizHeight;
++    } else if (window.OffscreenCanvas) {
+       this.internalCanvas = new OffscreenCanvas(vizWidth, vizHeight);
+     } else {
+       this.internalCanvas = document.createElement("canvas");
+@@ -12120,7 +12127,9 @@ class Visualizer {
+       premultipliedAlpha: false,
+     });
+ 
+-    this.outputGl = canvas.getContext('2d', { willReadFrequently: false });
++    this.outputGl = opts.renderDirectToCanvas
++      ? null
++      : canvas.getContext('2d', { willReadFrequently: false });
+ 
+     this.baseValsDefaults = {
+       decay: 0.98,
+@@ -12854,6 +12863,9 @@ class Visualizer {
+   }
+ 
+   setCanvas(canvas) {
++    if (this.opts.renderDirectToCanvas) {
++      throw new Error("setCanvas is not supported with renderDirectToCanvas");
++    }
+     this.outputGl = canvas.getContext('2d', { willReadFrequently: false });
+   }
+ 
