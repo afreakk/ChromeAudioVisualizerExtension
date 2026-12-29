@@ -33,6 +33,24 @@ Run extension
 pnpm dev
 ```
 
+## Releasing
+
+The store zip comes from CI, never from a laptop build.
+
+1. Bump `version` in `package.json` in a PR. If CI's manifest check fails, review the permission/CSP
+   change, then run `pnpm run build && pnpm run check:manifest --update` and commit the snapshot. New
+   permissions can disable the extension for existing users until they accept them.
+2. Merge, then tag the merge commit: `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`.
+3. Wait for the **Release** workflow (lint, type check, build, E2E, zip). It fails if the tag doesn't
+   match the version, isn't on the default branch, or isn't higher than the previous tag.
+4. Download `audiovisualizer-X.Y.Z-chrome.zip` from the GitHub Release; check it with
+   `sha256sum -c audiovisualizer-X.Y.Z-chrome.zip.sha256`.
+5. Smoke test that zip in real Chrome (~5 min): unzip, load it unpacked at `chrome://extensions`, play
+   music, open the visualizer (disable the store copy first). Music is still audible, scenes move, Butterchurn works.
+6. Upload that same zip to the Chrome Web Store.
+
+To dry-run the workflow without publishing: Actions → Release → Run workflow.
+
 ## Capture source
 
 By default the extension captures audio from the active browser tab. In the settings UI, the
