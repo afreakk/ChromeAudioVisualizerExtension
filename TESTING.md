@@ -21,102 +21,52 @@ The flake exports three environment variables automatically:
 ## Running Tests
 
 ```bash
-nix develop --command npx playwright test                # all tests
-nix develop --command npx playwright test --reporter=list  # verbose output
+pnpm run build                                            # tests load .output/chrome-mv3/
+nix develop --command npx playwright test                 # all tests (~2 min locally)
+nix develop --command npx playwright test -g "FPS"        # by name
 ```
 
-The extension must be built first (`npm run build`). Tests load the built extension from `.output/chrome-mv3/`.
+Chromium runs headed (extensions need it); windows open on your desktop. CI runs it under `xvfb-run` with no GPU (SwiftShader), where WebGL is slow and one page read can take over a second.
 
-## Test Architecture
+## How the suite works
 
-Tests use Playwright's persistent browser context to load the extension into Chromium with `--load-extension`. This is necessary because Chrome extensions require a real (non-headless) browser context.
+All tests live in `tests/extension.spec.ts` and share one persistent Chromium context with the built extension loaded (`--load-extension`). The capture-source tests use a second context with a fake microphone.
 
-### How Scenes Are Tested
+- **Pages**: `openAnimationPage()` opens `animationWindow.html` and waits for the sandbox's dat.gui and first scene canvas. It starts on a light 2D scene (RoundSpectrum) unless the test stores a selection or asks for the app's default (Butterchurn).
+- **Scenes**: `switchScene()` picks a scene in the settings UI's "Select Scene" dropdown, as a user does, so the scene gets its full default settings. A bare `set-scene` message with `{}` settings leaves WebGL scenes black.
+- **Audio**: synthetic DTOs in the shapes the offscreen document sends: mono 512 bins for normal scenes, stereo 1024 bins for Butterchurn. They are posted to the sandbox iframe from inside the page at ~60 fps, or through `chrome.runtime` from the service worker in the relay test.
+- **Drawing**: `readCanvas()` reads the scene canvas back and counts non-black samples and brightness. 2D uses `getImageData`; WebGL uses `readPixels`, which works because an init script forces `preserveDrawingBuffer: true` on every WebGL context (it reaches the sandboxed iframe).
+- **Errors**: every page records `pageerror` and `console.error` from creation, including errors inside the sandbox iframe. A test fails on any error not in `KNOWN_APP_ERRORS` (empty today). On failure the errors are printed and attached.
+- **Isolation**: `afterEach` closes the test's pages and clears the extension's localStorage, pass or fail.
 
-The test bypasses `chrome.tabCapture` (which requires a real user gesture and tab audio) by injecting synthetic audio data directly into the sandbox iframe via `postMessage`. This mirrors the real message flow:
+## Tests
 
-```
-Test (postMessage) → sandbox iframe → SceneManager → scene.updateAudioData() → scene.render()
-```
+| Test | Fails when |
+|------|-----------|
+| every scene builds one canvas, draws, and logs no errors | any of the 21 scenes: no or extra canvas, blank output, lost WebGL context, GL error, page/console error, or a hang (named per scene); also a leak from the last scene |
+| animation window opens with sandbox iframe and dat.gui | the window, sandbox, settings UI or default scene fails to come up |
+| scene settings propagate to the running scene | a settings change does not reach the scene (ChromaWave `intensity: 0` must go black) |
+| scenes visually react to audio input | 7 scenes do not get brighter with loud audio than with silence |
+| audio data flows through chrome.runtime relay to sandbox | the animationWindow relay drops audio, or the reverse relay drops `start-stream` |
+| butterchurn stereo audio path / survives mono audio | Butterchurn does not draw, logs errors, or dies on normal-format DTOs (issue #15) |
+| a scene that throws in render() does not kill the render loop | the loop stops, or the error is logged more than once per 5 s |
+| FPS tests (4) | reported FPS differs from the measured rAF rate (also under load), reports stop after scene switches, or are sent without a message source |
+| leak, rapid switching, WebGL context limit | canvases leak, rapid switches crash, or a WebGL scene cannot get a live context after 42 builds |
+| malformed audio, non-existent scene, non-animation targets | bad input breaks the scene for good, or replaces the current scene |
+| persistence, custom presets, stale/malformed settings, settings proxy, preset cycle | stored selection or presets are not applied, bad stored values break startup, or sandbox settings writes do not reach localStorage |
+| capture source (3) | Tab→Mic does not ack or deliver mic frames, a concurrent restart is not rejected, or mic denial does not fall back to Tab |
 
-Synthetic audio is a mix of sine waves at different frequencies, producing 256 bins of values 0-255 — the same format as `NormalAudioDataDto`.
+## What cannot be tested this way
 
-### What Cannot Be Tested This Way
+- **Real tab capture**: dispatching `chrome.action.onClicked` from the test does not grant the activeTab invocation `chrome.tabCapture.getMediaStreamId()` needs, so tab streams never start. Microphone capture works with Chromium's fake device.
+- **Looks**: the suite checks that scenes draw and react, not that they look right.
 
-- **Real audio capture**: `chrome.tabCapture.getMediaStreamId()` requires a user gesture
-- **WebGL visual output**: The Nix-provided Chromium uses software rendering (SwiftShader), so WebGL canvas content does not appear in screenshots. On a machine with a real GPU, page screenshots would show the actual visualizations
-- **Butterchurn scene**: Requires stereo audio data (`ButterChurnAudioDataDto`) and the butterchurn library's internal preset loading
+## Retries and failure artifacts
 
-## Test Suite
+`retries: 1` with `failOnFlakyTests: true`: a test that passes only on retry still fails the run, and the report labels it flaky. A retry runs in a fresh browser, so a bug that only shows after many scene switches can pass there; read flaky reports, do not dismiss them.
 
-### Files
+On failure, `test-results/` holds screenshots, a Playwright trace (`npx playwright show-trace <trace.zip>`), the collected page errors, and screenshots of the scenes that failed the sweep. CI uploads it as an artifact.
 
-| File | Purpose |
-|------|---------|
-| `playwright.config.ts` | Playwright configuration (120s timeout, 1600x900 viewport) |
-| `tests/extension.spec.ts` | All E2E tests |
-| `tests/screenshots/` | Page screenshots from each scene (gitignored) |
+## Adding a scene
 
-### Tests
-
-**1. Extension loads and service worker is active**
-Verifies the extension installs in Chromium, the MV3 service worker registers, and the extension ID is a valid 32-character string.
-
-**2. Animation window opens with sandbox iframe and dat.gui**
-Opens `animationWindow.html`, verifies the `#theFrame` sandbox iframe loads, sends the `animationWindowReadyEvent` message, and confirms dat.gui settings UI elements (`.dg` class) are present.
-
-**3. Cycle through all scenes with synthetic audio and capture**
-Iterates all 20 non-Butterchurn scenes. For each scene:
-- Sends `set-scene` message to the sandbox
-- Pumps 60 frames (~1 second) of synthetic audio at 60fps pacing
-- Verifies a `<canvas>` element exists
-- Checks WebGL context health (not lost, no `gl.getError()`)
-- Takes a page screenshot
-- Reports whether the scene uses WebGL or 2D Canvas
-
-Prints a summary table at the end showing pass/fail per scene.
-
-**4. Scene settings propagate without errors**
-Sets ChromaWave scene, applies modified settings (`audioSensitivity: 5.0`, `patternStyle: 2`, etc.), pumps audio, and verifies:
-- Canvas persists after settings change (no crash)
-- WebGL context is not lost
-- No `TypeError`/`ReferenceError` exceptions during the update
-
-**5. No WebGL errors across all scenes**
-Rapid-cycles through all 20 scenes, collecting:
-- `page.on('pageerror')` — uncaught exceptions
-- `page.on('console', 'error')` — console.error calls
-- `gl.getError()` — WebGL runtime errors
-
-Fails if any shader-related or WebGL-specific errors are detected. Non-critical errors (like color parsing) are logged but don't fail the test.
-
-## Known Console Errors
-
-The error monitor test surfaces these bugs in scene implementations:
-
-| Error | Occurrences | Cause |
-|-------|-------------|-------|
-| `Invalid input: HEX color must be a string.` | 5 | Scenes passing non-string values to `colorConverter` |
-| `Failed to execute 'addColorStop': rgb(NaN,NaN,NaN)` | 1 | Scene computing invalid gradient color from bad hex-to-RGB conversion |
-| `Cannot read properties of undefined (reading 'constructor')` | 1 | Null reference during scene transition |
-
-## Scene Classification
-
-The scene cycle test identifies which rendering backend each scene uses:
-
-| Backend | Scenes |
-|---------|--------|
-| **WebGL** | SunFlower, FrostFire, SynthBars, DancingHorizon, DancingCubes3DSinus, Dancing3DCubes, PsychedelicCube, CircleBurst, ChromaWave, CosmicAurora |
-| **2D Canvas** | WormScene, RoundSpectrum, SeventiesScene, ParticleCircle, AudioTerrain, PaintSplash, HexagonPulse, OrbitalRing, NeuralWeb, FloatingCubes |
-| **Butterchurn** | Butterchurn (not tested — requires stereo audio) |
-
-## Adding Tests for a New Scene
-
-When adding a new scene, the test suite picks it up automatically if you add the scene name to the `SCENES` array in `tests/extension.spec.ts`. The scene cycle test will verify:
-
-1. Canvas creation during `build()`
-2. No crash during 60 frames of synthetic audio
-3. WebGL context health (if applicable)
-4. No uncaught exceptions
-
-No other test changes are needed for basic coverage.
+Register it (see CLAUDE.md). The sweep reads `sceneNames`, so a new scene is tested automatically: it must build one canvas, draw something within a second of audio, and log no errors.
