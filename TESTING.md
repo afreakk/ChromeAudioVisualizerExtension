@@ -37,7 +37,7 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 - **Audio**: synthetic DTOs in the shapes the offscreen document sends: mono 512 bins for normal scenes, stereo 1024 bins for Butterchurn. They are posted to the sandbox iframe from inside the page at ~60 fps, or through `chrome.runtime` from the service worker in the relay test.
 - **Drawing**: `readCanvas()` reads the scene canvas back and counts non-black samples and brightness. 2D uses `getImageData`; WebGL uses `readPixels`, which works because an init script forces `preserveDrawingBuffer: true` on every WebGL context (it reaches the sandboxed iframe).
 - **Errors**: every page records `pageerror` and `console.error` from creation, including errors inside the sandbox iframe. A test fails on any error not in `KNOWN_APP_ERRORS` (empty today). On failure the errors are printed and attached.
-- **Isolation**: `afterEach` closes the test's pages and clears the extension's localStorage, pass or fail.
+- **Isolation**: `afterEach` closes the test's pages and clears the extension's localStorage, pass or fail. It does not reset the service worker or offscreen document: the capture tests share background state (`streaming`, `activeCaptureSource`, `restartInFlight`), which only resets when an action-opened animation window closes, so a failing capture test can make the next one fail too.
 
 ## Tests
 
@@ -65,7 +65,7 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 
 `retries: 1` with `failOnFlakyTests: true`: a test that passes only on retry still fails the run, and the report labels it flaky. A retry runs in a fresh browser, so a bug that only shows after many scene switches can pass there; read flaky reports, do not dismiss them.
 
-On failure, `test-results/` holds screenshots, a Playwright trace (`npx playwright show-trace <trace.zip>`), the collected page errors, and screenshots of the scenes that failed the sweep. CI uploads it as an artifact.
+Retries run on CI only. On failure, `test-results/` holds screenshots, a Playwright trace (`npx playwright show-trace <trace.zip>`), the collected page errors, and screenshots of the scenes that failed the sweep. CI uploads it as an artifact.
 
 ## Adding a scene
 

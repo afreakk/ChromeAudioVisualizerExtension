@@ -6,9 +6,9 @@ export default defineConfig({
   expect: {
     timeout: 10_000,
   },
-  // One retry, but a test that only passes on retry still fails the run: the report labels it
+  // One retry on CI, but a test that only passes on retry still fails the run: the report labels it
   // flaky instead of hiding it. A retry starts a fresh browser (worker restart).
-  retries: 1,
+  retries: process.env.CI ? 1 : 0,
   failOnFlakyTests: true,
   use: {
     viewport: { width: 1600, height: 900 },

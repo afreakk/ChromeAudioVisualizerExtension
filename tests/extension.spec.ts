@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -410,7 +411,10 @@ test.afterEach(async () => {
         const report = errorsThisTest.join('\n');
         // biome-ignore lint/suspicious/noConsole: show the failed test's page errors in the CI log
         console.log(`Page/console errors during "${testInfo.title}":\n${report}`);
-        await testInfo.attach('page-errors.txt', { body: report, contentType: 'text/plain' });
+        // Written to a file: the list reporter keeps body-only attachments in memory
+        const file = testInfo.outputPath('page-errors.txt');
+        fs.writeFileSync(file, report);
+        await testInfo.attach('page-errors.txt', { path: file, contentType: 'text/plain' });
     }
     await closeExtraPages(context);
     // Picking a scene in the settings UI persists selectedScene; start every test from defaults.
@@ -496,10 +500,9 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                 if (preset && problems.length > 0) problems.push(preset.trim());
                 drawn.push(`${sceneName}: ${r.type} ${r.nonBlack}/${r.samples}${preset}`);
                 if (problems.length > 0) {
-                    await testInfo.attach(`${sceneName}.png`, {
-                        body: await page.screenshot(),
-                        contentType: 'image/png',
-                    });
+                    const file = testInfo.outputPath(`${sceneName}.png`);
+                    await page.screenshot({ path: file });
+                    await testInfo.attach(`${sceneName}.png`, { path: file, contentType: 'image/png' });
                 }
             }, PER_SCENE_TIMEOUT);
         } catch (err) {
@@ -509,13 +512,25 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
             // Recover: close the broken page and open a fresh one. The dropdown saved the broken
             // scene as selectedScene, so clear it first or the new page would start on it again.
             await page.close().catch(() => {});
-            await clearExtensionStorage();
-            ({ page, frame, errors } = await openAnimationPage());
+            try {
+                ({ page, frame, errors } = await withTimeout(async () => {
+                    await clearExtensionStorage();
+                    return openAnimationPage();
+                }, PER_SCENE_TIMEOUT));
+            } catch (recoveryErr) {
+                failures.push(`${sceneName}: ${problems.join('; ')}`);
+                failures.push(`(sweep stopped: no fresh page after ${sceneName}: ${(recoveryErr as Error).message})`);
+                break;
+            }
             errorsBefore = 0; // the fresh page's own startup errors count against this scene
         }
         const sceneErrors = unexpectedErrors(errors.slice(errorsBefore));
         if (sceneErrors.length > 0) problems.push(`errors: ${summarizeErrors(sceneErrors)}`);
-        if (problems.length > 0) failures.push(`${sceneName}: ${problems.join('; ')}`);
+        if (problems.length > 0) {
+            failures.push(`${sceneName}: ${problems.join('; ')}`);
+            // biome-ignore lint/suspicious/noConsole: name each failing scene as it happens, in case the test dies later
+            console.log(`Scene failed: ${failures[failures.length - 1]}`);
+        }
     }
 
     // The last scene's clean() runs only on the next switch: switch once more to check it too
@@ -629,15 +644,19 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
         }, frames);
     }
 
+    // A scene other than the start scene, so the new canvas proves the set-scene came through
+    await frame.locator('body').evaluate((body) => {
+        for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+    });
     await sw.evaluate(() =>
         chrome.runtime.sendMessage({
             target: 'animation',
             action: 'set-scene',
-            sceneName: 'RoundSpectrum',
+            sceneName: 'SeventiesScene',
             sceneSettings: {},
         }),
     );
-    await expect.poll(async () => (await readCanvas(frame)).type).toBe('2d');
+    await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
 
     await sendFramesViaRuntime(Array.from({ length: 30 }, () => audioFrame('normal', silenceSignal('normal'))));
     const afterSilence = await readCanvas(frame);
@@ -952,22 +971,23 @@ test('FPS emission requires a valid message source', async () => {
     const { page, frame, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
 
-    // A light 2D scene: the default (Butterchurn) can render slower than the 100 ms frame-time
-    // cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
-    await switchScene(page, frame, sceneNames.RoundSpectrum);
+    // Starts on the light 2D scene: the default (Butterchurn) can render slower than the 100 ms
+    // frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
 
     // Phase 1: FPS events are flowing
     expect(await collectFpsReports(sw, 1, 6000)).toHaveLength(1);
 
-    // Phase 2: null the message holder inside the sandbox iframe and watch two FPS intervals. A
-    // report already in flight when the holder was nulled can land a few ms later: count only
-    // reports received after that.
-    const watching = collectFpsReports(sw, Number.MAX_SAFE_INTEGER, 4500);
+    // Phase 2: null the message holder inside the sandbox iframe and watch the next two FPS
+    // intervals (2 s each). A report already in flight when the holder was nulled can still
+    // arrive, so count only reports received from 0.5 s after nulling.
+    const watching = collectFpsReports(sw, Number.MAX_SAFE_INTEGER, 7000); // listening before nulling
     const nulledAt = await frame.locator('body').evaluate(() => {
         (window as unknown as { sandboxEventMessageHolder: unknown }).sandboxEventMessageHolder = null;
         return Date.now();
     });
-    expect((await watching).filter((r) => r.receivedAt > nulledAt + 100)).toEqual([]);
+    const watched = await watching;
+    expect(Date.now(), 'watched less than two FPS intervals after nulling').toBeGreaterThanOrEqual(nulledAt + 4500);
+    expect(watched.filter((r) => r.receivedAt > nulledAt + 500)).toEqual([]);
 
     // Phase 3: any message to the sandbox re-sets the holder
     const resumed = collectFpsReports(sw, 1, 6000);
@@ -1192,8 +1212,8 @@ test('scene selection persists across page reload', async () => {
         .toBe(JSON.stringify('ChromaWave'));
     await first.page.close();
 
-    // A new animation window opens on ChromaWave: the selector shows it and a WebGL1 canvas
-    // (the default, Butterchurn, is WebGL2) draws
+    // A new animation window opens on ChromaWave: the selector shows it and a WebGL1 canvas draws
+    // (if the selection were lost it would open on the 2D start scene)
     const { page, frame, errors } = await openAnimationPage();
     expect(await selectedSceneInUi(frame)).toBe('ChromaWave');
     await pumpAudioFrames(page, 10);
