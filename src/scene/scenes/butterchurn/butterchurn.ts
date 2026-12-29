@@ -61,7 +61,11 @@ export class Butterchurn implements IScene {
         }
     }
     updateAudioData(data: ButterChurnAudioDataDto): void {
-        this.audioData = data;
+        // Normal-format DTOs still in flight after a scene switch have no stereo arrays;
+        // keep the previous data instead of letting render() throw on them.
+        if (data.timeByteArrayLeft && data.timeByteArrayRight) {
+            this.audioData = data;
+        }
     }
     render(): void {
         if (this.canvas === null) {

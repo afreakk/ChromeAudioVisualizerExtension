@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, chromium, expect, test } from '@playwright/test';
+import { type BrowserContext, chromium, expect, type Frame, type Page, test } from '@playwright/test';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
@@ -785,6 +785,184 @@ test('butterchurn stereo audio path builds and processes without errors', async 
     await page.close();
 });
 
+/** The sandbox iframe's Frame, for evaluating code in the document that hosts the render loop. */
+function getSandboxFrame(page: Page): Frame {
+    const sandbox = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
+    if (!sandbox) throw new Error('sandbox frame not found');
+    return sandbox;
+}
+
+/** Count requestAnimationFrame calls in the sandbox. The render loop re-arms itself via rAF every
+ *  frame (nothing else there calls the global rAF), so a counter that stops advancing means the
+ *  render loop is dead. */
+async function installRafCounter(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __rafCalls?: number };
+        if (w.__rafCalls !== undefined) return;
+        w.__rafCalls = 0;
+        const original = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+            w.__rafCalls = (w.__rafCalls ?? 0) + 1;
+            return original(cb);
+        };
+    });
+}
+
+/** Number of render-loop frames that ran while pumping loud audio for ~numFrames frames.
+ *  Assert > 0, not a frame rate: a dead loop gives exactly 0, while Butterchurn on GPU-less CI
+ *  (SwiftShader) can manage as few as 5 frames in a 20-frame pump window. */
+async function renderFramesWhilePumping(page: Page, sandbox: Frame, numFrames: number): Promise<number> {
+    const getCount = () => sandbox.evaluate(() => (window as unknown as { __rafCalls: number }).__rafCalls);
+    const before = await getCount();
+    await pumpLoud(page, numFrames);
+    return (await getCount()) - before;
+}
+
+test('butterchurn survives normal-format (mono) audio data and later scenes still render', async () => {
+    // Regression test for issue #15: after a switch to Butterchurn, normal-format audio DTOs
+    // (timeByteArray only, no Left/Right) still in flight reached Butterchurn, its render() threw
+    // inside Uint8Array.set, and the uncaught throw killed the sandbox render loop for good.
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('body').waitFor({ state: 'attached' });
+    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
+    await page.waitForTimeout(1000);
+
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+        if (msg.type() === 'error') errors.push(msg.text());
+    });
+
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'Butterchurn',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('Butterchurn'));
+
+    // Butterchurn really built: its canvas holds a WebGL context (getContext('2d') is then null).
+    // Otherwise SceneManager drops the scene and the mono data below would never reach it.
+    const butterchurnBuilt = await frame
+        .locator('canvas')
+        .first()
+        .evaluate((canvas: HTMLCanvasElement) => canvas.getContext('2d') === null);
+    expect(butterchurnBuilt).toBe(true);
+
+    // Baseline: the loop runs on Butterchurn with stereo data
+    const framesWithStereo = await renderFramesWhilePumping(page, sandbox, 20);
+    expect(framesWithStereo).toBeGreaterThan(0);
+
+    // Normal-format DTOs, exactly as the offscreen document sends them for non-Butterchurn scenes
+    for (let f = 0; f < 30; f++) {
+        await postToSandbox(page, {
+            target: 'animation',
+            action: 'update-audio-data',
+            audioData: { timeByteArray: generateAudioData(f).timeByteArray, timestamp: Date.now() },
+        });
+        await page.waitForTimeout(16);
+    }
+
+    // The render loop must still be running on Butterchurn
+    const framesAfterMono = await renderFramesWhilePumping(page, sandbox, 30);
+    expect(framesAfterMono).toBeGreaterThan(0);
+
+    // Switching to a 2D scene afterwards must render (the issue's "blank screen")
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    const framesOnNextScene = await renderFramesWhilePumping(page, sandbox, 30);
+    expect(framesOnNextScene).toBeGreaterThan(0);
+    const pixels = await countNonBlackPixels(frame);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
+
+    // Butterchurn must ignore the mono DTOs rather than throw on them
+    expect(errors.filter((e) => e.includes('Cannot convert undefined or null to object'))).toHaveLength(0);
+
+    await page.close();
+});
+
+test('a scene that throws in render() does not kill the render loop', async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('body').waitFor({ state: 'attached' });
+    await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
+    await page.waitForTimeout(1000);
+
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+
+    const injectedErrorLogs: string[] = [];
+    page.on('pageerror', (err) => {
+        if (err.message.includes('injected render failure')) injectedErrorLogs.push(err.message);
+    });
+    page.on('console', (msg) => {
+        if (msg.type() === 'error' && msg.text().includes('injected render failure')) {
+            injectedErrorLogs.push(msg.text());
+        }
+    });
+
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('RoundSpectrum'));
+    expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(0);
+
+    // Make RoundSpectrum.render() throw on every frame (it calls fillRect each frame)
+    await sandbox.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.__originalFillRect = proto.fillRect;
+        proto.fillRect = () => {
+            throw new Error('injected render failure');
+        };
+    });
+
+    // The loop keeps running while the scene throws, and the error is not logged every frame
+    const framesWhileThrowing = await renderFramesWhilePumping(page, sandbox, 60);
+    expect(framesWhileThrowing).toBeGreaterThan(0);
+    expect(injectedErrorLogs.length).toBeGreaterThanOrEqual(1);
+    expect(injectedErrorLogs.length).toBeLessThanOrEqual(2);
+
+    await sandbox.evaluate(() => {
+        const proto = CanvasRenderingContext2D.prototype as unknown as Record<string, unknown>;
+        proto.fillRect = proto.__originalFillRect;
+        delete proto.__originalFillRect;
+    });
+
+    // A subsequent scene renders normally
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'OrbitalRing',
+        sceneSettings: {},
+    });
+    await page.waitForTimeout(getSceneBuildDelay('OrbitalRing'));
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
+    const pixels = await countNonBlackPixels(frame);
+    expect(pixels.type).toBe('2d');
+    expect(pixels.count).toBeGreaterThan(0);
+
+    await page.close();
+});
+
 test('dynamic FPS matching - sandbox measures and reports frame rate', async () => {
     // The sandbox render loop measures actual requestAnimationFrame timing,
     // calculates FPS from a rolling average (120 samples, updated every 2s),
@@ -977,6 +1155,15 @@ test('FPS emission requires a valid message source', async () => {
 
     let sw = context.serviceWorkers()[0];
     if (!sw) sw = await context.waitForEvent('serviceworker');
+
+    // Use a light 2D scene: the default (Butterchurn) can render slower than the
+    // 100 ms frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene',
+        sceneName: 'RoundSpectrum',
+        sceneSettings: {},
+    });
 
     // Phase 1: Confirm FPS events are flowing (auto-init already happened)
     const initialFps = await sw.evaluate(() => {
@@ -2060,18 +2247,15 @@ test('butterchurn preset cycle updates settings state', async () => {
     await postToSandbox(page, { target: 'animation', action: 'animation-ready' });
     await page.waitForTimeout(1000);
 
-    // Set up a message listener on the animation window page BEFORE dispatching
-    // The sandbox forwards butterchurn-preset-cycled events to the parent via postMessage
-    const messagePromise = page.evaluate(() => {
-        return new Promise<{ target: string; action: string; preset: string } | null>((resolve) => {
-            const timeout = setTimeout(() => resolve(null), 5000);
-            window.addEventListener('message', function listener(e: MessageEvent) {
-                if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
-                    clearTimeout(timeout);
-                    window.removeEventListener('message', listener);
-                    resolve({ target: e.data.target, action: e.data.action, preset: e.data.preset });
-                }
-            });
+    // Install the listener on the animation window page and wait until it is in place, so the
+    // event cannot arrive first. The sandbox forwards butterchurn-preset-cycled to the parent.
+    await page.evaluate(() => {
+        const w = window as unknown as { __presetCycled: unknown };
+        w.__presetCycled = null;
+        window.addEventListener('message', (e: MessageEvent) => {
+            if (e.data?.action === 'butterchurn-preset-cycled' && e.data?.target === 'settings') {
+                w.__presetCycled = { target: e.data.target, action: e.data.action, preset: e.data.preset };
+            }
         });
     });
 
@@ -2080,9 +2264,16 @@ test('butterchurn preset cycle updates settings state', async () => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: 'SomeNewPreset' }));
     });
 
-    // Verify the animation window received the forwarded message
-    const received = await messagePromise;
-    expect(received).not.toBeNull();
+    // Verify the animation window received the forwarded message. 15 s because one test read
+    // of a page can take ~1-1.5 s on GPU-less CI.
+    const readReceived = () =>
+        page.evaluate(
+            () =>
+                (window as unknown as { __presetCycled: { target: string; action: string; preset: string } | null })
+                    .__presetCycled,
+        );
+    await expect.poll(readReceived, { timeout: 15000 }).not.toBeNull();
+    const received = await readReceived();
     expect(received!.target).toBe('settings');
     expect(received!.action).toBe('butterchurn-preset-cycled');
     expect(received!.preset).toBe('SomeNewPreset');
@@ -2278,7 +2469,9 @@ test.describe('capture source live switching', () => {
         expect(acks[0].success).toBe(true);
         expect(acks[0].activeSource).toBe('microphone');
 
-        // Dropdown re-enables once the ack is handled
+        // Dropdown re-enables once the ack is handled. The 15 s is for the test's reads, not the
+        // app: on GPU-less CI one read of the frame takes ~1-1.5 s, while the app re-enables the
+        // select within ~250 ms of the ack. A select that never re-enables still fails.
         await expect
             .poll(
                 async () =>
@@ -2287,7 +2480,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
@@ -2415,7 +2608,7 @@ test.describe('capture source live switching', () => {
                         const row = rows.find((r) => r.textContent?.includes('Capture source'));
                         return (row?.querySelector('select') as HTMLSelectElement | null)?.disabled ?? true;
                     }),
-                { timeout: 3000 },
+                { timeout: 15000 },
             )
             .toBe(false);
 
