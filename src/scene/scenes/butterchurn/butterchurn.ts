@@ -43,6 +43,7 @@ export class Butterchurn implements IScene {
         } catch (error) {
             // butterchurn throws when the canvas gets no WebGL2 context: say so instead of a blank window
             if (this.canvas.getContext('webgl2') === null) {
+                this.canvas.remove();
                 showWebGlUnavailableNotice();
                 return;
             }

@@ -15,6 +15,10 @@ export function createFullscreenCanvas(): HTMLCanvasElement {
 export function createFullscreenWebGLCanvas(): { canvas: HTMLCanvasElement; gl: WebGLRenderingContext | null } {
     const canvas = createFullscreenCanvas();
     const gl = canvas.getContext('webgl');
-    if (!gl) showWebGlUnavailableNotice();
+    if (!gl) {
+        // Scenes skip clean() without a context; don't leave an empty canvas behind on every switch
+        canvas.remove();
+        showWebGlUnavailableNotice();
+    }
     return { canvas, gl };
 }

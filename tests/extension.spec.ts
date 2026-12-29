@@ -1495,27 +1495,33 @@ test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D s
     await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
     const frame = page.frameLocator('#theFrame');
     await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
-    await frame.locator('canvas').first().waitFor({ state: 'attached' });
     const notice = frame.locator('#webgl-unavailable-notice');
     await expect(notice, 'default scene (Butterchurn)').toBeVisible();
-    await expect(notice).toContainText('WebGL is not available');
+    await expect(notice).toContainText("WebGL isn't available");
+    await expect(frame.locator('canvas'), 'no empty canvas left behind').toHaveCount(0);
 
     let webGlScenes = 0;
     let scenes2d = 0;
     for (const scene of SCENES) {
-        await switchScene(page, frame, scene);
+        // Pick it in the "Select Scene" dropdown; the embedded UI switches the scene synchronously.
+        const canvases = await frame.locator('body').evaluate((body, name) => {
+            const row = Array.from(body.querySelectorAll('.dg li.cr')).find(
+                (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+            );
+            const select = row?.querySelector('select');
+            if (!select) throw new Error('no scene dropdown');
+            select.value = name;
+            select.dispatchEvent(new Event('change'));
+            return Array.from(body.querySelectorAll('canvas')).map((c) => c.dataset.contextType ?? 'none');
+        }, scene);
         await pumpAudioFrames(page, 10, audioShapeFor(scene));
-        const type = await frame
-            .locator('canvas:not([data-previous-scene])')
-            .first()
-            .evaluate((c: HTMLCanvasElement) => c.dataset.contextType ?? 'none');
-        if (type === '2d') {
+        if (canvases.length > 0) {
             scenes2d++;
+            expect(canvases, `${scene}: one 2D canvas, none left over`).toEqual(['2d']);
             await expect(notice, `${scene} is 2D: no notice`).toHaveCount(0);
             expect((await readCanvas(frame)).nonBlack, `${scene} draws`).toBeGreaterThan(0);
         } else {
             webGlScenes++;
-            expect(type, `${scene} has no context`).toBe('none');
             await expect(notice, `${scene} needs WebGL: notice`).toBeVisible();
         }
     }
