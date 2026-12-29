@@ -42,6 +42,10 @@ jobs:
           Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, VideoProcessor, CurrentHorizontalResolution, CurrentVerticalResolution | Format-List
           Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
           "{0:N1} GB RAM" -f ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+          "Chrome policies (HKLM/HKCU):"
+          reg query "HKLM\SOFTWARE\Policies\Google\Chrome" /s 2>$null
+          reg query "HKCU\SOFTWARE\Policies\Google\Chrome" /s 2>$null
+          $global:LASTEXITCODE = 0
       - name: Build 12.2.3
         working-directory: v1223
         run: pnpm install --frozen-lockfile && pnpm run build && cat .output/chrome-mv3/manifest.json | head -5

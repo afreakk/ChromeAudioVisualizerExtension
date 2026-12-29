@@ -5,7 +5,8 @@ const OUTDIR = path.resolve(process.env.OUTDIR || 'perf-results'); fs.mkdirSync(
 const REPS = +(process.env.REPS || 3);
 const ACCELS = (process.env.ACCELS || 'default,off,disable-gpu').split(',');
 const VERSIONS = [['12.2.3', process.env.EXT_1223], ['12.3.0', process.env.EXT_1230]];
-const SCENES = [['ChromaWave', ''], ['CosmicAurora', ''], ['Butterchurn', '_Geiss - Artifact 01']];
+// ChromaWave: WebGL. CosmicAurora, RoundSpectrum: pure 2D canvas. Butterchurn: WebGL2 (fixed preset).
+const SCENES = [['ChromaWave', ''], ['CosmicAurora', ''], ['RoundSpectrum', ''], ['Butterchurn', '_Geiss - Artifact 01']];
 
 function run(env, timeoutMs = 150000) {
   return new Promise((res) => {
@@ -51,7 +52,7 @@ function run(env, timeoutMs = 150000) {
       results.push(r);
       fs.writeFileSync(path.join(OUTDIR, `${id}.json`), JSON.stringify(r, null, 1));
       const s = r.summary || {};
-      console.log(id.padEnd(40), `audio/s=${s.audioPerS} lat=${s.latP50}/${s.latP95} fps=${s.renderFps} offLate=${r.offscreenTimerLateP50} ack=${r.ackMs}(${r.ack?.activeSource}) rtt=${r.evalRttP50} frame=${s.renderFrame} errs=${r.errors?.length}`);
+      console.log(id.padEnd(40), `audio/s=${s.audioPerS} lat=${s.latP50}/${s.latP95} fps=${s.renderFps} offLate=${r.offscreenTimerLateP50} ack=${r.ackMs}(${r.ack?.activeSource}) rtt=${r.evalRttP50} lit=${r.litFraction} unsafeSS=${r.unsafeSwiftshaderFlags} gl=${JSON.stringify((r.frames || []).map((f) => f.gl && (f.gl.webgl2 ? f.gl.webgl2.renderer : f.gl.webgl ? 'webgl1:' + f.gl.webgl.renderer : 'none')))} frame=${s.renderFrame} errs=${r.errors?.length}`);
     }
   }
   fs.writeFileSync(path.join(OUTDIR, 'all.json'), JSON.stringify(results));

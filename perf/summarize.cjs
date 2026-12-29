@@ -8,15 +8,15 @@ const groups = new Map();
 for (const r of all) { const k = `${r.version}|${r.scene}|${r.accel}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
 const lines = [];
 const b = all.find((r) => r.browserVersion); lines.push(`Browser: ${b?.browserVersion} (launch: ${b?.launch})`, '');
-lines.push('| version | scene | accel | n ok | audio frames/s | latency p50 ms | latency p95 ms | render fps | offscreen timer late p50 ms | ack ms | eval rtt ms | WebGL renderer (render frame) | ui scene / preset |');
-lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+lines.push('| version | scene | accel | n ok | audio frames/s | latency p50 ms | latency p95 ms | render fps | offscreen timer late p50 ms | ack ms | eval rtt ms | lit fraction | console err/warn (median) | unsafe-swiftshader flags | WebGL renderer (render frame) | ui scene / preset |');
+lines.push('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|');
 for (const [k, rs] of groups) {
   const [v, s, a] = k.split('|');
   const ok = rs.filter((r) => r.summary);
   const rf = ok[0] && ok[0].frames.find((f) => f.url === ok[0].summary.renderFrame);
   const renderers = [...new Set(ok.map((r) => rend(r.frames.find((f) => f.url === r.summary.renderFrame)?.gl)))].join(' ; ');
   const ui = [...new Set(ok.flatMap((r) => r.frames.map((f) => f.ui).filter((u) => u && u.selectedScene).map((u) => `${u.selectedScene}${u.preset ? ' / ' + u.preset : ''}`)))].join(' ; ');
-  lines.push(`| ${v} | ${s} | ${a} | ${ok.length}/${rs.length} | ${med(ok.map((r) => r.summary.audioPerS))} | ${med(ok.map((r) => r.summary.latP50))} | ${med(ok.map((r) => r.summary.latP95))} | ${med(ok.map((r) => r.summary.renderFps))} | ${med(ok.map((r) => r.offscreenTimerLateP50))} | ${med(ok.map((r) => r.ackMs))} | ${med(ok.map((r) => r.evalRttP50))} | ${renderers} | ${ui} |`);
+  lines.push(`| ${v} | ${s} | ${a} | ${ok.length}/${rs.length} | ${med(ok.map((r) => r.summary.audioPerS))} | ${med(ok.map((r) => r.summary.latP50))} | ${med(ok.map((r) => r.summary.latP95))} | ${med(ok.map((r) => r.summary.renderFps))} | ${med(ok.map((r) => r.offscreenTimerLateP50))} | ${med(ok.map((r) => r.ackMs))} | ${med(ok.map((r) => r.evalRttP50))} | ${med(ok.map((r) => r.litFraction))} | ${med(rs.map((r) => (r.logs || []).length))} | ${[...new Set(rs.map((r) => r.unsafeSwiftshaderFlags))].join(',')} | ${renderers} | ${ui} |`);
   void rf;
 }
 lines.push('', '### Other frames (12.2.3: animation window top frame vs sandbox iframe)', '');
@@ -26,6 +26,12 @@ for (const [k, rs] of groups) {
 }
 lines.push('', '### GPU info per accel mode (CDP SystemInfo.getInfo, first ok run)', '');
 for (const a of [...new Set(all.map((r) => r.accel))]) { const r = all.find((x) => x.accel === a && x.gpuInfo); if (r) lines.push(`- ${a}: \`${JSON.stringify(r.gpuInfo)}\``); }
+lines.push('', '### chrome://gpu per version x accel', '');
+for (const r of all) if (r.gpuPageFeatureStatus || r.gpuPageProblems) lines.push(`- ${r.version} ${r.accel}: cmdline unsafe-swiftshader count=${(r.gpuPageCmdline || '').split('enable-unsafe-swiftshader').length - 1}`, '```', (r.gpuPageFeatureStatus || '').slice(0, 900), (r.gpuPageProblems || '').slice(0, 700), '```');
+const pol = all.find((r) => r.policyPage); if (pol) lines.push('', '### chrome://policy (first capture)', '```', pol.policyPage.slice(0, 800), '```');
+lines.push('', '### Console errors/warnings (distinct, first 25)', '');
+const errs = new Map(); for (const r of all) for (const l of r.logs || []) { const k = `${r.version} ${r.scene}: ${l.slice(0, 220)}`; errs.set(k, (errs.get(k) || 0) + 1); }
+[...errs].slice(0, 25).forEach(([k, n]) => lines.push(`- (${n}x) ${k.replace(/\|/g, '/')}`));
 lines.push('', '### Errors / failed runs', '');
 for (const r of all) if (r.errors?.length || !r.summary || r.ack?.timeout || r.ack?.activeSource !== 'microphone') lines.push(`- ${r.id}: ack=${JSON.stringify(r.ack)} errors=${JSON.stringify(r.errors).slice(0, 500)}`);
 console.log(lines.join('\n'));

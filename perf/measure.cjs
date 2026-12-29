@@ -56,20 +56,25 @@ const uiState = () => {
   return { selectedScene: sel('Select Scene'), preset: sel('preset'), canvases: document.querySelectorAll('canvas').length };
 };
 
+let cmdline = null;
 async function launch(udd) {
   const args = ['--no-first-run', '--disable-default-apps', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
     '--autoplay-policy=no-user-gesture-required', '--remote-debugging-port=0', `--window-size=${VW},${VH + 140}`];
   if (ACCEL === 'disable-gpu') args.push('--disable-gpu');
   if (ACCEL === 'off') fs.writeFileSync(path.join(udd, 'Local State'), JSON.stringify({ hardware_acceleration_mode: { enabled: false } }));
-  const opts = { headless: false, args, ignoreDefaultArgs: ['--disable-extensions'], viewport: null };
+  // Playwright adds --enable-unsafe-swiftshader by default; real users' Chrome does not have it.
+  const ignore = ['--disable-extensions'];
+  if (process.env.KEEP_UNSAFE_SWIFTSHADER !== '1') ignore.push('--enable-unsafe-swiftshader');
+  const opts = { headless: false, args, ignoreDefaultArgs: ignore, viewport: null };
   if (LAUNCH === 'chrome-cdp') { opts.channel = 'chrome'; args.push('--enable-unsafe-extension-debugging'); }
   else if (LAUNCH === 'chrome-flag') { opts.channel = 'chrome'; args.push(`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`); }
   else if (LAUNCH === 'cft') { opts.executablePath = process.env.CHROME_PATH; args.push(`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`); }
   else throw new Error('bad LAUNCH ' + LAUNCH);
   const ctx = await chromium.launchPersistentContext(udd, opts);
   let extId = null;
+  const bs = await ctx.browser().newBrowserCDPSession();
+  try { cmdline = (await bs.send('Browser.getBrowserCommandLine')).arguments; } catch (e) { cmdline = ['error: ' + e.message]; }
   if (LAUNCH === 'chrome-cdp') {
-    const bs = await ctx.browser().newBrowserCDPSession();
     const r = await bs.send('Extensions.loadUnpacked', { path: EXT });
     extId = r.id;
   }
@@ -83,6 +88,8 @@ async function launch(udd) {
   try {
     const l = await launch(udd); ctx = l.ctx;
     out.browserVersion = ctx.browser()?.version();
+    out.cmdline = cmdline;
+    out.unsafeSwiftshaderFlags = (cmdline || []).filter((a) => a.includes('enable-unsafe-swiftshader')).length;
     const logs = []; out.logs = logs;
     ctx.on('page', (p) => p.on('console', (m) => { if ((m.type() === 'error' || m.type() === 'warning') && logs.length < 40) logs.push(`${m.type()}: ${m.text().slice(0, 300)}`); }));
     await ctx.addInitScript(initScript);
@@ -162,6 +169,17 @@ async function launch(udd) {
         out.summary = { renderFrame: rf.url, audioPerS: aud.audioPerS ?? 0, latP50: aud.latP50 ?? null, latP95: aud.latP95 ?? null, renderFps: rf.rafPerS ?? 0, rafCbP50: rf.rafCbP50 ?? null };
       }
       if (process.env.SHOT) await anim.screenshot({ path: process.env.SHOT, type: 'jpeg', quality: 70 }).catch((e) => out.errors.push('shot: ' + e.message));
+      // Does the scene draw anything? Fraction of sampled pixels brighter than near-black, settings panel excluded.
+      try {
+        const png = await anim.screenshot({ type: 'png' });
+        out.litFraction = await seed.evaluate(async (b64) => {
+          const img = new Image(); img.src = 'data:image/png;base64,' + b64; await img.decode();
+          const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; const x = c.getContext('2d'); x.drawImage(img, 0, 0);
+          const d = x.getImageData(0, 0, img.width, img.height).data; let lit = 0, n = 0;
+          for (let y = 0; y < img.height; y += 4) for (let xx = 0; xx < img.width; xx += 4) { if (xx > img.width - 300 && y < 460) continue; const i = (y * img.width + xx) * 4; n++; if (0.3 * d[i] + 0.59 * d[i + 1] + 0.11 * d[i + 2] > 24) lit++; }
+          return +(lit / n).toFixed(3);
+        }, png.toString('base64'));
+      } catch (e) { out.errors.push('lit: ' + e.message); }
       const rtts = []; for (let i = 0; i < 10; i++) { const s = performance.now(); await anim.evaluate(() => 1); rtts.push(performance.now() - s); }
       out.evalRttP50 = q(rtts, 0.5);
       const si = await cdp.send('SystemInfo.getInfo').catch((e) => ({ error: e.message }));
@@ -177,6 +195,10 @@ async function launch(udd) {
         fs.writeFileSync(process.env.GPUPAGE + '.txt', text);
         await g.screenshot({ path: process.env.GPUPAGE + '.jpg', type: 'jpeg', quality: 60, fullPage: true }).catch(() => {});
         const m = text.match(/Graphics Feature Status[\s\S]{0,1500}/); out.gpuPageFeatureStatus = m ? m[0].slice(0, 1500) : null;
+        const pm = text.match(/Problems Detected[\s\S]{0,1500}/); out.gpuPageProblems = pm ? pm[0].slice(0, 1500) : null;
+        const cl = text.match(/Command Line[^\n]*/); out.gpuPageCmdline = cl ? cl[0] : null;
+        await g.goto('chrome://policy'); await sleep(1500);
+        out.policyPage = (await g.evaluate(() => document.body.innerText)).slice(0, 1500);
         await g.close();
       } catch (e) { out.errors.push('gpupage: ' + e.message); }
     }
