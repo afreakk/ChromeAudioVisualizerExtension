@@ -1476,6 +1476,57 @@ test('butterchurn preset cycle updates settings state', async () => {
     await page.close();
 });
 
+/** Init script, every frame: the browser gives no WebGL, as Chrome without GPU acceleration on
+ *  macOS/Linux (no software fallback any more). 2D canvases still work. */
+function disableWebGl() {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: unknown) {
+        if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+        return (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+    } as typeof original;
+}
+
+test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D scenes still draw', async () => {
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(disableWebGl);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    // First run: the app's default scene, Butterchurn (WebGL2)
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await frame.locator('canvas').first().waitFor({ state: 'attached' });
+    const notice = frame.locator('#webgl-unavailable-notice');
+    await expect(notice, 'default scene (Butterchurn)').toBeVisible();
+    await expect(notice).toContainText('WebGL is not available');
+
+    let webGlScenes = 0;
+    let scenes2d = 0;
+    for (const scene of SCENES) {
+        await switchScene(page, frame, scene);
+        await pumpAudioFrames(page, 10, audioShapeFor(scene));
+        const type = await frame
+            .locator('canvas:not([data-previous-scene])')
+            .first()
+            .evaluate((c: HTMLCanvasElement) => c.dataset.contextType ?? 'none');
+        if (type === '2d') {
+            scenes2d++;
+            await expect(notice, `${scene} is 2D: no notice`).toHaveCount(0);
+            expect((await readCanvas(frame)).nonBlack, `${scene} draws`).toBeGreaterThan(0);
+        } else {
+            webGlScenes++;
+            expect(type, `${scene} has no context`).toBe('none');
+            await expect(notice, `${scene} needs WebGL: notice`).toBeVisible();
+        }
+    }
+    // Both kinds were covered (10 WebGL scenes, 11 2D today)
+    expect(webGlScenes).toBeGreaterThan(0);
+    expect(scenes2d).toBeGreaterThan(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
