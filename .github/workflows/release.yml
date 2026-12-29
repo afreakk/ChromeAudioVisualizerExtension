@@ -11,6 +11,9 @@ on:
       - .github/workflows/release.yml
       - scripts/check-manifest.mjs
       - scripts/check-release-version.sh
+      - wxt.config.ts
+      - package.json
+      - pnpm-lock.yaml
   workflow_dispatch:
 
 permissions:
