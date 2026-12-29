@@ -138,11 +138,18 @@ async function pumpLoud(page: Page, numFrames: number, shape: AudioShape = 'norm
  *  as narrow as possible, with the issue it is tracked in. */
 const KNOWN_APP_ERRORS: { pattern: RegExp; bug: string }[] = [];
 
+/** Every error any page collected during the current test, printed if the test fails. */
+let errorsThisTest: string[] = [];
+
 function collectErrors(page: Page): string[] {
     const errors: string[] = [];
-    page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`));
+    const record = (e: string) => {
+        errors.push(e);
+        errorsThisTest.push(`${page.url().split('/').pop()}: ${e}`);
+    };
+    page.on('pageerror', (err) => record(`pageerror: ${err.message}`));
     page.on('console', (msg) => {
-        if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+        if (msg.type() === 'error') record(`console.error: ${msg.text()}`);
     });
     return errors;
 }
@@ -170,11 +177,29 @@ function expectNoUnexpectedErrors(errors: string[], allowed: RegExp[] = []) {
 
 type AnimationPage = { page: Page; frame: FrameLocator; errors: string[] };
 
+/** A light 2D scene to start on. The real default (Butterchurn) is heavy WebGL: on GPU-less CI
+ *  (SwiftShader) it slows every test read to >1 s, in tests that are not about rendering. */
+const LIGHT_SCENE = sceneNames.RoundSpectrum;
+
+/** Init script: make the animation window start on `scene` unless a test stored a selection already.
+ *  Runs in every frame; the sandboxed iframe has no localStorage, so only the top page acts. */
+function startOnScene(scene: string) {
+    if (!location.pathname.endsWith('/animationWindow.html')) return;
+    const key = 'audio-visualizer-settings-selectedScene';
+    if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(scene));
+}
+
 /** Open animationWindow.html and wait until the sandbox has built its settings UI and initial scene.
- *  animationWindow/main.js posts animation-ready itself on load, as in production. */
-async function openAnimationPage(ctx: BrowserContext = context, id: string = extensionId): Promise<AnimationPage> {
+ *  animationWindow/main.js posts animation-ready itself on load, as in production.
+ *  Starts on LIGHT_SCENE unless `startScene` is null (the app's own default) or a selection is stored. */
+async function openAnimationPage(
+    ctx: BrowserContext = context,
+    id: string = extensionId,
+    startScene: string | null = LIGHT_SCENE,
+): Promise<AnimationPage> {
     const page = await ctx.newPage();
     const errors = collectErrors(page);
+    if (startScene !== null) await page.addInitScript(startOnScene, startScene);
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.goto(`chrome-extension://${id}/animationWindow.html`);
     const frame = page.frameLocator('#theFrame');
@@ -333,6 +358,19 @@ async function selectedSceneInUi(frame: FrameLocator): Promise<string | null> {
 
 let context: BrowserContext;
 let extensionId: string;
+/** Pages a context starts with; afterEach closes every other page. */
+const initialPages = new WeakMap<BrowserContext, Set<Page>>();
+
+async function closeExtraPages(ctx: BrowserContext | undefined) {
+    if (!ctx) return;
+    const keep = initialPages.get(ctx) ?? new Set<Page>();
+    await Promise.all(
+        ctx
+            .pages()
+            .filter((p) => !keep.has(p))
+            .map((p) => p.close().catch(() => {})),
+    );
+}
 
 async function getServiceWorker(ctx: BrowserContext = context): Promise<Worker> {
     return ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
@@ -349,18 +387,30 @@ test.beforeAll(async () => {
         ],
     });
     await context.addInitScript(forcePreserveDrawingBuffer);
+    initialPages.set(context, new Set(context.pages()));
 
     const serviceWorker = await getServiceWorker();
     extensionId = serviceWorker.url().split('/')[2];
-
-    fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
 });
 
 test.afterAll(async () => {
     await context?.close();
 });
 
+test.beforeEach(() => {
+    errorsThisTest = [];
+});
+
+// Runs whether the test passed or failed, so one test's state never leaks into the next.
 test.afterEach(async () => {
+    const testInfo = test.info();
+    if (testInfo.status !== testInfo.expectedStatus && errorsThisTest.length > 0) {
+        const report = errorsThisTest.join('\n');
+        // biome-ignore lint/suspicious/noConsole: show the failed test's page errors in the CI log
+        console.log(`Page/console errors during "${testInfo.title}":\n${report}`);
+        await testInfo.attach('page-errors.txt', { body: report, contentType: 'text/plain' });
+    }
+    await closeExtraPages(context);
     // Picking a scene in the settings UI persists selectedScene; start every test from defaults.
     await clearExtensionStorage();
 });
@@ -394,7 +444,9 @@ test('extension loads and service worker is active', async () => {
 });
 
 test('animation window opens with sandbox iframe and dat.gui', async () => {
-    const { page, frame, errors } = await openAnimationPage();
+    // First run: nothing stored, so the app's own default scene
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, null);
+    expect(await selectedSceneInUi(frame)).toBe(Object.values(sceneNames)[0]);
 
     await expect(page.locator('#theFrame')).toBeVisible();
     expect(await frame.locator('.dg.main').count()).toBe(1);
@@ -1309,12 +1361,19 @@ test.describe('capture source live switching', () => {
                 '--autoplay-policy=no-user-gesture-required',
             ],
         });
+        // The action opens the animation window itself, so start it on the light scene context-wide
+        await captureContext.addInitScript(startOnScene, LIGHT_SCENE);
+        initialPages.set(captureContext, new Set(captureContext.pages()));
         const sw = await getServiceWorker(captureContext);
         captureExtensionId = sw.url().split('/')[2];
     });
 
     test.afterAll(async () => {
         await captureContext?.close();
+    });
+
+    test.afterEach(async () => {
+        await closeExtraPages(captureContext);
     });
 
     type Ack = { nonce: string; success: boolean; activeSource?: string };
