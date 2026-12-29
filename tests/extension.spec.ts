@@ -1062,34 +1062,26 @@ test('FPS reporting survives scene transitions', async () => {
     await page.close();
 });
 
-test('FPS emission requires a valid message source', async () => {
-    // The render loop guards FPS emission with sandboxEventMessageHolder?.source. Null the holder
-    // at runtime: emission stops; any message re-sets it: emission resumes.
+test('FPS reports resume when any message re-sets the message source', async () => {
+    // The sandbox replies through the source of the last message it received
+    // (sandboxEventMessageHolder). Null it at runtime: any message must re-set it so FPS reports
+    // flow again. (Not asserted: that nothing is emitted while it is null. That would hold even
+    // without the render loop's null guard, because its try/catch swallows the TypeError.)
     const { page, frame, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
 
     // Starts on the light 2D scene: the default (Butterchurn) can render slower than the 100 ms
     // frame-time cutoff on GPU-less CI (SwiftShader), so no FPS would be emitted.
-
-    // Phase 1: FPS events are flowing
     expect(await collectFpsReports(sw, 1, 6000)).toHaveLength(1);
 
-    // Phase 2: null the message holder inside the sandbox iframe and watch the next two FPS
-    // intervals (2 s each). A report already in flight when the holder was nulled can still
-    // arrive, so count only reports received from 0.5 s after nulling.
-    const watching = collectFpsReports(sw, Number.MAX_SAFE_INTEGER, 7000); // listening before nulling
-    const nulledAt = await frame.locator('body').evaluate(() => {
+    await frame.locator('body').evaluate(() => {
         (window as unknown as { sandboxEventMessageHolder: unknown }).sandboxEventMessageHolder = null;
-        return Date.now();
     });
-    const watched = await watching;
-    expect(Date.now(), 'watched less than two FPS intervals after nulling').toBeGreaterThanOrEqual(nulledAt + 4500);
-    expect(watched.filter((r) => r.receivedAt > nulledAt + 500)).toEqual([]);
-
-    // Phase 3: any message to the sandbox re-sets the holder
-    const resumed = collectFpsReports(sw, 1, 6000);
+    // Two reports (2 s apart): one sent just before nulling can still be in flight, the second
+    // can only come from the re-set source.
+    const resumed = collectFpsReports(sw, 2, 8000);
     await postToSandbox(page, { target: 'animation', action: 'show-fps-overlay', value: false });
-    expect(await resumed).toHaveLength(1);
+    expect(await resumed).toHaveLength(2);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
@@ -1251,6 +1243,22 @@ test('non-animation target messages do not trigger scene changes', async () => {
     await page.close();
 });
 
+/** Count the scenes the sandbox builds from now on: each handled set-scene makes it post
+ *  start-stream to the animation window. */
+async function countSceneBuilds(page: Page) {
+    await page.evaluate(() => {
+        const w = window as unknown as { __scenesBuilt: number };
+        w.__scenesBuilt = 0;
+        window.addEventListener('message', (e: MessageEvent) => {
+            if (e.data?.action === 'start-stream') w.__scenesBuilt++;
+        });
+    });
+}
+
+async function scenesBuilt(page: Page): Promise<number> {
+    return page.evaluate(() => (window as unknown as { __scenesBuilt: number }).__scenesBuilt);
+}
+
 test('rapid scene switching does not leak canvases or crash', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -1272,21 +1280,12 @@ test('rapid scene switching does not leak canvases or crash', async () => {
         'ParticleCircle',
         'HexagonPulse',
     ];
-    // Each handled set-scene makes the sandbox post start-stream to the animation window
-    await page.evaluate(() => {
-        const w = window as unknown as { __scenesBuilt: number };
-        w.__scenesBuilt = 0;
-        window.addEventListener('message', (e: MessageEvent) => {
-            if (e.data?.action === 'start-stream') w.__scenesBuilt++;
-        });
-    });
+    await countSceneBuilds(page);
     for (const sceneName of rapidScenes) {
         await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings: {} });
         await page.waitForTimeout(50);
     }
-    await expect
-        .poll(() => page.evaluate(() => (window as unknown as { __scenesBuilt: number }).__scenesBuilt))
-        .toBe(rapidScenes.length);
+    await expect.poll(() => scenesBuilt(page)).toBe(rapidScenes.length);
     await expect(frame.locator('canvas')).toHaveCount(1);
 
     // The final scene (HexagonPulse, 2D) takes audio and draws
@@ -1461,10 +1460,19 @@ test('rapid scene switching does not exhaust WebGL context limit', async () => {
     // 42 builds, ~22 of them WebGL; Chrome keeps at most 16 live WebGL contexts per page and
     // drops the oldest. Scenes never call loseContext(), so whether the "too many contexts"
     // warning appears depends on garbage collection: not asserted.
+    // One build at a time: wait for each, so no queued set-scene can land after the final switch
+    const sandbox = getSandboxFrame(page);
+    await countSceneBuilds(page);
+    let builds = 0;
     for (let pass = 0; pass < 2; pass++) {
         for (const sceneName of SCENES) {
             await postToSandbox(page, { target: 'animation', action: 'set-scene', sceneName, sceneSettings: {} });
-            await page.waitForTimeout(sceneName === sceneNames.Butterchurn ? 1000 : 100);
+            builds++;
+            await expect.poll(() => scenesBuilt(page), { timeout: sceneTimeout(sceneName) }).toBe(builds);
+            // ...and render it twice, as the old fixed waits did
+            await sandbox.evaluate(
+                () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+            );
         }
     }
 
