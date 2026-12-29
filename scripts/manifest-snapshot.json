@@ -1,0 +1,32 @@
+{
+    "manifest_version": 3,
+    "name": "audiovisualizer",
+    "description": "Visualizes music in a cool way",
+    "permissions": [
+        "tabCapture",
+        "offscreen"
+    ],
+    "action": {
+        "default_icon": "icon/icon256.png"
+    },
+    "commands": {
+        "_execute_action": {
+            "suggested_key": {
+                "default": "Ctrl+Q",
+                "mac": "MacCtrl+Q"
+            }
+        }
+    },
+    "background": {
+        "service_worker": "background.js"
+    },
+    "options_ui": {
+        "open_in_tab": true,
+        "page": "options.html"
+    },
+    "sandbox": {
+        "pages": [
+            "sandbox.html"
+        ]
+    }
+}
