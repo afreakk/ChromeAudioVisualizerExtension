@@ -17,9 +17,11 @@ import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_PATH = path.resolve(__dirname, '../.output/chrome-mv3');
-const PER_SCENE_TIMEOUT = 15_000; // 15s max per scene before giving up on it
+// Max time per scene step in the sweep before the scene counts as hung (the sweep logs each step's
+// time). A step pumps ~5 s of audio and reads the canvas 5 times; one read can take >1 s on CI.
+const PER_SCENE_TIMEOUT = 30_000;
 // Butterchurn on GPU-less CI (SwiftShader): ~5 s to build, ~5 s per full-canvas readback on a
-// slow runner, so it gets more room before it counts as hung.
+// slow runner, so it gets more room (it reads the canvas only twice).
 const BUTTERCHURN_TIMEOUT = 45_000;
 
 function sceneTimeout(sceneName: string): number {
@@ -253,17 +255,20 @@ function getSandboxFrame(page: Page): Frame {
     return sandbox;
 }
 
-/** Force preserveDrawingBuffer on every WebGL context, so a test can read back what a WebGL scene
- *  drew after the frame was composited (otherwise readPixels returns a cleared buffer). Runs in every
- *  frame of the context, including the sandboxed iframe (checked). A scene that never clears its
- *  buffer would look smeared with this, which no test asserts on. */
-function forcePreserveDrawingBuffer() {
+/** Init script, runs in every frame of the context, including the sandboxed iframe (checked):
+ *  - forces preserveDrawingBuffer on every WebGL context, so a test can read back what a WebGL scene
+ *    drew after the frame was composited (otherwise readPixels returns a cleared buffer). A scene
+ *    that never clears its buffer would look smeared with this, which no test asserts on.
+ *  - records which context type each canvas got, so readCanvas can read it without creating one. */
+function instrumentGetContext() {
     const original = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: unknown) {
         if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
             attrs = { ...((attrs as object) ?? {}), preserveDrawingBuffer: true };
         }
-        return (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+        const ctx = (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+        if (ctx && !this.dataset.contextType) this.dataset.contextType = type === 'experimental-webgl' ? 'webgl' : type;
+        return ctx;
     } as typeof original;
 }
 
@@ -274,13 +279,16 @@ type CanvasReadout = {
     samples: number;
     /** Mean of R+G+B over the samples (0-765) */
     brightness: number;
+    /** R+G+B per sample, to compare two reads */
+    pixels: number[];
     contextLost: boolean;
     glError: number;
     preserveDrawingBuffer: boolean | null;
 };
 
-/** Read back the scene canvas (the fixed, full-window one) and count non-black samples on a ~200x200
- *  grid. 2D via getImageData, WebGL via readPixels (needs forcePreserveDrawingBuffer). */
+/** Read back the scene canvas (the fixed, full-window one) and sample it on a ~200x200 grid.
+ *  2D via getImageData, WebGL via readPixels (needs instrumentGetContext). A canvas the scene never
+ *  got a context for reads as type 'none'; no context is created for it. */
 async function readCanvas(frame: FrameLocator): Promise<CanvasReadout> {
     return frame.locator('body').evaluate((body: HTMLElement): CanvasReadout => {
         const canvases = Array.from(body.querySelectorAll('canvas'));
@@ -292,6 +300,7 @@ async function readCanvas(frame: FrameLocator): Promise<CanvasReadout> {
             nonBlack: 0,
             samples: 0,
             brightness: 0,
+            pixels: [],
             contextLost: false,
             glError: 0,
             preserveDrawingBuffer: null,
@@ -307,23 +316,23 @@ async function readCanvas(frame: FrameLocator): Promise<CanvasReadout> {
                     const sum = pixels[o] + pixels[o + 1] + pixels[o + 2];
                     result.samples++;
                     result.brightness += sum;
+                    result.pixels.push(sum);
                     if (sum > 10) result.nonBlack++;
                 }
             }
             result.brightness /= result.samples;
         };
 
-        // A canvas has one context type; asking for another returns null without creating one.
-        const ctx2d = canvas.getContext('2d');
-        if (ctx2d) {
+        const type = canvas.dataset.contextType;
+        if (type === '2d') {
+            const ctx2d = canvas.getContext('2d') as CanvasRenderingContext2D;
             result.type = '2d';
             count(ctx2d.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
             return result;
         }
-        const gl2 = canvas.getContext('webgl2');
-        const gl = (gl2 ?? canvas.getContext('webgl')) as WebGLRenderingContext | null;
-        if (!gl) return result;
-        result.type = gl2 ? 'webgl2' : 'webgl';
+        if (type !== 'webgl' && type !== 'webgl2') return result;
+        const gl = canvas.getContext(type) as WebGLRenderingContext;
+        result.type = type;
         result.contextLost = gl.isContextLost();
         result.glError = gl.getError();
         result.preserveDrawingBuffer = gl.getContextAttributes()?.preserveDrawingBuffer ?? null;
@@ -335,6 +344,15 @@ async function readCanvas(frame: FrameLocator): Promise<CanvasReadout> {
         count(pixels, width, height);
         return result;
     });
+}
+
+/** Share of samples that differ by more than `tolerance` (of 765) between two reads of a canvas. */
+function changedFraction(a: CanvasReadout, b: CanvasReadout, tolerance = 0): number {
+    if (a.pixels.length === 0 || a.pixels.length !== b.pixels.length)
+        return a.pixels.length === b.pixels.length ? 0 : 1;
+    let changed = 0;
+    for (let i = 0; i < a.pixels.length; i++) if (Math.abs(a.pixels[i] - b.pixels[i]) > tolerance) changed++;
+    return changed / a.pixels.length;
 }
 
 /** Tag the current scene canvas, so a later check can tell whether the scene was replaced. */
@@ -396,7 +414,7 @@ test.beforeAll(async () => {
             '--disable-default-apps',
         ],
     });
-    await context.addInitScript(forcePreserveDrawingBuffer);
+    await context.addInitScript(instrumentGetContext);
     initialPages.set(context, new Set(context.pages()));
 
     const serviceWorker = await getServiceWorker();
@@ -472,6 +490,37 @@ test('animation window opens with sandbox iframe and dat.gui', async () => {
 // Smallest share of non-black samples a scene must draw after a second of audio. The sparsest
 // scene (WormScene) draws ~2%; a blank or crashed scene draws 0.
 const MIN_NON_BLACK_FRACTION = 0.005;
+// Smallest share of samples that must change between two reads a second of audio apart. A scene that
+// stopped drawing changes 0; the stillest live one (DancingCubes3DSinus) ~0.5% locally.
+const MIN_MOVING_FRACTION = 0.0002;
+// Margin by which loud audio must change the picture more than silence does.
+const MIN_CHANGED_FRACTION = 0.001;
+// Per-sample change (R+G+B, of 765) that counts when comparing silence with loud audio, so dithering
+// and noise in animated backgrounds do not count as change.
+const PIXEL_TOLERANCE = 30;
+// Scenes that must get clearly brighter (20%+) with loud audio than with silence; the smallest
+// margin measured locally is ChromaWave's ~50%, most are 3x+. The rest only have to change more with
+// audio than without (SeventiesScene: loud audio also makes its circles fade faster, so it can end
+// up darker; DancingHorizon, Dancing3DCubes, DancingCubes3DSinus, AudioTerrain, WormScene: small or
+// no brightness change).
+const BRIGHTER_WHEN_LOUD: string[] = [
+    sceneNames.RoundSpectrum,
+    sceneNames.ParticleCircle,
+    sceneNames.OrbitalRing,
+    sceneNames.SynthBars,
+    sceneNames.CircleBurst,
+    sceneNames.ChromaWave,
+    sceneNames.SunFlower,
+    sceneNames.FrostFire,
+    sceneNames.PsychedelicCube,
+    sceneNames.PaintSplash,
+    sceneNames.HexagonPulse,
+    sceneNames.NeuralWeb,
+    sceneNames.FloatingCubes,
+    sceneNames.CosmicAurora,
+];
+
+const pct = (fraction: number) => `${(fraction * 100).toFixed(1)}%`;
 
 test('every scene builds one canvas, draws, and logs no errors', async () => {
     const testInfo = test.info();
@@ -481,12 +530,14 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
     let { page, frame, errors } = await openAnimationPage();
 
     const failures: string[] = [];
-    const drawn: string[] = [];
 
     for (const sceneName of SCENES) {
         const shape = audioShapeFor(sceneName);
+        const stepStart = Date.now();
         let errorsBefore = errors.length;
         const problems: string[] = [];
+        let detail = '';
+        let stepMs = 0;
         try {
             await withTimeout(async () => {
                 await switchScene(page, frame, sceneName);
@@ -501,11 +552,42 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                 }
                 if (r.nonBlack < r.samples * MIN_NON_BLACK_FRACTION)
                     problems.push(`blank (${r.nonBlack}/${r.samples} non-black)`);
+
+                // Old pixels persist (2D canvases, and WebGL with preserveDrawingBuffer forced), so
+                // "draws" alone passes for a scene that drew once and stopped: it must keep changing.
+                await pumpAudioFrames(page, 60, shape, 60);
+                const moving = changedFraction(r, await readCanvas(frame));
+                if (moving < MIN_MOVING_FRACTION) problems.push(`frozen (${pct(moving)} changed while audio played)`);
+                detail = `${r.type} ${r.nonBlack}/${r.samples}, ${pct(moving)} moving`;
+
+                if (sceneName !== sceneNames.Butterchurn) {
+                    // Audio must change the picture more than time alone does: compare how much it
+                    // changes over two silent stretches, then over a silent-to-loud one. The first
+                    // second of silence lets what the sine audio drew fade out.
+                    await pumpSilence(page, 60, shape);
+                    const silent1 = await readCanvas(frame);
+                    await pumpSilence(page, 40, shape);
+                    const silent2 = await readCanvas(frame);
+                    await pumpLoud(page, 40, shape);
+                    const loud = await readCanvas(frame);
+                    const byTime = changedFraction(silent1, silent2, PIXEL_TOLERANCE);
+                    const byAudio = changedFraction(silent2, loud, PIXEL_TOLERANCE);
+                    const brightness = `brightness ${silent2.brightness.toFixed(1)} -> ${loud.brightness.toFixed(1)}`;
+                    detail += `, changed by time ${pct(byTime)} vs by audio ${pct(byAudio)}, ${brightness}`;
+                    const changedMore = byAudio > 2 * byTime + MIN_CHANGED_FRACTION;
+                    const brightnessMoved =
+                        Math.abs(loud.brightness - silent2.brightness) > silent2.brightness * 0.2 + 1;
+                    if (!changedMore && !brightnessMoved) problems.push(`ignores audio (${detail})`);
+                    if (BRIGHTER_WHEN_LOUD.includes(sceneName) && !(loud.brightness > silent2.brightness * 1.2 + 1))
+                        problems.push(`not brighter with loud audio (${brightness})`);
+                }
+
                 // Butterchurn picks a random preset per build: name it, so a failure can be reproduced
                 const preset =
                     sceneName === sceneNames.Butterchurn ? ` (preset "${await butterchurnPreset(frame)}")` : '';
                 if (preset && problems.length > 0) problems.push(preset.trim());
-                drawn.push(`${sceneName}: ${r.type} ${r.nonBlack}/${r.samples}${preset}`);
+                detail += preset;
+                stepMs = Date.now() - stepStart;
                 if (problems.length > 0) {
                     const file = testInfo.outputPath(`${sceneName}.png`);
                     await page.screenshot({ path: file });
@@ -513,6 +595,7 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                 }
             }, sceneTimeout(sceneName));
         } catch (err) {
+            stepMs = Date.now() - stepStart;
             problems.push((err as Error).message);
             const brokenPageErrors = unexpectedErrors(errors.slice(errorsBefore));
             if (brokenPageErrors.length > 0) problems.push(`errors: ${summarizeErrors(brokenPageErrors)}`);
@@ -533,6 +616,8 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
         }
         const sceneErrors = unexpectedErrors(errors.slice(errorsBefore));
         if (sceneErrors.length > 0) problems.push(`errors: ${summarizeErrors(sceneErrors)}`);
+        // biome-ignore lint/suspicious/noConsole: per-scene numbers and step time (vs its timeout) as they happen, for tuning on CI
+        console.log(`${sceneName}: ${stepMs} ms of ${sceneTimeout(sceneName)}; ${detail}`);
         if (problems.length > 0) {
             failures.push(`${sceneName}: ${problems.join('; ')}`);
             // biome-ignore lint/suspicious/noConsole: name each failing scene as it happens, in case the test dies later
@@ -553,8 +638,6 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
     }
     const cleanErrors = unexpectedErrors(errors.slice(errorsBeforeLastClean));
     if (cleanErrors.length > 0) failures.push(`${lastScene}: errors switching away: ${summarizeErrors(cleanErrors)}`);
-    // biome-ignore lint/suspicious/noConsole: per-scene numbers in the test output, for tuning thresholds
-    console.log(`Non-black samples per scene:\n  ${drawn.join('\n  ')}`);
 
     expect(failures, `Scenes that failed:\n  ${failures.join('\n  ')}`).toEqual([]);
     await page.close();
@@ -590,44 +673,6 @@ test('scene settings propagate to the running scene', async () => {
     expect(lit.nonBlack).toBeGreaterThan(0);
     expect(lit.contextLost).toBe(false);
 
-    expectNoUnexpectedErrors(errors);
-    await page.close();
-});
-
-test('scenes visually react to audio input', async () => {
-    // Scenes that get clearly brighter with loud audio than with silence (20%+; the smallest margin
-    // measured is ChromaWave's ~55%). Excluded: AudioTerrain, HexagonPulse (draw a lot even in silence).
-    const REACTIVE_SCENES = [
-        sceneNames.RoundSpectrum,
-        sceneNames.ParticleCircle,
-        sceneNames.SeventiesScene,
-        sceneNames.OrbitalRing,
-        sceneNames.SynthBars,
-        sceneNames.CircleBurst,
-        sceneNames.ChromaWave,
-    ];
-
-    const { page, frame, errors } = await openAnimationPage();
-
-    const results: string[] = [];
-    const notReacting: string[] = [];
-    for (const sceneName of REACTIVE_SCENES) {
-        await switchScene(page, frame, sceneName);
-
-        await pumpSilence(page, 40);
-        const afterSilence = await readCanvas(frame);
-        await pumpLoud(page, 40);
-        const afterLoud = await readCanvas(frame);
-
-        results.push(
-            `${sceneName} (${afterLoud.type}): non-black ${afterSilence.nonBlack} -> ${afterLoud.nonBlack}, brightness ${afterSilence.brightness.toFixed(1)} -> ${afterLoud.brightness.toFixed(1)}`,
-        );
-        if (!(afterLoud.brightness > afterSilence.brightness * 1.2 + 1)) notReacting.push(sceneName);
-    }
-    // biome-ignore lint/suspicious/noConsole: per-scene numbers in the test output, for tuning thresholds
-    console.log(`Non-black samples, silence vs loud:\n  ${results.join('\n  ')}`);
-
-    expect(notReacting, `Scenes that did not react to audio:\n  ${results.join('\n  ')}`).toEqual([]);
     expectNoUnexpectedErrors(errors);
     await page.close();
 });
