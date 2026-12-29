@@ -42,19 +42,21 @@ The store zip comes from CI, never from a laptop build.
    `pnpm run build && pnpm run check:manifest --update` and commit the snapshot.
 2. Merge, then tag the resulting commit on `wxt-and-manifest-v3`:
    `git tag vX.Y.Z <sha> && git push origin vX.Y.Z`.
-3. Wait for the **Release** workflow (lint, type check, build, E2E, zip). It fails if the tag doesn't
-   match the version, isn't on `wxt-and-manifest-v3`, or isn't above the highest existing `vX.Y.Z`
-   tag. If it fails, use "Re-run failed jobs" for flakes; for a code fix, bump the version and tag
-   again. It never replaces a zip already attached to a release.
-4. Download `audiovisualizer-X.Y.Z-chrome.zip` from the GitHub Release. `sha256sum -c` against the
-   attached `.sha256` only catches a corrupt download.
+3. Wait for the **Release** workflow (lint, type check, build, E2E, zip). It creates a **draft**
+   GitHub Release with the zip. It fails if the tag doesn't match the version, isn't on
+   `wxt-and-manifest-v3`, or the version isn't above the highest GitHub Release. Re-running it
+   refills a draft but never touches a published release; for a code fix, bump the version and tag
+   again.
+4. Download `audiovisualizer-X.Y.Z-chrome.zip` from the draft. `sha256sum -c` against the attached
+   `.sha256` only catches a corrupt download.
 5. Smoke test that zip in real Chrome (~5 min): unzip, load it unpacked at `chrome://extensions`
    (disable the store copy first), play music, open the visualizer. Music is still audible, scenes
    move, Butterchurn works.
 6. Upload that same zip to the Chrome Web Store.
+7. Publish the draft release once the store accepts the update.
 
 To dry-run without publishing: Actions → Release → Run workflow (works once `release.yml` is on
-`wxt-and-manifest-v3`).
+`wxt-and-manifest-v3`). PRs that touch the release tooling run it as a dry run too.
 
 ## Capture source
 
