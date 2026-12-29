@@ -367,6 +367,23 @@ async function pumpUntilDrawn(page: Page, frame: FrameLocator, shape: AudioShape
     return r as CanvasReadout;
 }
 
+/** Hold the sandbox's performance.now() at its current value (true), or let it run again (false).
+ *  Scenes that animate from performance.now() then change only with audio. The render loop's FPS
+ *  measurement skips the zero-length frames meanwhile. */
+async function holdSandboxClock(page: Page, hold: boolean) {
+    await getSandboxFrame(page).evaluate((h) => {
+        const w = window as unknown as { __realNow?: () => number };
+        w.__realNow ??= performance.now.bind(performance);
+        const realNow = w.__realNow;
+        if (h) {
+            const t = realNow();
+            performance.now = () => t;
+        } else {
+            performance.now = realNow;
+        }
+    }, hold);
+}
+
 /** Tag the current scene canvas, so a later check can tell whether the scene was replaced. */
 async function markCurrentCanvas(frame: FrameLocator) {
     await frame
@@ -505,10 +522,13 @@ const MIN_NON_BLACK_FRACTION = 0.005;
 // Smallest share of samples that must change between two reads a second of audio apart. A scene that
 // stopped drawing changes 0; the stillest live one (DancingCubes3DSinus) ~0.5% locally.
 const MIN_MOVING_FRACTION = 0.0002;
-// Margins by which loud audio must change the picture more than silence does: twice as much plus
-// this, or this many points more (for scenes that change a lot on their own).
+// Margin by which loud audio must change the picture more than silence does (on top of twice as much).
 const MIN_CHANGED_FRACTION = 0.001;
-const MIN_CHANGED_MORE_POINTS = 0.1;
+// Scenes whose picture changes about as much with time alone as with audio: DancingHorizon's
+// day/night cycle changed 21-29% of the picture over a silent stretch on CI, and silent-to-loud
+// anywhere from 23% to 55% depending on the phase. Their clock (performance.now, which drives that
+// cycle) is held still during the audio check, so only audio can change the picture.
+const HOLD_CLOCK_FOR_AUDIO_CHECK: string[] = [sceneNames.DancingHorizon];
 // Per-sample change (R+G+B, of 765) that counts when comparing silence with loud audio, so dithering
 // and noise in animated backgrounds do not count as change.
 const PIXEL_TOLERANCE = 30;
@@ -579,20 +599,21 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                     // Audio must change the picture more than time alone does: compare how much it
                     // changes over two silent stretches, then over a silent-to-loud one. The first
                     // second of silence lets what the sine audio drew fade out.
+                    const holdClock = HOLD_CLOCK_FOR_AUDIO_CHECK.includes(sceneName);
                     await pumpSilence(page, 60, shape);
+                    if (holdClock) await holdSandboxClock(page, true);
                     const silent1 = await readCanvas(frame);
                     await pumpSilence(page, 40, shape);
                     const silent2 = await readCanvas(frame);
                     await pumpLoud(page, 40, shape);
                     const loud = await readCanvas(frame);
+                    if (holdClock) await holdSandboxClock(page, false);
                     const byTime = changedFraction(silent1, silent2, PIXEL_TOLERANCE);
                     const byAudio = changedFraction(silent2, loud, PIXEL_TOLERANCE);
                     const brightness = `brightness ${silent2.brightness.toFixed(1)} -> ${loud.brightness.toFixed(1)}`;
-                    detail += `, changed by time ${pct(byTime)} vs by audio ${pct(byAudio)}, ${brightness}`;
-                    // Twice as much, or 10 points more: DancingHorizon's day/night cycle changes
-                    // 20-30% of it over a silent stretch on CI (vs 40-55% silent-to-loud)
-                    const changedMore =
-                        byAudio > 2 * byTime + MIN_CHANGED_FRACTION || byAudio > byTime + MIN_CHANGED_MORE_POINTS;
+                    const clock = holdClock ? ' (clock held)' : '';
+                    detail += `, changed by time ${pct(byTime)} vs by audio ${pct(byAudio)}${clock}, ${brightness}`;
+                    const changedMore = byAudio > 2 * byTime + MIN_CHANGED_FRACTION;
                     const brightnessMoved =
                         Math.abs(loud.brightness - silent2.brightness) > silent2.brightness * 0.2 + 1;
                     if (!changedMore && !brightnessMoved) problems.push(`ignores audio (${detail})`);
