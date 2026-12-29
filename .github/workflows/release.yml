@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash # -eo pipefail (the implicit default is plain -e)
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -122,6 +126,7 @@ jobs:
           name: chrome-zip
           path: dist/
           if-no-files-found: error
+          overwrite: true # a re-run replaces its own artifact; publish still refuses to replace assets
           retention-days: 30
 
   publish:
@@ -142,8 +147,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          # Never replace a published zip: the store may already have those bytes, and the
+          # zip isn't byte-reproducible (timestamps). Bump the version and tag again instead.
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets | length'); then
+            if [ "$assets" -gt 0 ]; then
+              echo "::error::Release $TAG already has $assets asset(s); refusing to replace them"
+              exit 1
+            fi
+            gh release upload "$TAG" dist/*
           else
             gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
           fi
