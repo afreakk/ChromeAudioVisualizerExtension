@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -17,15 +16,18 @@ import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_PATH = path.resolve(__dirname, '../.output/chrome-mv3');
-const SCREENSHOTS_DIR = path.resolve(__dirname, 'screenshots');
-const PER_SCENE_TIMEOUT = 15_000; // 15s max per scene before skipping
+const PER_SCENE_TIMEOUT = 15_000; // 15s max per scene before giving up on it
 
-/** Run an async function with a timeout. Rejects with 'timeout' if exceeded. */
+/** Run an async function with a timeout. Rejects with 'timed out' if exceeded; the abandoned call's
+ *  own later rejection (e.g. its page was closed) is swallowed. */
 function withTimeout<T>(fn: () => Promise<T>, ms: number): Promise<T> {
-    return Promise.race([
-        fn(),
-        new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`Scene timed out after ${ms}ms`)), ms)),
-    ]);
+    const run = fn();
+    run.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([run, timeout]).finally(() => clearTimeout(timer));
 }
 
 const SCENES = Object.values(sceneNames);
@@ -461,6 +463,10 @@ test('animation window opens with sandbox iframe and dat.gui', async () => {
 const MIN_NON_BLACK_FRACTION = 0.005;
 
 test('every scene builds one canvas, draws, and logs no errors', async () => {
+    const testInfo = test.info();
+    // Room for every scene to hit its own timeout, so a hung scene is named in the report rather
+    // than the whole test dying on the global timeout.
+    test.setTimeout(SCENES.length * PER_SCENE_TIMEOUT + 60_000);
     let { page, frame, errors } = await openAnimationPage();
 
     const failures: string[] = [];
@@ -489,8 +495,12 @@ test('every scene builds one canvas, draws, and logs no errors', async () => {
                     sceneName === sceneNames.Butterchurn ? ` (preset "${await butterchurnPreset(frame)}")` : '';
                 if (preset && problems.length > 0) problems.push(preset.trim());
                 drawn.push(`${sceneName}: ${r.type} ${r.nonBlack}/${r.samples}${preset}`);
-
-                await page.screenshot({ path: path.join(SCREENSHOTS_DIR, `${sceneName}.png`) });
+                if (problems.length > 0) {
+                    await testInfo.attach(`${sceneName}.png`, {
+                        body: await page.screenshot(),
+                        contentType: 'image/png',
+                    });
+                }
             }, PER_SCENE_TIMEOUT);
         } catch (err) {
             problems.push((err as Error).message);
@@ -685,8 +695,6 @@ test('butterchurn stereo audio path builds, draws and logs no errors', async () 
         expect(second.canvases).toBe(1);
         expect(second.contextLost).toBe(false);
         expect(second.nonBlack).toBeGreaterThan(0);
-
-        await page.screenshot({ path: path.join(SCREENSHOTS_DIR, 'Butterchurn_stereo.png') });
     }, PER_SCENE_TIMEOUT);
 
     expectNoUnexpectedErrors(errors);

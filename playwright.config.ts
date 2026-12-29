@@ -6,9 +6,15 @@ export default defineConfig({
   expect: {
     timeout: 10_000,
   },
+  // One retry, but a test that only passes on retry still fails the run: the report labels it
+  // flaky instead of hiding it. A retry starts a fresh browser (worker restart).
+  retries: 1,
+  failOnFlakyTests: true,
   use: {
     viewport: { width: 1600, height: 900 },
     screenshot: 'only-on-failure',
+    // Also records the persistent contexts the suite launches itself (launchPersistentContext).
+    trace: 'retain-on-failure',
   },
   projects: [
     {
