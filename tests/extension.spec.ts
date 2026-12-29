@@ -149,9 +149,11 @@ function sceneFrame(page: Page): Frame {
 /** Count non-black pixels on the scene canvas via getImageData (2D) or readPixels (WebGL).
  *  Returns pixel count and detected context type. */
 async function countNonBlackPixels(page: Page): Promise<{ count: number; type: string }> {
-    const frame = sceneFrame(page);
-    return frame.locator('body').evaluate(async (body: HTMLElement) => {
-        const canvases = Array.from(body.querySelectorAll('canvas'));
+    // frame.evaluate, not locator().evaluate: while Butterchurn renders without a GPU the frame's
+    // main thread is busy most of the time, and each of a locator's extra round trips waits for it
+    // (~0.4-1.7 s per call vs ~0.05-0.25 s; the readPixels below costs ~10 ms plus waiting for the frame).
+    return sceneFrame(page).evaluate(async () => {
+        const canvases = Array.from(document.body.querySelectorAll('canvas'));
         const canvas =
             canvases.find((c) => c.style.position === 'fixed' && c.width > 100 && c.height > 100) || canvases[0];
         if (!canvas) return { count: -1, type: 'none' };
