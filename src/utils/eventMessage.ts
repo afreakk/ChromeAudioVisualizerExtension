@@ -20,6 +20,7 @@ export enum messageAction {
     saveSettings = 'save-settings',
     updateSettingsCache = 'update-settings-cache',
     animationReady = 'animation-ready',
+    sandboxReady = 'sandbox-ready',
     restartCapture = 'restart-capture',
     restartCaptureAck = 'restart-capture-ack',
     primeMicrophone = 'prime-microphone',

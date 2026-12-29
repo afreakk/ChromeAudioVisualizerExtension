@@ -51,6 +51,7 @@ for (const entry of sceneRegistry) {
 
 const sceneManager = new SceneManager();
 let settingsUserInterface = new SettingsUserInterface(false);
+let uiBuilt = false;
 
 // FPS overlay state
 let showFpsOverlay = false;
@@ -93,8 +94,11 @@ addRuntimeMessageListener((data: unknown) => {
         return;
     }
 
-    // The animation window has loaded: seed the settings cache, then build the UI + scene
+    // The stored settings from the animation window: seed the cache, then build the UI + scene.
+    // It may send them twice (answer to sandbox-ready, and its own load event): build once.
     if (message.action === messageAction.animationReady) {
+        if (uiBuilt) return;
+        uiBuilt = true;
         if (message.storedSettings) {
             populateSettingsCache(message.storedSettings);
         }
@@ -243,5 +247,7 @@ function render() {
 }
 
 // The embedded UI and first scene are built on animation-ready, once the animation
-// window has sent the stored settings (this page cannot read localStorage).
+// window has sent the stored settings (this page cannot read localStorage). Ask for them now
+// that every listener is in place; this also covers a reload of this frame alone.
 render();
+sendRuntimeMessage(appMessage(messageTarget.animation, messageAction.sandboxReady));

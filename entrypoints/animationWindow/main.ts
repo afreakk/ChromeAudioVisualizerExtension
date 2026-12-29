@@ -67,15 +67,21 @@ function getAllStoredSettings(): Record<string, string> {
     return entries;
 }
 
-// The iframe has loaded (the load event waits for it): hand it the stored settings so
-// it can build the embedded UI and the saved scene.
-window.addEventListener('load', () => {
+/** Hand the frame the stored settings so it can build the embedded UI and the saved scene. */
+function sendStoredSettings() {
+    // Keyboard shortcuts (dat.gui's "h") go to the focused frame, so focus the scene frame.
+    theFrame?.focus();
     postToFrame({
         target: messageTarget.animation,
         action: messageAction.animationReady,
         storedSettings: getAllStoredSettings(),
     });
-});
+}
+
+// Every (re)load of the frame asks for the settings with sandbox-ready, answered in the message
+// listener below. This load event (which waits for the frame) also sends them, in case the frame
+// asked before this script was listening; the frame builds once per load and ignores repeats.
+window.addEventListener('load', sendStoredSettings);
 
 chrome.runtime.onMessage.addListener((message) => {
     if (message?.target === messageTarget.animation) {
@@ -87,8 +93,14 @@ chrome.runtime.onMessage.addListener((message) => {
             toggleFullScreen();
             return;
         }
+        postToFrame(message);
+        return;
     }
-    postToFrame(message);
+    // The embedded settings UI needs the background's answer to its capture-source restart.
+    // Nothing else is forwarded (e.g. offscreen's initiate-stream with its stream ID).
+    if (message?.target === messageTarget.settings && message.action === messageAction.restartCaptureAck) {
+        postToFrame(message);
+    }
 });
 
 // Settings written by another window (e.g. the external settings popup): refresh the
@@ -112,6 +124,12 @@ window.addEventListener('message', (e: MessageEvent) => {
         return;
     }
     const data = e.data as { target?: unknown; action?: unknown; key?: unknown; value?: unknown };
+
+    // The frame has (re)loaded and is listening
+    if (data.action === messageAction.sandboxReady) {
+        sendStoredSettings();
+        return;
+    }
 
     // Settings saves from the sandbox
     if (data.action === messageAction.saveSettings) {

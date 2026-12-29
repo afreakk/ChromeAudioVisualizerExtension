@@ -44,11 +44,13 @@ offscreenWindow → animationWindow (per-frame audio over chrome.runtime, target
                 → postMessage → sandbox iframe → SceneManager → scene.updateAudioData() → scene.render()
 ```
 
-The animation window posts every `chrome.runtime` message it receives into the sandbox iframe,
-which filters `target === 'animation'`; messages the iframe posts back are sent on over
-`chrome.runtime` when they target background, offscreen or settings. On load the animation window
-sends the iframe its stored settings (`animation-ready`), relays `storage` events into it, and
-writes its `saveSettings` calls to `localStorage`. The embedded dat.gui drives the
+The animation window posts `chrome.runtime` messages with `target === 'animation'` (plus the
+`restart-capture-ack` for the embedded UI) into the sandbox iframe; nothing else is relayed.
+Messages the iframe posts back are sent on over `chrome.runtime` when they target background,
+offscreen or settings. Each time the iframe loads it posts `sandbox-ready` and the animation
+window answers with its stored settings (`animation-ready`; also sent on the window's load event,
+the iframe builds once). The window also relays `storage` events into it, writes its
+`saveSettings` calls to `localStorage`, and focuses it so dat.gui's "h" works without a click. The embedded dat.gui drives the
 in-frame scene through a registered `EmbeddedUiHost` (direct calls via
 `src/userInterface/settings/settingsManager.ts`), not `CustomEvent`s; only the external settings
 popup goes over `chrome.runtime`. (A `butterchurn-preset-cycled` `CustomEvent` is still used as a
