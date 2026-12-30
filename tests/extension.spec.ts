@@ -850,7 +850,7 @@ test('no no-audio notice while audio flows normally', async () => {
     await page.close();
 });
 
-test('a "no sound yet" hint shows after 5 s of silence, goes on the first sound, and never returns', async () => {
+test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first sound, and never returns', async () => {
     const { page, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
     const notice = page.locator('#no-audio-notice');
@@ -872,6 +872,10 @@ test('a "no sound yet" hint shows after 5 s of silence, goes on the first sound,
         );
     const silence = new Array(256).fill(0);
     const quiet = Array.from({ length: 256 }, (_, i) => (i === 10 ? 1 : 0));
+
+    // No frames yet (a slow scene build delays start-stream): no hint, it is timed from the first frame
+    await page.waitForTimeout(5500);
+    await expect(notice).toHaveCount(0);
 
     // A silent tab: capture works, frames arrive, all zero
     await sendViaRuntime(silence, 6000);
