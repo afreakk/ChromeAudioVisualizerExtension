@@ -2353,8 +2353,18 @@ test.describe('capture source live switching', () => {
         const { probe, framesPerSecond } = await openAudioProbe();
         expect(await framesPerSecond()).toBeGreaterThan(10);
 
+        // A minimized window stops rendering, so the sandbox's 2 s set-fps report (a runtime message
+        // that also wakes the worker) stops too. Drop it here to get that state on a visible window.
+        await page.evaluate(() => {
+            const send = chrome.runtime.sendMessage.bind(chrome.runtime);
+            chrome.runtime.sendMessage = ((message: { action?: string }, ...rest: unknown[]) => {
+                if (message?.action === 'set-fps') return Promise.resolve();
+                return (send as (...args: unknown[]) => unknown)(message, ...rest);
+            }) as typeof chrome.runtime.sendMessage;
+        });
+
         // Stop the worker as Chrome does when it is idle. Audio no longer passes through it, so only
-        // the keep-alive (or another runtime message) can start it again.
+        // the keep-alive can start it again.
         const cdp = await captureContext.newCDPSession(probe);
         const statuses: string[] = [];
         cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
