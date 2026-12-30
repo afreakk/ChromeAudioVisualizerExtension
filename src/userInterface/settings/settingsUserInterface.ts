@@ -353,9 +353,8 @@ export class SettingsUserInterface {
     public nextButterchurnPreset(): void {
         if (!this.gui || this.currentBaseScene !== sceneNames.Butterchurn) return;
         const settings = this.currentSettings as ButterchurnSetting;
-        let preset = getRandomPreset();
-        for (let i = 0; i < 5 && preset === settings.preset; i++) preset = getRandomPreset();
-        settings.preset = preset;
+        // Never the current preset; from the favourites when Only Favourites is on (#55)
+        settings.preset = getRandomPreset(settings.preset);
         setSceneSettings(settings, sceneNames.Butterchurn, this.isExternalUI);
     }
 
