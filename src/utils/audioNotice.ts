@@ -12,7 +12,7 @@ const MESSAGES: Record<audioProblem, string> = {
     [audioProblem.micEnded]:
         "The microphone stopped sending audio. Check that it's connected, then close this window and start the visualizer again.",
     [audioProblem.noSoundYet]:
-        "No sound yet. Play something in the tab you started the visualizer from. Chrome pages like the New Tab page can't be captured.",
+        'No sound yet. Play something in this tab, or close this window and start the visualizer from the tab that plays sound.',
 };
 
 /** Say why the visuals don't react: audio capture failed or stopped. Small, at the top, with a

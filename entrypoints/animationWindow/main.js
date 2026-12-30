@@ -68,21 +68,26 @@ chrome.runtime
     });
 
 // First-run hint: capture works but the tab plays nothing yet (the user hasn't pressed play, or
-// started from a page with no sound). Timed from the first frame, not from load, so a slow scene
-// build can't trigger it. Only until the first sound; after that, never again in this window, so
-// quiet passages or pauses later on can't trigger it.
+// started from a page with no sound). Decided per frame on capture timestamps, not by a timer, so a
+// main thread blocked by a slow scene build can't show it ahead of queued frames with sound. Shown
+// at most once; after the first sound the check stops, so later quiet parts or pauses can't show it.
 const NO_SOUND_HINT_MS = 5000;
 let soundHeard = false;
-let noSoundTimer = null;
+let noSoundHintShown = false;
+let firstSilentFrameTime = null;
 
 chrome.runtime.onMessage.addListener((message) => {
     if (!soundHeard && message.action === messageAction.updateAudioData) {
         if (audioHasSound(message.audioData)) {
             soundHeard = true;
-            clearTimeout(noSoundTimer);
             hideAudioNotice(audioProblem.noSoundYet);
-        } else if (noSoundTimer === null) {
-            noSoundTimer = setTimeout(() => showAudioNotice(audioProblem.noSoundYet), NO_SOUND_HINT_MS);
+        } else if (!noSoundHintShown) {
+            const frameTime = message.audioData?.timestamp ?? Date.now();
+            firstSilentFrameTime ??= frameTime;
+            if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
+                noSoundHintShown = true;
+                showAudioNotice(audioProblem.noSoundYet);
+            }
         }
     }
     if (message.target === messageTarget.animation && message.action === messageAction.audioProblem) {

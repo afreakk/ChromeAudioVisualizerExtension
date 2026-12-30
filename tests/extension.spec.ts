@@ -850,45 +850,74 @@ test('no no-audio notice while audio flows normally', async () => {
     await page.close();
 });
 
+type RuntimeFrame = { timeByteArray: number[]; timeByteArrayLeft?: number[]; timeByteArrayRight?: number[] };
+
+/** Send the same frame through the real relay (service worker → animation window) for `ms`, at ~60 fps,
+ *  as offscreen does; `ms` 0 sends one frame. */
+async function sendFrameViaRuntime(sw: Worker, frame: RuntimeFrame, ms: number) {
+    await sw.evaluate(
+        async ({ frame, ms }) => {
+            const end = Date.now() + ms;
+            do {
+                await chrome.runtime.sendMessage({
+                    target: 'animation',
+                    action: 'update-audio-data',
+                    audioData: { ...frame, timestamp: Date.now() },
+                });
+                await new Promise((resolve) => setTimeout(resolve, 16));
+            } while (Date.now() < end);
+        },
+        { frame, ms },
+    );
+}
+
 test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first sound, and never returns', async () => {
     const { page, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
     const notice = page.locator('#no-audio-notice');
-    /** Send frames through the real relay for `ms`, as offscreen does. */
-    const sendViaRuntime = (bins: number[], ms: number) =>
-        sw.evaluate(
-            async ({ bins, ms }) => {
-                const end = Date.now() + ms;
-                do {
-                    await chrome.runtime.sendMessage({
-                        target: 'animation',
-                        action: 'update-audio-data',
-                        audioData: { timeByteArray: bins, timestamp: Date.now() },
-                    });
-                    await new Promise((resolve) => setTimeout(resolve, 16));
-                } while (Date.now() < end);
-            },
-            { bins, ms },
-        );
-    const silence = new Array(256).fill(0);
-    const quiet = Array.from({ length: 256 }, (_, i) => (i === 10 ? 1 : 0));
+    const silence = { timeByteArray: new Array(256).fill(0) };
+    const quiet = { timeByteArray: Array.from({ length: 256 }, (_, i) => (i === 10 ? 1 : 0)) };
 
-    // No frames yet (a slow scene build delays start-stream): no hint, it is timed from the first frame
+    // No frames yet (a slow scene build delays start-stream): no hint
     await page.waitForTimeout(5500);
     await expect(notice).toHaveCount(0);
 
-    // A silent tab: capture works, frames arrive, all zero
-    await sendViaRuntime(silence, 6000);
+    // Decided when a frame arrives, not by a timer: >5 s after the first silent frame but no frame since
+    await sendFrameViaRuntime(sw, silence, 1000);
+    await page.waitForTimeout(4500);
+    await expect(notice).toHaveCount(0);
+
+    // The next silent frame is >5 s after the first: a silent tab
+    await sendFrameViaRuntime(sw, silence, 0);
     await expect(notice).toBeVisible();
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
-    await expect(notice).toContainText('No sound yet');
+    await expect(notice).toContainText('No sound yet. Play something in this tab');
 
     // The quietest possible sound removes it
-    await sendViaRuntime(quiet, 0);
+    await sendFrameViaRuntime(sw, quiet, 0);
     await expect(notice).toHaveCount(0);
 
     // A later pause does not bring it back
-    await sendViaRuntime(silence, 6000);
+    await sendFrameViaRuntime(sw, silence, 6000);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('the "no sound yet" hint reads Butterchurn frames: 128 is silence, one sample off it is sound', async () => {
+    // Butterchurn (the default scene) gets time-domain frames, where silence is the 128 midline
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const midline = new Array(1024).fill(128);
+    const silence = { timeByteArray: midline, timeByteArrayLeft: midline, timeByteArrayRight: midline };
+    const wiggle = midline.map((v, i) => (i === 500 ? 129 : v));
+    const quiet = { timeByteArray: wiggle, timeByteArrayLeft: wiggle, timeByteArrayRight: wiggle };
+
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await sendFrameViaRuntime(sw, quiet, 0);
     await expect(notice).toHaveCount(0);
 
     expectNoUnexpectedErrors(errors);
