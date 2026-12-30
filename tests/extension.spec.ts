@@ -2202,7 +2202,7 @@ async function openSettingsPopOut(sandbox: Frame): Promise<Page> {
     const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
     await clickGuiButton(sandbox, 'Open settings in Window');
     const popup = await opened;
-    await expect(datGuiRow(popup, 'preset')).toHaveCount(1);
+    await expect(datGuiRow(popup, 'Preset')).toHaveCount(1);
     return popup;
 }
 
@@ -2213,8 +2213,8 @@ test('opening and closing the settings pop-out keeps the running scene and its s
     // 1 s later: let that happen before counting rebuilds.
     await page.waitForTimeout(2500);
     // User tweaks; cycling off so the preset holds still
-    await setGuiValue(sandbox, 'blendLength', 2);
-    await setGuiValue(sandbox, 'cyclePresets', false);
+    await setGuiValue(sandbox, 'Blend Seconds', 2);
+    await setGuiValue(sandbox, 'Cycle Presets', false);
     const preset = await butterchurnPreset(frame);
     expect(preset).toBeTruthy();
     await markCurrentCanvas(frame);
@@ -2227,19 +2227,19 @@ test('opening and closing the settings pop-out keeps the running scene and its s
 
     const popup = await openSettingsPopOut(sandbox);
     const popupErrors = collectErrors(popup);
-    expect.soft(await guiValue(popup, 'preset'), 'pop-out preset').toBe(preset);
-    expect.soft(await guiValue(popup, 'blendLength'), 'pop-out blendLength').toBe('2');
-    expect.soft(await guiValue(popup, 'cyclePresets'), 'pop-out cyclePresets').toBe(false);
+    expect.soft(await guiValue(popup, 'Preset'), 'pop-out preset').toBe(preset);
+    expect.soft(await guiValue(popup, 'Blend Seconds'), 'pop-out blendLength').toBe('2');
+    expect.soft(await guiValue(popup, 'Cycle Presets'), 'pop-out cyclePresets').toBe(false);
     // A change in the pop-out reaches the scene (checked after closing: the embedded UI shows it)
-    await setGuiValue(popup, 'blendLength', 3);
+    await setGuiValue(popup, 'Blend Seconds', 3);
     await page.waitForTimeout(1000);
     expect.soft(await sceneKept(), 'after opening the pop-out').toEqual({ builds: 0, canvases: 1, marked: 1 });
 
     await popup.close();
-    await expect(datGuiRow(sandbox, 'preset')).toHaveCount(1);
-    expect.soft(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(preset);
-    expect.soft(await guiValue(sandbox, 'blendLength'), 'embedded blendLength after closing').toBe('3');
-    expect.soft(await guiValue(sandbox, 'cyclePresets'), 'embedded cyclePresets after closing').toBe(false);
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect.soft(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(preset);
+    expect.soft(await guiValue(sandbox, 'Blend Seconds'), 'embedded blendLength after closing').toBe('3');
+    expect.soft(await guiValue(sandbox, 'Cycle Presets'), 'embedded cyclePresets after closing').toBe(false);
     await page.waitForTimeout(1000);
     expect(await sceneKept(), 'after closing the pop-out').toEqual({ builds: 0, canvases: 1, marked: 1 });
 
@@ -2265,7 +2265,7 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
             return original(fn, ms, ...args);
         }) as typeof window.setInterval;
     });
-    await setGuiValue(sandbox, 'cycleSeconds', 600);
+    await setGuiValue(sandbox, 'Seconds per Preset', 600);
     expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
         'function',
     );
@@ -2273,7 +2273,7 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
     const popup = await openSettingsPopOut(sandbox);
     const popupErrors = collectErrors(popup);
     // A change in the pop-out hands the scene a copy of the settings
-    await setGuiValue(popup, 'blendLength', 1);
+    await setGuiValue(popup, 'Blend Seconds', 1);
     await page.waitForTimeout(500);
     const cycled = await sandbox.evaluate(() => {
         let preset = '';
@@ -2286,11 +2286,11 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
         return preset;
     });
     expect(cycled).toBeTruthy();
-    await expect(datGuiRow(popup, 'preset').locator('select'), 'pop-out follows the cycle').toHaveValue(cycled);
+    await expect(datGuiRow(popup, 'Preset').locator('select'), 'pop-out follows the cycle').toHaveValue(cycled);
     await popup.close();
-    await expect(datGuiRow(sandbox, 'preset')).toHaveCount(1);
-    expect(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(cycled);
-    expect(await guiValue(sandbox, 'blendLength')).toBe('1');
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
 
     expectNoUnexpectedErrors(errors);
     expectNoUnexpectedErrors(popupErrors);
