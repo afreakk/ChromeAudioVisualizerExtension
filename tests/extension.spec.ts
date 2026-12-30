@@ -1439,6 +1439,58 @@ test('sandbox settings writes reach localStorage via proxy', async () => {
     await page.close();
 });
 
+test('butterchurn preset cycling resumes after it is turned off and on again', async () => {
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // The scene announces each automatic preset change on the sandbox window.
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycled: string[] };
+        w.__cycled = [];
+        window.addEventListener('butterchurn-preset-cycled', (e) => w.__cycled.push((e as CustomEvent<string>).detail));
+    });
+    const cycleCount = () => sandbox.evaluate(() => (window as unknown as { __cycled: string[] }).__cycled.length);
+    const preset = await butterchurnPreset(frame);
+    expect(preset, 'Butterchurn settings UI shows a preset').toBeTruthy();
+    // The external settings window's path: each change arrives as a fresh settings object.
+    const sendSettings = (cyclePresets: boolean) =>
+        postToSandbox(page, {
+            target: 'animation',
+            action: 'set-scene-settings',
+            sceneSettings: { preset, blendLength: 0, cycleSeconds: 1, cyclePresets },
+        });
+
+    await sendSettings(true);
+    await expect.poll(cycleCount, { timeout: 10000, message: 'cycling starts' }).toBeGreaterThan(0);
+
+    // A tick may already be due when the off message lands: take the baseline once no preset change
+    // has happened for 2 s, which a still-running 1 s interval never allows.
+    await sendSettings(false);
+    const offSince = Date.now();
+    let afterOff = await cycleCount();
+    let quietSince = Date.now();
+    while (Date.now() - quietSince < 2000) {
+        expect(Date.now() - offSince, 'no cycling while turned off').toBeLessThan(8000);
+        await page.waitForTimeout(100);
+        const count = await cycleCount();
+        if (count !== afterOff) {
+            afterOff = count;
+            quietSince = Date.now();
+        }
+    }
+
+    await sendSettings(true);
+    await expect
+        .poll(cycleCount, { timeout: 10000, message: 'cycling resumes after turning it back on' })
+        .toBeGreaterThan(afterOff);
+    // One interval, not two: about one preset change per second.
+    const resumed = await cycleCount();
+    await page.waitForTimeout(3000);
+    expect((await cycleCount()) - resumed, 'preset changes in 3 s at cycleSeconds 1').toBeLessThanOrEqual(4);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn preset cycle updates settings state', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -1558,6 +1610,90 @@ test('malformed settings in localStorage does not crash', async () => {
     expect(r.contextLost).toBe(false);
 
     expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+/** Record every <select> whose value is written while detached from the DOM. dat.gui's listen()
+ *  loop writes the listened dropdown's value every frame; a detached dropdown still being written
+ *  is a leaked loop. */
+async function trackDetachedSelectWrites(target: Page | Frame) {
+    await target.evaluate(() => {
+        const w = window as unknown as { __detachedSelects: Set<HTMLSelectElement> };
+        w.__detachedSelects = new Set();
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value') as PropertyDescriptor;
+        Object.defineProperty(HTMLSelectElement.prototype, 'value', {
+            ...desc,
+            set(this: HTMLSelectElement, value: string) {
+                if (!this.isConnected) w.__detachedSelects.add(this);
+                desc.set?.call(this, value);
+            },
+        });
+    });
+}
+
+/** How many detached <select>s get written during `ms`. */
+async function detachedSelectsWrittenDuring(target: Page | Frame, ms = 1000): Promise<number> {
+    await target.evaluate(() => (window as unknown as { __detachedSelects: Set<unknown> }).__detachedSelects.clear());
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    return target.evaluate(() => (window as unknown as { __detachedSelects: Set<unknown> }).__detachedSelects.size);
+}
+
+/** Click a dat.gui button (function controller) by its label, as a user does. */
+async function clickGuiButton(target: Page | Frame, label: string) {
+    await target.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
+}
+
+/** Pretend Butterchurn auto-cycled to `preset`, and wait until the dropdown in `target` shows it. */
+async function expectDropdownFollowsCycle(target: Page | Frame, preset: string) {
+    await target.evaluate((p) => {
+        window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: p }));
+    }, preset);
+    await expect(
+        target
+            .locator('.dg li.cr')
+            .filter({ hasText: /^preset/ })
+            .locator('select'),
+    ).toHaveValue(preset);
+}
+
+test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still follow cycling', async () => {
+    const REBUILDS = 5;
+    const presetNames = (target: Page | Frame) =>
+        target
+            .locator('.dg li.cr')
+            .filter({ hasText: /^preset/ })
+            .locator('select option')
+            .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
+
+    // Embedded settings UI (sandbox iframe). Reset Settings rebuilds the Scene Settings panel, as a
+    // scene switch or the settings window closing does.
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await trackDetachedSelectWrites(sandbox);
+    for (let i = 0; i < REBUILDS; i++) {
+        await clickGuiButton(sandbox, 'Reset Settings');
+        await page.waitForTimeout(200);
+    }
+    expect(await detachedSelectsWrittenDuring(sandbox), `embedded UI after ${REBUILDS} rebuilds`).toBe(0);
+    const [firstPreset, secondPreset] = await presetNames(sandbox);
+    await expectDropdownFollowsCycle(sandbox, secondPreset);
+
+    // The pop-out settings window builds the same panel.
+    const popup = await context.newPage();
+    const popupErrors = collectErrors(popup);
+    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await expect(popup.locator('.dg li.cr').filter({ hasText: /^preset/ })).toHaveCount(1);
+    await trackDetachedSelectWrites(popup);
+    for (let i = 0; i < REBUILDS; i++) {
+        await clickGuiButton(popup, 'Reset Settings');
+        await popup.waitForTimeout(200);
+    }
+    expect(await detachedSelectsWrittenDuring(popup), `settings window after ${REBUILDS} rebuilds`).toBe(0);
+    await expectDropdownFollowsCycle(popup, firstPreset);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await popup.close();
     await page.close();
 });
 
