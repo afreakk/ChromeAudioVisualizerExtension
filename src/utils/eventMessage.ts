@@ -27,12 +27,14 @@ export enum messageAction {
     audioProblem = 'audio-problem',
     audioStarted = 'audio-started',
     getAudioProblem = 'get-audio-problem',
+    captureEnded = 'capture-ended',
 }
 /** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
 export enum audioProblem {
     tabCaptureFailed = 'tab-capture-failed',
     recoveryFailed = 'recovery-failed',
     tabClosed = 'tab-closed',
+    micEnded = 'mic-ended',
     // Not a capture error: nothing but silence since the window opened (animationWindow/main.js)
     noSoundYet = 'no-sound-yet',
 }

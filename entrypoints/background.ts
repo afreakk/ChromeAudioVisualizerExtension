@@ -163,6 +163,12 @@ export default defineBackground(() => {
             return;
         }
 
+        // Offscreen: the captured track ended.
+        if (message.action === messageAction.captureEnded) {
+            captureEnded();
+            return;
+        }
+
         // The animation window asks once on load whether capture already failed.
         if (message.action === messageAction.getAudioProblem) {
             sendResponse({ problem: currentAudioProblem });
@@ -299,14 +305,18 @@ export default defineBackground(() => {
             return;
         }
     });
+    // The capture is dead (captured tab closed or crashed, mic unplugged): stop it so a later
+    // icon click can start a new one, and tell the window.
+    function captureEnded(): void {
+        if (!streaming || restartInFlight || animationWindowId === null) return;
+        const problem = activeCaptureSource === captureSource.tab ? audioProblem.tabClosed : audioProblem.micEnded;
+        stopStream();
+        reportAudioProblem(problem);
+    }
+
     chrome.tabs.onRemoved.addListener((removedTabId) => {
-        if (
-            removedTabId === capturedTabId &&
-            streaming &&
-            animationWindowId !== null &&
-            activeCaptureSource === captureSource.tab
-        ) {
-            reportAudioProblem(audioProblem.tabClosed);
+        if (removedTabId === capturedTabId && activeCaptureSource === captureSource.tab) {
+            captureEnded();
         }
     });
 

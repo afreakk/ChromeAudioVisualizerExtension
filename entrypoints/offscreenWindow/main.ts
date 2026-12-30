@@ -79,6 +79,16 @@ function notifyAnimation(event: GenericEvent): void {
     }
 }
 
+function notifyBackgroundCaptureEnded(): void {
+    try {
+        chrome.runtime
+            .sendMessage(new GenericEvent(messageTarget.background, messageAction.captureEnded).toMessage())
+            .catch(() => {});
+    } catch (_e) {
+        // Extension context may be invalidated
+    }
+}
+
 function scheduleRecovery(): void {
     if (recoveryState === 'pending') {
         return;
@@ -212,6 +222,16 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
         source.connect(splitter);
         splitter.connect(nextAnalyserButterChurnL, 0);
         splitter.connect(nextAnalyserButterChurnR, 1);
+
+        // A track ends when its source goes away (captured tab closed or crashed, mic unplugged),
+        // not on our own track.stop(). Background then stops the capture and tells the window.
+        const capturedStream = nextStream;
+        for (const track of capturedStream.getAudioTracks()) {
+            track.addEventListener('ended', () => {
+                if (stream !== capturedStream) return;
+                notifyBackgroundCaptureEnded();
+            });
+        }
 
         stream = nextStream;
         audioContext = nextAudioContext;

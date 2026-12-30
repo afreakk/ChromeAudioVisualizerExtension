@@ -2269,31 +2269,51 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
-    test('closing the captured tab is explained in the window', async () => {
-        const sw = await getServiceWorker(captureContext);
-        // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
-        await sw.evaluate(() => {
-            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
-            tc.__orig = tc.getMediaStreamId;
-            tc.getMediaStreamId = async () => 'fake-stream-id';
-        });
-        try {
-            const { seedPage, page, errors } = await openViaAction();
-            const notice = page.locator('#no-audio-notice');
-            await expect(notice).toHaveCount(0);
-            await seedPage.close();
-            await expect(notice).toBeVisible({ timeout: 10_000 });
-            await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
-            await expect(notice).toContainText('The captured tab was closed');
-            expectNoUnexpectedErrors(errors);
-            await page.close();
-        } finally {
+    for (const trigger of ['the captured tab closes', 'offscreen reports the track ended'] as const) {
+        test(`capture stops and the window says so when ${trigger}`, async () => {
+            const sw = await getServiceWorker(captureContext);
+            // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
             await sw.evaluate(() => {
                 const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
-                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+                tc.__orig = tc.getMediaStreamId;
+                tc.getMediaStreamId = async () => 'fake-stream-id';
             });
-        }
-    });
+            try {
+                const { seedPage, page, errors } = await openViaAction();
+                const notice = page.locator('#no-audio-notice');
+                await expect(notice).toHaveCount(0);
+                // Background stopping the dead capture (streaming=false) shows as a stop-stream message
+                await page.evaluate(() => {
+                    const w = window as unknown as { __stopStreams: number };
+                    w.__stopStreams = 0;
+                    chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+                        if (m?.action === 'stop-stream') w.__stopStreams++;
+                    });
+                });
+                if (trigger === 'the captured tab closes') {
+                    await seedPage.close();
+                } else {
+                    await page.evaluate(() =>
+                        chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }),
+                    );
+                }
+                await expect(notice).toBeVisible({ timeout: 10_000 });
+                await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
+                await expect(notice).toContainText('The captured tab was closed or stopped');
+                await expect
+                    .poll(() => page.evaluate(() => (window as unknown as { __stopStreams: number }).__stopStreams))
+                    .toBe(1);
+                expectNoUnexpectedErrors(errors);
+                await page.close();
+                await seedPage.close();
+            } finally {
+                await sw.evaluate(() => {
+                    const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                    if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+                });
+            }
+        });
+    }
 
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
         const { seedPage, page, errors } = await openViaAction();
@@ -2373,6 +2393,62 @@ test.describe('capture source live switching', () => {
 
         await page.close();
     });
+});
+
+test('offscreen tells background when the captured track ends, but not when it stops the track itself', async () => {
+    const page = await context.newPage();
+    // A real audio track without devices; kept on window so the test can end it
+    await page.addInitScript(() => {
+        (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = async () => {
+            const stream = new AudioContext().createMediaStreamDestination().stream;
+            (window as unknown as { __stream: MediaStream }).__stream = stream;
+            return stream;
+        };
+    });
+    await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+    const sw = await getServiceWorker();
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as { __captureEnded: number };
+        g.__captureEnded = 0;
+        chrome.runtime.onMessage.addListener((m: { target?: string; action?: string }) => {
+            if (m?.target === 'background' && m?.action === 'capture-ended') g.__captureEnded++;
+        });
+    });
+    const endedCount = () => sw.evaluate(() => (globalThis as unknown as { __captureEnded: number }).__captureEnded);
+    const startMic = async () => {
+        await page.evaluate(() => {
+            (window as unknown as { __stream?: MediaStream }).__stream = undefined;
+        });
+        await sw.evaluate(() =>
+            chrome.runtime.sendMessage({
+                target: 'offscreen',
+                action: 'initiate-stream',
+                streamId: '',
+                source: 'microphone',
+            }),
+        );
+        await expect
+            .poll(() => page.evaluate(() => !!(window as unknown as { __stream?: MediaStream }).__stream))
+            .toBe(true);
+        await expect
+            .poll(() => page.evaluate(() => (window as unknown as { captureIsActive?: boolean }).captureIsActive))
+            .toBe(true);
+    };
+
+    // Our own stop (stop-stream) is not an end of the source
+    await startMic();
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'offscreen', action: 'stop-stream' }));
+    await page.waitForTimeout(500);
+    expect(await endedCount()).toBe(0);
+
+    // The source going away (tab closed, mic unplugged) fires 'ended' on the track
+    await startMic();
+    await page.evaluate(() => {
+        const track = (window as unknown as { __stream: MediaStream }).__stream.getAudioTracks()[0];
+        track.dispatchEvent(new Event('ended'));
+    });
+    await expect.poll(endedCount).toBe(1);
+    await page.close();
 });
 
 // Regression coverage for #19: initiateStream() must release MediaStream tracks and close

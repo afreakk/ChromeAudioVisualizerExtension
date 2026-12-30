@@ -8,7 +8,9 @@ const RESTART_HINT = 'Close this window, then click the extension icon on the ta
 const MESSAGES: Record<audioProblem, string> = {
     [audioProblem.tabCaptureFailed]: `Couldn't capture this tab's audio. Some pages can't be captured, like chrome:// pages, the Chrome Web Store and the new tab page. ${RESTART_HINT}`,
     [audioProblem.recoveryFailed]: `The audio stopped and couldn't be restarted. ${RESTART_HINT}`,
-    [audioProblem.tabClosed]: `The captured tab was closed, so there's no audio. ${RESTART_HINT}`,
+    [audioProblem.tabClosed]: `The captured tab was closed or stopped, so there's no audio. ${RESTART_HINT}`,
+    [audioProblem.micEnded]:
+        "The microphone stopped sending audio. Check that it's connected, then close this window and start the visualizer again.",
     [audioProblem.noSoundYet]:
         "No sound yet. Play something in the tab you started the visualizer from. Chrome pages like the New Tab page can't be captured.",
 };
