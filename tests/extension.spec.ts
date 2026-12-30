@@ -2445,3 +2445,75 @@ test.describe('offscreen initiateStream cleanup on failure', () => {
         expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
     });
 });
+
+// A second initiate-stream (e.g. recovery after a service-worker restart) must release the capture
+// it replaces, or the old tab stays captured and its AudioContext keeps playing.
+test('offscreen: a new initiate-stream stops the previous stream and context; a failed one leaves it', async () => {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+        const events: string[] = [];
+        const w = window as unknown as { __events: string[]; __failGetUserMedia: boolean };
+        w.__events = events;
+        w.__failGetUserMedia = false;
+        window.addEventListener('unhandledrejection', (e) => events.push(`unhandledrejection: ${e.reason}`));
+
+        let streams = 0;
+        (navigator.mediaDevices as { getUserMedia: typeof navigator.mediaDevices.getUserMedia }).getUserMedia =
+            async () => {
+                if (w.__failGetUserMedia) {
+                    events.push('getUserMedia.rejected');
+                    throw new DOMException('Synthetic denial', 'NotAllowedError');
+                }
+                const id = ++streams;
+                const track = { stop: () => events.push(`stream${id}.stop`), addEventListener() {} };
+                return { getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream;
+            };
+
+        const node = () => ({
+            connect() {},
+            fftSize: 0,
+            smoothingTimeConstant: 0,
+            getByteFrequencyData() {},
+            getByteTimeDomainData() {},
+        });
+        let contexts = 0;
+        class FakeAudioContext {
+            id = ++contexts;
+            destination = node();
+            constructor() {
+                events.push(`ctx${this.id}.construct`);
+            }
+            createMediaStreamSource = node;
+            createAnalyser = node;
+            createChannelSplitter = node;
+            close() {
+                events.push(`ctx${this.id}.close`);
+                return Promise.resolve();
+            }
+        }
+        (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+    });
+    await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+    const events = () => page.evaluate(() => (window as unknown as { __events: string[] }).__events);
+    const sw = await getServiceWorker();
+    const initiate = (streamId: string) =>
+        sw.evaluate((id) => {
+            chrome.runtime.sendMessage({ target: 'offscreen', action: 'initiate-stream', streamId: id, source: 'tab' });
+        }, streamId);
+
+    await initiate('stream-1');
+    await expect.poll(events).toContain('ctx1.construct');
+    await initiate('stream-2');
+    await expect.poll(events).toContain('ctx1.close');
+    expect(await events()).toEqual(['ctx1.construct', 'ctx2.construct', 'stream1.stop', 'ctx1.close']);
+
+    // A failed init keeps the live capture and is not an unhandled rejection
+    await page.evaluate(() => {
+        (window as unknown as { __failGetUserMedia: boolean }).__failGetUserMedia = true;
+    });
+    await initiate('stream-3');
+    await expect.poll(events).toContain('getUserMedia.rejected');
+    await page.waitForTimeout(500);
+    expect((await events()).slice(4)).toEqual(['getUserMedia.rejected']);
+    await page.close();
+});
