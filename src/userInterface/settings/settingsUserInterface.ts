@@ -22,6 +22,23 @@ import { loadSettings, saveSettings } from '@/src/utils/settings';
 import { SettingsWindowEvent } from './events/SettingsWindowEvent';
 import { setSceneSettings } from './settingsManager';
 
+// Scene cycling: the settings UI moves to the next built-in scene every N seconds. Custom (saved)
+// scenes are not part of the cycle; from a custom scene it moves on from that scene's base scene.
+// The timer lives here because only one SettingsUserInterface is active at a time: the embedded one
+// is destroyed when the pop-out settings window opens, and rebuilt when it closes.
+const DEFAULT_CYCLE_SECONDS = 60;
+// UI minimum: on machines without a GPU a Butterchurn build alone can take seconds
+const MIN_CYCLE_SECONDS = 15;
+// Floor for a stored value, which only tests (or devtools) can set below MIN_CYCLE_SECONDS:
+// guards against 0, negative or non-numeric values switching scenes in a tight loop
+const MIN_STORED_CYCLE_SECONDS = 1;
+
+function storedCycleSeconds(): number {
+    const stored = loadSettings<number>('cycleScenesSeconds');
+    if (typeof stored !== 'number' || !Number.isFinite(stored)) return DEFAULT_CYCLE_SECONDS;
+    return Math.max(MIN_STORED_CYCLE_SECONDS, stored);
+}
+
 export class SettingsUserInterface {
     private gui: dat.GUI | null = null;
     private sceneFolder: dat.GUIFolder | null = null;
@@ -39,6 +56,8 @@ export class SettingsUserInterface {
     private initialCaptureSource: captureSource = captureSource.tab;
     private runtimeAckListener: ((message: unknown) => void) | null = null;
     private windowAckListener: ((event: MessageEvent) => void) | null = null;
+    private cycleState = { cycleScenes: false, cycleSeconds: DEFAULT_CYCLE_SECONDS };
+    private cycleTimer: ReturnType<typeof setTimeout> | undefined;
 
     constructor(isExternalUI: boolean, initialCaptureSource: captureSource = captureSource.tab) {
         this.isExternalUI = isExternalUI;
@@ -193,6 +212,28 @@ export class SettingsUserInterface {
                 this.setCaptureSourceDisabled(true);
                 this.sendRestartCapture(source);
             });
+
+        this.clearCycleTimer();
+        this.cycleState = {
+            cycleScenes: loadSettings<boolean>('cycleScenes') === true,
+            cycleSeconds: storedCycleSeconds(),
+        };
+        this.generalSettingsFolder
+            .add(this.cycleState, 'cycleScenes')
+            .name('Cycle scenes')
+            .onChange((value: unknown) => {
+                saveSettings('cycleScenes', value === true);
+                this.restartCycleTimer();
+            });
+        this.generalSettingsFolder
+            .add(this.cycleState, 'cycleSeconds')
+            .min(MIN_CYCLE_SECONDS)
+            .step(1)
+            .name('Seconds per scene')
+            .onChange((value: unknown) => {
+                saveSettings('cycleScenesSeconds', value as number);
+                this.restartCycleTimer();
+            });
         this.generalSettingsFolder.open();
 
         const defaultScene = this.sceneNames[0].toString();
@@ -266,6 +307,33 @@ export class SettingsUserInterface {
         this.setScene(selectedValue);
     }
 
+    private clearCycleTimer(): void {
+        clearTimeout(this.cycleTimer);
+        this.cycleTimer = undefined;
+    }
+
+    /** (Re)start the countdown to the next scene. Called on every scene switch from this UI and on
+     *  every change to the cycle settings, so a manual pick gets the full interval. */
+    private restartCycleTimer(): void {
+        this.clearCycleTimer();
+        if (!this.cycleState.cycleScenes || !this.gui) return;
+        this.cycleTimer = setTimeout(() => {
+            this.cycleTimer = undefined;
+            this.cycleToNextScene();
+        }, this.cycleState.cycleSeconds * 1000);
+    }
+
+    /** Pick the next built-in scene (sceneNames order) in the scene dropdown, as a user would: it
+     *  persists selectedScene and switches scene through the dropdown's onChange. */
+    private cycleToNextScene(): void {
+        if (!this.sceneSelectorController) return;
+        const from = this.sceneNames.includes(this.currentSceneKey)
+            ? this.currentSceneKey
+            : (this.currentBaseScene ?? this.sceneNames[0]);
+        const next = this.sceneNames[(this.sceneNames.indexOf(from) + 1) % this.sceneNames.length];
+        this.sceneSelectorController.setValue(next);
+    }
+
     private setScene(sceneKey: string) {
         const settings = this.buildSettings(sceneKey);
         const baseScene = this.currentBaseScene ?? sceneKey;
@@ -283,6 +351,9 @@ export class SettingsUserInterface {
         } else {
             chrome.runtime.sendMessage(sceneEventMessage.toMessage());
         }
+        // After the switch: in the embedded UI the scene builds synchronously above, so a slow
+        // build (Butterchurn without a GPU) doesn't eat into the scene's time
+        this.restartCycleTimer();
     }
 
     private buildSettings(sceneKey: string): ISceneSetting {
@@ -421,6 +492,7 @@ export class SettingsUserInterface {
     }
 
     public destroy(): void {
+        this.clearCycleTimer();
         for (const cleanup of this.sceneCleanups) cleanup();
         this.sceneCleanups = [];
 
