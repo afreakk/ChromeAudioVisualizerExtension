@@ -36,6 +36,9 @@ importers:
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
+      vite:
+        specifier: ^7.3.8
+        version: 7.3.8(@types/node@24.19.5)(jiti@2.6.1)
       wxt:
         specifier: ^0.21.5
         version: 0.21.5(rollup@4.55.1)(typescript@5.9.3)(vite@7.3.8(@types/node@24.19.5)(jiti@2.6.1))

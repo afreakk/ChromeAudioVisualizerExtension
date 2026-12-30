@@ -25,6 +25,7 @@
         "@types/chrome": "^0.1.33",
         "@types/node": "^24.19.5",
         "typescript": "^5.9.3",
+        "vite": "^7.3.8",
         "wxt": "^0.21.5"
     },
     "dependencies": {
