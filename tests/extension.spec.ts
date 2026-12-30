@@ -1731,6 +1731,292 @@ test('rapid scene switching does not exhaust WebGL context limit', async () => {
     await page.close();
 });
 
+/** Lose the scene canvas's WebGL context, as a GPU reset would. Returns false if it has none. */
+async function loseSceneWebGLContext(sandbox: Frame, type: 'webgl' | 'webgl2' = 'webgl'): Promise<boolean> {
+    return sandbox.evaluate((t) => {
+        const gl = document.querySelector('canvas')?.getContext(t) as WebGLRenderingContext | null | undefined;
+        gl?.getExtension('WEBGL_lose_context')?.loseContext();
+        return !!gl;
+    }, type);
+}
+
+/** Wait until every canvas tagged by switchScene/markCurrentCanvas is gone and the new scene canvas
+ *  has a live (not lost) WebGL context. */
+async function waitForFreshWebGLCanvas(
+    sandbox: Frame,
+    timeout: number,
+    type: 'webgl' | 'webgl2' = 'webgl',
+): Promise<boolean> {
+    return sandbox
+        .waitForFunction(
+            (t) => {
+                const all = [...document.querySelectorAll('canvas')];
+                const gl = all[0]?.getContext(t) as WebGLRenderingContext | null | undefined;
+                return (
+                    all.length > 0 &&
+                    all.every((c) => !c.dataset.previousScene && !c.dataset.testMarker) &&
+                    !!gl &&
+                    !gl.isContextLost()
+                );
+            },
+            type,
+            { timeout },
+        )
+        .then(() => true)
+        .catch(() => false);
+}
+
+/** Tag every canvas in the sandbox, so a later check can tell whether the scene was rebuilt. */
+async function markAllCanvases(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        for (const c of document.querySelectorAll('canvas')) c.dataset.testMarker = '1';
+    });
+}
+
+test('a WebGL scene recovers from a lost context with its custom scene settings', async () => {
+    await seedLocalStorage({
+        selectedScene: JSON.stringify('custom:LostContextWave'),
+        customPresets: JSON.stringify({
+            LostContextWave: {
+                baseScene: 'ChromaWave',
+                settings: { ...new ChromaWaveSetting(), audioSensitivity: 4.25 },
+            },
+        }),
+    });
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    // Record every value the scene writes to its audioSensitivity uniform (runs in the sandbox too)
+    await page.addInitScript(() => {
+        const w = window as unknown as { __audioSensitivity: number[] };
+        w.__audioSensitivity = [];
+        const proto = WebGLRenderingContext.prototype;
+        const names = new WeakMap<WebGLUniformLocation, string>();
+        const getUniformLocation = proto.getUniformLocation;
+        proto.getUniformLocation = function (program, name) {
+            const location = getUniformLocation.call(this, program, name);
+            if (location) names.set(location, name);
+            return location;
+        };
+        const uniform1f = proto.uniform1f;
+        proto.uniform1f = function (location, value) {
+            if (location && names.get(location) === 'audioSensitivity') w.__audioSensitivity.push(value);
+            return uniform1f.call(this, location, value);
+        };
+    });
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await frame.locator('canvas').first().waitFor({ state: 'attached' });
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+    const sensitivityValues = () =>
+        sandbox.evaluate(() => (window as unknown as { __audioSensitivity: number[] }).__audioSensitivity);
+
+    // Change a setting in the embedded UI after the scene was built: the rebuild must keep it
+    const sensitivityInput = frame
+        .locator('.dg li.cr.number')
+        .filter({ hasText: 'Audio Sensitivity' })
+        .locator('input');
+    await sensitivityInput.fill('3.75');
+    await sensitivityInput.press('Enter');
+    await expect.poll(async () => (await sensitivityValues()).at(-1)).toBe(3.75);
+    expect(await renderFramesWhilePumping(page, sandbox, 20)).toBeGreaterThan(0);
+
+    await markAllCanvases(sandbox);
+    await sandbox.evaluate(() => {
+        (window as unknown as { __audioSensitivity: number[] }).__audioSensitivity = [];
+    });
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+
+    // A fresh ChromaWave with a live context replaces the dead one...
+    expect(await waitForFreshWebGLCanvas(sandbox, 8000)).toBe(true);
+    expect(await frame.locator('canvas').count()).toBe(1);
+    // ...built with the current settings (not the preset's 4.25 or ChromaWave's default 2.0)...
+    expect(await sensitivityValues()).toEqual([3.75]);
+    // ...it draws, and the settings UI was left alone
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
+    expect((await readCanvas(frame)).nonBlack).toBeGreaterThan(0);
+    expect(await selectedSceneInUi(frame)).toBe('custom:LostContextWave');
+    await expect(sensitivityInput).toHaveValue('3.75');
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('butterchurn recovers from a lost WebGL context with the same preset', async () => {
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(startOnScene, LIGHT_SCENE);
+    // Record every preset butterchurn loads, by its equation and shader source (unique for each of
+    // the 100 bundled presets, and the same in butterchurn's copies of it): loadPreset() starts with
+    // Object.assign({}, presetMap).
+    await page.addInitScript(() => {
+        type Eqs = { init_eqs_str?: string; frame_eqs_str?: string; point_eqs_str?: string };
+        type PresetMap = Eqs & { pixel_eqs_str?: string; warp?: string; comp?: string; shapes: Eqs[]; waves: Eqs[] };
+        const w = window as unknown as { __loadedPresets: string[] };
+        w.__loadedPresets = [];
+        const assign = Object.assign;
+        Object.assign = ((target: object, ...sources: object[]) => {
+            const p = sources[0] as Partial<PresetMap> | undefined;
+            if (p && typeof p.frame_eqs_str === 'string' && Array.isArray(p.shapes) && Array.isArray(p.waves)) {
+                const eqs = (e: Eqs) => `${e.init_eqs_str ?? ''}${e.frame_eqs_str ?? ''}${e.point_eqs_str ?? ''}`;
+                w.__loadedPresets.push(
+                    [
+                        p.init_eqs_str,
+                        p.frame_eqs_str,
+                        p.pixel_eqs_str,
+                        p.warp,
+                        p.comp,
+                        ...p.shapes.map(eqs),
+                        ...p.waves.map(eqs),
+                    ].join('|'),
+                );
+            }
+            return assign(target, ...sources);
+        }) as typeof Object.assign;
+    });
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await frame.locator('canvas').first().waitFor({ state: 'attached' });
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+    // Warm up WebGL first: on GPU-less CI a fresh browser loses its first WebGL context about 0.6 s
+    // after creating it, and that loss would take this window's one rebuild. The switch to
+    // Butterchurn afterwards is a user scene switch, which starts a new loss episode.
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    await page.waitForTimeout(2500);
+    expect(await waitForFreshWebGLCanvas(sandbox, 10000), 'ChromaWave has a live context').toBe(true);
+    await switchScene(page, frame, sceneNames.Butterchurn);
+
+    // Settings as the pop-out settings window sends them (a copy, not the embedded UI's object), with
+    // automatic cycling off, so only the rebuild could change the preset
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: {
+            preset: await butterchurnPreset(frame),
+            blendLength: 0,
+            cycleSeconds: 3600,
+            cyclePresets: false,
+        },
+    });
+    await pumpLoud(page, 30, 'butterchurn');
+    const before = await readCanvas(frame);
+    expect(before.type).toBe('webgl2');
+    expect(before.contextLost, 'no loss before the one under test').toBe(false);
+
+    await markAllCanvases(sandbox);
+    // The preset running at the loss: the last one loaded
+    const loads = () => sandbox.evaluate(() => (window as unknown as { __loadedPresets: string[] }).__loadedPresets);
+    const loadedBefore = await loads();
+    const presetSourceAtLoss = loadedBefore.at(-1);
+    expect(presetSourceAtLoss, 'a preset was loaded').toBeTruthy();
+    const presetAtLoss = await butterchurnPreset(frame);
+    expect(await loseSceneWebGLContext(sandbox, 'webgl2')).toBe(true);
+
+    // A fresh Butterchurn (new canvas, live WebGL2 context) replaces the dead one and renders...
+    expect(await waitForFreshWebGLCanvas(sandbox, 30000, 'webgl2')).toBe(true);
+    expect(await frame.locator('canvas').count()).toBe(1);
+    expect(await renderFramesWhilePumping(page, sandbox, 30, 'butterchurn')).toBeGreaterThan(0);
+    expect((await readCanvas(frame)).contextLost).toBe(false);
+    // ...and loaded the preset that was running at the loss, not another one
+    const reloads = (await loads()).slice(loadedBefore.length).map((p) => p === presetSourceAtLoss);
+    expect(reloads.length, 'the rebuilt scene loaded a preset').toBeGreaterThan(0);
+    expect(reloads, 'presets loaded after the loss: same as at the loss?').not.toContain(false);
+    // The settings UI still shows it
+    expect(await butterchurnPreset(frame)).toBe(presetAtLoss);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('repeated WebGL context loss rebuilds once, and again only after a scene switch', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    await installRafCounter(sandbox);
+    const giveUpWarnings: string[] = [];
+    page.on('console', (msg) => {
+        if (msg.type() === 'warning' && /WebGL context lost again/.test(msg.text())) giveUpWarnings.push(msg.text());
+    });
+    await switchScene(page, frame, sceneNames.CircleBurst);
+
+    // A GPU that stays unavailable: every rebuilt scene canvas loses its context at once
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __rebuilds: number; __gpuDown: MutationObserver };
+        w.__rebuilds = 0;
+        w.__gpuDown = new MutationObserver((records) => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    if (!(node instanceof HTMLCanvasElement)) continue;
+                    w.__rebuilds++;
+                    node.getContext('webgl')?.getExtension('WEBGL_lose_context')?.loseContext();
+                }
+            }
+        });
+        w.__gpuDown.observe(document.body, { childList: true });
+    });
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+
+    const rebuilds = () => sandbox.evaluate(() => (window as unknown as { __rebuilds: number }).__rebuilds);
+    // One rebuild (1 s later); its loss gives up instead of rebuilding again
+    await expect.poll(rebuilds, { timeout: 10_000 }).toBe(1);
+    await expect.poll(() => giveUpWarnings.length, { timeout: 10_000 }).toBe(1);
+    // The window isn't frozen and no further rebuilds happen
+    expect(await renderFramesWhilePumping(page, sandbox, 240)).toBeGreaterThan(0);
+    expect(await rebuilds()).toBe(1);
+    expect(giveUpWarnings).toHaveLength(1);
+
+    // Once the GPU is back, switching scene works again...
+    await sandbox.evaluate(() => (window as unknown as { __gpuDown: MutationObserver }).__gpuDown.disconnect());
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    expect(await waitForFreshWebGLCanvas(sandbox, 5000)).toBe(true);
+    expect(await renderFramesWhilePumping(page, sandbox, 30)).toBeGreaterThan(0);
+
+    // ...and the switch started a new episode: the next loss is rebuilt again
+    await markAllCanvases(sandbox);
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+    expect(await waitForFreshWebGLCanvas(sandbox, 8000)).toBe(true);
+    expect(giveUpWarnings).toHaveLength(1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('switching scene while a context-loss rebuild is pending does not rebuild the new scene', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    await switchScene(page, frame, sceneNames.CircleBurst);
+    // Lose the context and wait until the (async) loss event has been dispatched
+    await sandbox.evaluate(() => {
+        document.addEventListener(
+            'webglcontextlost',
+            () => {
+                (window as unknown as { __lost: boolean }).__lost = true;
+            },
+            true,
+        );
+    });
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+    await sandbox.waitForFunction(() => (window as unknown as { __lost?: boolean }).__lost === true);
+
+    // The user picks another scene before the rebuild (1 s later) runs
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    expect(await waitForFreshWebGLCanvas(sandbox, 5000)).toBe(true);
+
+    // That healthy scene is left alone: its canvas is not replaced by a pending rebuild
+    await markAllCanvases(sandbox);
+    await page.waitForTimeout(2500);
+    expect(
+        await sandbox.evaluate(() => [...document.querySelectorAll('canvas')].map((c) => c.dataset.testMarker === '1')),
+    ).toEqual([true]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 // Capture-source dropdown coverage — fake mic via Chromium flags (no real audio hardware)
 test.describe('capture source live switching', () => {
     let captureContext: BrowserContext;

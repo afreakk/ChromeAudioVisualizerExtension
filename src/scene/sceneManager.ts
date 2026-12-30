@@ -13,6 +13,12 @@ export class SceneManager {
     private scene: IScene | null = null;
     private buildingScene = false;
     private bufferedAudioData: IAudioDataDto | null = null;
+    private sceneSettings: ISceneSetting = {};
+
+    /** Settings the current scene was built with or last updated with. */
+    get currentSettings(): ISceneSetting {
+        return this.sceneSettings;
+    }
     private latencyStats = {
         count: 0,
         total: 0,
@@ -64,11 +70,13 @@ export class SceneManager {
         if (this.buildingScene) {
             return;
         }
+        this.sceneSettings = settings;
         this.scene.updateSettings(settings);
     }
 
     setScene(scene: IScene, settings: ISceneSetting) {
         const newScene = scene;
+        this.sceneSettings = settings;
         this.buildingScene = true;
         // The new scene shows the notice again if it needs WebGL and can't get it
         hideWebGlUnavailableNotice();
