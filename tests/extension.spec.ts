@@ -1698,7 +1698,7 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
 });
 
 /** A dat.gui row in `target`, by its label. */
-function guiRow(target: Page | Frame, label: string) {
+function datGuiRow(target: Page | Frame, label: string) {
     return target
         .locator('.dg li.cr')
         .filter({ has: target.locator('.property-name', { hasText: new RegExp(`^${label}$`) }) });
@@ -1706,7 +1706,7 @@ function guiRow(target: Page | Frame, label: string) {
 
 /** What a dat.gui row shows: a checkbox's state, else its input's or dropdown's value. */
 async function guiValue(target: Page | Frame, label: string): Promise<string | boolean | null> {
-    return guiRow(target, label).evaluate((row) => {
+    return datGuiRow(target, label).evaluate((row) => {
         const checkbox = row.querySelector('input[type=checkbox]') as HTMLInputElement | null;
         if (checkbox) return checkbox.checked;
         return (row.querySelector('input, select') as HTMLInputElement | HTMLSelectElement | null)?.value ?? null;
@@ -1715,7 +1715,7 @@ async function guiValue(target: Page | Frame, label: string): Promise<string | b
 
 /** Change a dat.gui number field or checkbox as a user does. */
 async function setGuiValue(target: Page | Frame, label: string, value: number | boolean) {
-    await guiRow(target, label).evaluate((row, v) => {
+    await datGuiRow(target, label).evaluate((row, v) => {
         const checkbox = row.querySelector('input[type=checkbox]') as HTMLInputElement | null;
         if (checkbox) {
             if (checkbox.checked !== v) checkbox.click();
@@ -1732,7 +1732,7 @@ async function openSettingsPopOut(sandbox: Frame): Promise<Page> {
     const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
     await clickGuiButton(sandbox, 'Open settings in Window');
     const popup = await opened;
-    await expect(guiRow(popup, 'preset')).toHaveCount(1);
+    await expect(datGuiRow(popup, 'preset')).toHaveCount(1);
     return popup;
 }
 
@@ -1766,7 +1766,7 @@ test('opening and closing the settings pop-out keeps the running scene and its s
     expect.soft(await sceneKept(), 'after opening the pop-out').toEqual({ builds: 0, canvases: 1, marked: 1 });
 
     await popup.close();
-    await expect(guiRow(sandbox, 'preset')).toHaveCount(1);
+    await expect(datGuiRow(sandbox, 'preset')).toHaveCount(1);
     expect.soft(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(preset);
     expect.soft(await guiValue(sandbox, 'blendLength'), 'embedded blendLength after closing').toBe('3');
     expect.soft(await guiValue(sandbox, 'cyclePresets'), 'embedded cyclePresets after closing').toBe(false);
@@ -1816,9 +1816,9 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
         return preset;
     });
     expect(cycled).toBeTruthy();
-    await expect(guiRow(popup, 'preset').locator('select'), 'pop-out follows the cycle').toHaveValue(cycled);
+    await expect(datGuiRow(popup, 'preset').locator('select'), 'pop-out follows the cycle').toHaveValue(cycled);
     await popup.close();
-    await expect(guiRow(sandbox, 'preset')).toHaveCount(1);
+    await expect(datGuiRow(sandbox, 'preset')).toHaveCount(1);
     expect(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(cycled);
     expect(await guiValue(sandbox, 'blendLength')).toBe('1');
 
