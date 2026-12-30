@@ -48,8 +48,12 @@ function sceneSwitched(sceneName: string) {
     clearTimeout(contextLossRebuildTimer);
     contextLossRebuildTimer = undefined;
     contextLossRebuilt = false;
-    // Measure the new scene's frame rate, not the old one's: drop old frames and the frame interval
-    // that spans the scene build
+    restartFpsMeasurement();
+}
+
+// Measure the new scene's frame rate, not the old one's: drop old frames and the frame interval
+// that spans the scene build
+function restartFpsMeasurement() {
     frameTimes.length = 0;
     lastFrameTime = Number.POSITIVE_INFINITY;
 }
@@ -197,6 +201,7 @@ document.addEventListener(
 function rebuildAfterContextLoss() {
     const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
     if (!createScene) return;
+    restartFpsMeasurement();
     // Current settings, so Butterchurn keeps its preset (preset cycling updates settings.preset in place)
     sceneManager.setScene(createScene(), sceneManager.currentSettings);
 }
@@ -320,8 +325,12 @@ function render() {
     const now = Date.now();
     if (now - lastFpsUpdate >= FPS_UPDATE_INTERVAL && frameTimes.length >= 30) {
         try {
-            // Calculate average frame time from recent frames
-            const avgFrameTime = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+            // Average frame time from recent frames, leaving out the slowest and fastest 10%, so one
+            // hitch (e.g. a shader compile on a Butterchurn preset change) does not lower the rate
+            const sorted = [...frameTimes].sort((a, b) => a - b);
+            const trim = Math.floor(sorted.length / 10);
+            const kept = sorted.slice(trim, sorted.length - trim);
+            const avgFrameTime = kept.reduce((a, b) => a + b, 0) / kept.length;
             const fps = Math.round(1000 / avgFrameTime);
             currentFps = fps;
 
