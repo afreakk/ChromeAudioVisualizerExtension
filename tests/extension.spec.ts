@@ -2182,6 +2182,62 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    test('F and N on a focused dropdown: no type-ahead jump; N picks a preset, F toggles fullscreen', async () => {
+        // A dropdown stays focused after a pick. Its type-ahead must not turn N into NeuralWeb, F into
+        // FrostFire or an 'f…' preset.
+        const key = 'audio-visualizer-settings-selectedScene';
+        const seed = await captureContext.newPage();
+        await seed.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        await seed.evaluate((k) => localStorage.setItem(k, JSON.stringify('Butterchurn')), key);
+        try {
+            const { seedPage, page, frame, errors } = await openViaAction();
+            const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
+            const focusSelect = (label: string) =>
+                frame.locator('body').evaluate((_body, l) => {
+                    const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
+                        (r) => r.querySelector('.property-name')?.textContent?.trim() === l,
+                    );
+                    const select = row?.querySelector('select') as HTMLSelectElement;
+                    select.focus();
+                    return document.activeElement === select ? select.value : null;
+                }, label);
+            const blur = () => frame.locator('body').evaluate(() => (document.activeElement as HTMLElement).blur());
+            const toggleFullscreenTwice = async () => {
+                await page.keyboard.press('f');
+                await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+                await page.keyboard.press('f');
+                await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+            };
+
+            // "Select Scene" focused
+            expect(await focusSelect('Select Scene')).toBe('Butterchurn');
+            const before = await butterchurnPreset(frame);
+            await page.keyboard.press('n');
+            await expect.poll(() => butterchurnPreset(frame)).not.toBe(before);
+            expect(await selectedSceneInUi(frame), 'N is no type-ahead to NeuralWeb').toBe('Butterchurn');
+            await toggleFullscreenTwice();
+            expect(await selectedSceneInUi(frame)).toBe('Butterchurn');
+            await blur();
+
+            // Preset dropdown focused (dat.gui doesn't update a focused dropdown, so read it after blur)
+            const shown = await focusSelect('preset');
+            expect(shown).toBeTruthy();
+            await page.keyboard.press('n');
+            await toggleFullscreenTwice();
+            expect(await butterchurnPreset(frame), 'no type-ahead jump in the preset dropdown').toBe(shown);
+            await blur();
+            await expect.poll(() => butterchurnPreset(frame)).not.toBe(shown);
+            expect(await selectedSceneInUi(frame)).toBe('Butterchurn');
+
+            expectNoUnexpectedErrors(errors);
+            await page.close();
+            await seedPage.close();
+        } finally {
+            await seed.evaluate((k) => localStorage.removeItem(k), key);
+            await seed.close();
+        }
+    });
+
     test('Tab→Mic switch through extension action: success ack and mic audio frames flow', async () => {
         const { seedPage, page: animationPage, frame, errors } = await openViaAction();
         await recordAcks(animationPage);
