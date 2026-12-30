@@ -85,7 +85,7 @@ export default defineBackground(() => {
 
     function stopStream() {
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
-        chrome.runtime.sendMessage(stopStreamMessage.toMessage());
+        chrome.runtime.sendMessage(stopStreamMessage.toMessage()).catch(() => {});
         streaming = false;
     }
 
@@ -111,10 +111,11 @@ export default defineBackground(() => {
     }
 
     /**
-     * Start capturing `targetTabId` for the already-open visualizer window. The stream id is
-     * requested first, so a tab that cannot be captured (chrome:// pages, the Web Store, a tab
-     * that is already captured) changes nothing. Holds restartInFlight so a capture-source
-     * restart from the dropdown cannot interleave; it gets a reject ack instead.
+     * Capture `targetTabId` for the already-open visualizer window, replacing the current tab
+     * capture if there is one. The stream id is requested before anything is stopped, so a tab
+     * that cannot be captured (chrome:// pages, the Web Store, a tab that is already captured)
+     * leaves the running capture alone. Holds restartInFlight so a capture-source restart from
+     * the dropdown cannot interleave; it gets a reject ack instead.
      */
     async function captureTabForOpenWindow(targetTabId: number): Promise<void> {
         restartInFlight = true;
@@ -122,6 +123,7 @@ export default defineBackground(() => {
         try {
             const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId });
             if (animationWindowId === null) return; // closed while we waited
+            if (streaming) stopStream();
             tabId = targetTabId;
             sendTabStream(streamId);
         } catch (error) {
@@ -129,6 +131,34 @@ export default defineBackground(() => {
             console.warn('Could not capture the clicked tab:', error);
         } finally {
             restartInFlight = false;
+        }
+    }
+
+    /**
+     * After the service worker was stopped and restarted, its in-memory state is gone while the
+     * visualizer window (and its capture, in the offscreen document) may still be running. Adopt
+     * that window, and the tab this extension is capturing, so a click focuses it instead of
+     * opening a second one.
+     */
+    async function adoptOpenAnimationWindow(): Promise<void> {
+        try {
+            const [context] = await chrome.runtime.getContexts({
+                contextTypes: [chrome.runtime.ContextType.TAB],
+                documentUrls: [chrome.runtime.getURL('animationWindow.html')],
+            });
+            if (!context || context.windowId < 0) return;
+            animationWindowId = context.windowId;
+            const captured = (await chrome.tabCapture.getCapturedTabs()).find(
+                (c) => c.status === 'active' || c.status === 'pending',
+            );
+            if (captured) {
+                tabId = captured.tabId;
+                activeCaptureSource = captureSource.tab;
+                streaming = true;
+            }
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: adoption failures should be visible in extension logs
+            console.warn('Could not look up an open visualizer window:', error);
         }
     }
 
@@ -142,11 +172,15 @@ export default defineBackground(() => {
         }
         actionInFlight = true;
         try {
+            if (animationWindowId === null) {
+                await adoptOpenAnimationWindow();
+            }
             if (animationWindowId !== null) {
-                // The window is already open. If its capture failed (e.g. started on a chrome:// or
-                // New Tab page), try the clicked tab in it instead of opening a second window.
+                // The window is already open. In Tab mode, capture the clicked tab if it is not the
+                // one being captured, or if the capture failed (e.g. started on a chrome:// or New
+                // Tab page). Microphone mode and a restart in flight are left alone.
                 if (
-                    !streaming &&
+                    (!streaming || tab.id !== tabId) &&
                     !restartInFlight &&
                     activeCaptureSource === captureSource.tab &&
                     tab.id !== undefined &&
