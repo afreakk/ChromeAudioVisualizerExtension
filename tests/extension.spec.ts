@@ -2239,6 +2239,58 @@ test.describe('capture source live switching', () => {
 
         await page.close();
     });
+
+    // Last in this block: it restarts the shared context's service worker.
+    test('closing the window after a service-worker restart stops capture', async () => {
+        const { seedPage, page, frame } = await openViaAction();
+        await recordAcks(page);
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(page))[0]?.success, { timeout: 15_000 }).toBe(true);
+
+        // Counted on an extension page: Playwright loses its handle on a restarted service worker.
+        const probe = await captureContext.newPage();
+        await probe.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        const audioFramesPerSecond = () =>
+            probe.evaluate(async () => {
+                let n = 0;
+                const count = (m: { action?: string }) => {
+                    if (m?.action === 'update-audio-data') n++;
+                };
+                chrome.runtime.onMessage.addListener(count);
+                await new Promise((r) => setTimeout(r, 1000));
+                chrome.runtime.onMessage.removeListener(count);
+                return n;
+            });
+        expect(await audioFramesPerSecond()).toBeGreaterThan(10);
+
+        // Stop the worker as Chrome may under memory pressure: its in-memory state (window id,
+        // streaming flag) is gone when an event wakes it again.
+        const cdp = await captureContext.newCDPSession(probe);
+        const statuses: string[] = [];
+        cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+            for (const v of versions) {
+                if (v.scriptURL.startsWith(`chrome-extension://${captureExtensionId}/`)) statuses.push(v.runningStatus);
+            }
+        });
+        await cdp.send('ServiceWorker.enable');
+        await cdp.send('ServiceWorker.stopAllWorkers');
+        await expect.poll(() => statuses.includes('stopped'), { timeout: 10_000 }).toBe(true);
+        await cdp.detach();
+        // Capture keeps running through the restart
+        expect(await audioFramesPerSecond()).toBeGreaterThan(10);
+
+        await page.close();
+        await expect.poll(audioFramesPerSecond, { timeout: 10_000 }).toBe(0);
+        await seedPage.close();
+        await probe.close();
+    });
 });
 
 // Regression coverage for #19: initiateStream() must release MediaStream tracks and close
