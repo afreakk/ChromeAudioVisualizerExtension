@@ -20,8 +20,6 @@ declare module 'butterchurn' {
             options?: {
                 width?: number;
                 height?: number;
-                mesh_width?: number;
-                mesh_height?: number;
                 pixelRatio?: number;
                 textureRatio?: number;
             },
