@@ -1,6 +1,13 @@
 import type { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
 import type { SetSceneSettingsEvent } from '@/src/scene/events/setSceneSettingsEvent';
 import type { IScene } from '@/src/scene/scene';
+import {
+    markCurrentSceneUnusable,
+    onSceneMarkedUnusable,
+    setCurrentScene,
+    UNUSABLE_SCENES_ACTION,
+    unusableScenesList,
+} from '@/src/scene/sceneHealth';
 import { SceneManager } from '@/src/scene/sceneManager';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
@@ -43,6 +50,7 @@ let contextLossRebuildTimer: ReturnType<typeof setTimeout> | undefined;
 let contextLossRebuilt = false;
 function sceneSwitched(sceneName: string) {
     currentSceneName = sceneName;
+    setCurrentScene(sceneName);
     // A scene switch replaces a scene whose context was lost: no rebuild needed, and the next loss
     // may rebuild again
     clearTimeout(contextLossRebuildTimer);
@@ -102,6 +110,9 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
                 sceneSwitched(setSceneMessage.data.sceneName);
                 sceneManager.setScene(createScene(), setSceneMessage.data.sceneSettings);
             }
+            // set-scene by postMessage comes from the pop-out settings window: tell it which
+            // scenes to skip when cycling (it opened after they were marked)
+            if (unusableScenesList().length > 0) postUnusableScenes(unusableScenesList());
             break;
         }
 
@@ -172,6 +183,8 @@ let lastContextLossTime = -Infinity;
 document.addEventListener(
     'webglcontextlost',
     () => {
+        // Scene cycling skips it from now on, even if the rebuild works
+        markCurrentSceneUnusable();
         if (contextLossRebuildTimer !== undefined) return;
         const now = Date.now(); // wall clock: performance.now() may not advance during system sleep
         if (now - lastContextLossTime >= CONTEXT_LOSS_EPISODE_MS) contextLossRebuilt = false;
@@ -217,6 +230,16 @@ window.addEventListener('butterchurn-preset-cycled', (event) => {
         );
     }
 });
+
+// Scenes that failed in this session: the embedded settings UI reads sceneHealth directly; the
+// pop-out settings window gets the list (animationWindow/main.js forwards target 'settings')
+function postUnusableScenes(sceneNames: string[]) {
+    window.sandboxEventMessageHolder?.source?.postMessage(
+        { target: messageTarget.settings, action: UNUSABLE_SCENES_ACTION, sceneNames },
+        { targetOrigin: window.sandboxEventMessageHolder.origin },
+    );
+}
+onSceneMarkedUnusable(postUnusableScenes);
 
 // FPS overlay state
 let showFpsOverlay = false;

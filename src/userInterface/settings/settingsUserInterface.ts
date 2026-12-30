@@ -1,5 +1,6 @@
 import * as dat from 'dat.gui';
 import { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
+import { isSceneUnusable } from '@/src/scene/sceneHealth';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
@@ -29,6 +30,8 @@ import { setSceneSettings } from './settingsManager';
 const DEFAULT_CYCLE_SECONDS = 60;
 // UI minimum: on machines without a GPU a Butterchurn build alone can take seconds
 const MIN_CYCLE_SECONDS = 15;
+// Maximum: setTimeout overflows above 2^31-1 ms (~24.8 days) and fires at once, every time
+const MAX_CYCLE_SECONDS = 3600;
 // Floor for a stored value, which only tests (or devtools) can set below MIN_CYCLE_SECONDS:
 // guards against 0, negative or non-numeric values switching scenes in a tight loop
 const MIN_STORED_CYCLE_SECONDS = 1;
@@ -36,7 +39,7 @@ const MIN_STORED_CYCLE_SECONDS = 1;
 function storedCycleSeconds(): number {
     const stored = loadSettings<number>('cycleScenesSeconds');
     if (typeof stored !== 'number' || !Number.isFinite(stored)) return DEFAULT_CYCLE_SECONDS;
-    return Math.max(MIN_STORED_CYCLE_SECONDS, stored);
+    return Math.min(MAX_CYCLE_SECONDS, Math.max(MIN_STORED_CYCLE_SECONDS, stored));
 }
 
 export class SettingsUserInterface {
@@ -147,6 +150,11 @@ export class SettingsUserInterface {
     }
     public buildScene() {
         this.gui = new dat.GUI();
+        // Using the panel (dragging a slider, typing a name, scrolling) restarts the countdown, so a
+        // scene switch never rebuilds the Scene Settings folder under the user's hands
+        for (const type of ['pointerdown', 'pointermove', 'keydown', 'input', 'change', 'wheel']) {
+            this.gui.domElement.addEventListener(type, () => this.restartCycleTimer(), { passive: true });
+        }
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
             this.generalSettingsFolder
@@ -228,6 +236,7 @@ export class SettingsUserInterface {
         this.generalSettingsFolder
             .add(this.cycleState, 'cycleSeconds')
             .min(MIN_CYCLE_SECONDS)
+            .max(MAX_CYCLE_SECONDS)
             .step(1)
             .name('Seconds per scene')
             .onChange((value: unknown) => {
@@ -319,19 +328,51 @@ export class SettingsUserInterface {
         if (!this.cycleState.cycleScenes || !this.gui) return;
         this.cycleTimer = setTimeout(() => {
             this.cycleTimer = undefined;
+            if (this.isTypingInPanel()) {
+                // e.g. a half-typed "New Scene Name": wait until the field loses focus
+                this.restartCycleTimer();
+                return;
+            }
             this.cycleToNextScene();
         }, this.cycleState.cycleSeconds * 1000);
     }
 
+    private isTypingInPanel(): boolean {
+        const active = document.activeElement;
+        return (
+            active instanceof HTMLInputElement &&
+            active.type === 'text' &&
+            this.gui !== null &&
+            this.gui.domElement.contains(active)
+        );
+    }
+
     /** Pick the next built-in scene (sceneNames order) in the scene dropdown, as a user would: it
-     *  persists selectedScene and switches scene through the dropdown's onChange. */
+     *  persists selectedScene and switches scene through the dropdown's onChange. Skips scenes that
+     *  failed in this session (sceneHealth); with none left, stays put. */
     private cycleToNextScene(): void {
         if (!this.sceneSelectorController) return;
         const from = this.sceneNames.includes(this.currentSceneKey)
             ? this.currentSceneKey
             : (this.currentBaseScene ?? this.sceneNames[0]);
-        const next = this.sceneNames[(this.sceneNames.indexOf(from) + 1) % this.sceneNames.length];
+        const fromIndex = this.sceneNames.indexOf(from);
+        let next: string | undefined;
+        for (let step = 1; step < this.sceneNames.length; step++) {
+            const candidate = this.sceneNames[(fromIndex + step) % this.sceneNames.length];
+            if (!isSceneUnusable(candidate)) {
+                next = candidate;
+                break;
+            }
+        }
+        if (next === undefined) {
+            this.restartCycleTimer();
+            return;
+        }
         this.sceneSelectorController.setValue(next);
+        // dat.gui skips updating a focused <select> (issue #552), e.g. right after a manual pick:
+        // set it directly, or it shows the old scene and picking that one does nothing
+        const select = this.sceneSelectorController.domElement.querySelector('select');
+        if (select instanceof HTMLSelectElement) select.value = next;
     }
 
     private setScene(sceneKey: string) {

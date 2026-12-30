@@ -1,9 +1,12 @@
+import { markCurrentSceneUnusable } from '@/src/scene/sceneHealth';
+
 const NOTICE_ID = 'webgl-unavailable-notice';
 
 /** Explain a blank window: the current scene needs WebGL and the browser gives none (GPU
  *  acceleration off, Chrome on macOS/Linux has no software WebGL fallback any more, only WebGL2
  *  missing, or Chrome blocked WebGL after GPU errors). */
 export function showWebGlUnavailableNotice(): void {
+    markCurrentSceneUnusable();
     if (document.getElementById(NOTICE_ID)) return;
     const notice = document.createElement('div');
     notice.id = NOTICE_ID;

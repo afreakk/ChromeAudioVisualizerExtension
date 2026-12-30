@@ -8,6 +8,7 @@ import {
     streamType,
 } from '@/src/utils/eventMessage';
 import { hideWebGlUnavailableNotice } from '@/src/utils/webGlNotice';
+import { markCurrentSceneUnusable } from './sceneHealth';
 
 export class SceneManager {
     private scene: IScene | null = null;
@@ -102,6 +103,7 @@ export class SceneManager {
                 this.scene.updateSettings(settings);
             }
         } catch (_error) {
+            markCurrentSceneUnusable();
             console.error('Failed to build scene:', _error);
         } finally {
             const animationWindowCreated = new StartStreamEvent(

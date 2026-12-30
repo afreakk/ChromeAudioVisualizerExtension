@@ -1872,6 +1872,8 @@ test('cycle scenes: moves to the next built-in scene on a timer, a manual pick r
             );
             const select = row?.querySelector('select') as HTMLSelectElement;
             const pickIndex = w.__switches.length;
+            // A user's pick leaves the <select> focused, where dat.gui skips display updates
+            select.focus();
             select.value = pick;
             select.dispatchEvent(new Event('change'));
             await waitForSwitch(pickIndex + 1);
@@ -1902,7 +1904,8 @@ test('cycle scenes: moves to the next built-in scene on a timer, a manual pick r
         expect(switches[i].t - switches[i - 1].t, report).toBeGreaterThanOrEqual(CYCLE_TEST_MS * 0.9);
     }
 
-    // Each automatic switch persists like a manual pick; the dropdown shows it
+    // Each automatic switch persists like a manual pick; the dropdown shows it (still focused)
+    expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('SELECT');
     const last = switches[switches.length - 1].name;
     expect(await storedSetting(page, 'selectedScene')).toBe(JSON.stringify(last));
     expect(await selectedSceneInUi(frame)).toBe(last);
@@ -1917,7 +1920,7 @@ test('cycle scenes: moves to the next built-in scene on a timer, a manual pick r
     await page.close();
 });
 
-test('cycle scenes is off by default: the scene stays put; the seconds box enforces 15 s', async () => {
+test('cycle scenes is off by default: the scene stays put; the seconds box enforces 15-3600 s', async () => {
     // Short interval stored, but Cycle scenes never turned on
     await seedLocalStorage({ cycleScenesSeconds: String(CYCLE_TEST_SECONDS) });
     const { page, frame, errors } = await openAnimationPage();
@@ -1936,8 +1939,123 @@ test('cycle scenes is off by default: the scene stays put; the seconds box enfor
     await seconds.fill('3');
     await seconds.press('Enter');
     await expect.poll(() => storedSetting(page, 'cycleScenesSeconds')).toBe('15');
+    // ...and a longer one than an hour stores 3600 (setTimeout overflows past ~24.8 days)
+    await seconds.fill('3000000');
+    await seconds.press('Enter');
+    await expect.poll(() => storedSetting(page, 'cycleScenesSeconds')).toBe('3600');
 
     expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('cycle scenes: a stored interval past the setTimeout limit does not switch nonstop', async () => {
+    // 3,000,000 s overflows setTimeout's 32-bit delay, which then fires at once, every time
+    await seedLocalStorage({ cycleScenes: 'true', cycleScenesSeconds: '3000000' });
+    const { page, frame, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    await recordSceneSwitches(sandbox);
+    await page.waitForTimeout(3000);
+    expect(await sceneSwitches(sandbox)).toEqual([]);
+    expect(await cycleSetting(frame, 'Seconds per scene').inputValue()).toBe('3600');
+    await expect(frame.locator('canvas')).toHaveCount(1);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('cycle scenes waits while the user types in the panel', async () => {
+    await seedLocalStorage({ cycleScenes: 'true', cycleScenesSeconds: String(CYCLE_TEST_SECONDS) });
+    const { page, frame, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    await recordSceneSwitches(sandbox);
+
+    // Half-type a name for a custom scene: no switch rebuilds the panel under the user
+    await frame
+        .locator('.dg li.title')
+        .filter({ hasText: /^Custom Scenes$/ })
+        .click();
+    const name = cycleSetting(frame, 'New Scene Name');
+    await name.pressSequentially('party', { delay: 50 });
+    const before = (await sceneSwitches(sandbox)).length;
+    await page.waitForTimeout(CYCLE_TEST_MS * 2.5);
+    expect((await sceneSwitches(sandbox)).length, 'switches while typing').toBe(before);
+    await expect(name).toHaveValue('party');
+
+    // Leaving the field lets cycling go on
+    await name.evaluate((input) => (input as HTMLInputElement).blur());
+    await expect.poll(async () => (await sceneSwitches(sandbox)).length, { timeout: 15_000 }).toBeGreaterThan(before);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+/** Pick a scene in the "Select Scene" dropdown of the embedded UI (sandbox) or the pop-out. */
+async function pickScene(target: Page | Frame, sceneName: string) {
+    await target.evaluate((name) => {
+        const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
+            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+        );
+        const select = row?.querySelector('select') as HTMLSelectElement;
+        select.value = name;
+        select.dispatchEvent(new Event('change'));
+    }, sceneName);
+}
+
+test('cycle scenes skips scenes that failed in this session, also from the pop-out window', async () => {
+    // Without WebGL, PsychedelicCube (WebGL) shows the notice: cycling skips it once seen
+    await seedLocalStorage({
+        selectedScene: JSON.stringify(sceneNames.ParticleCircle),
+        cycleScenes: 'true',
+        cycleScenesSeconds: String(CYCLE_TEST_SECONDS),
+    });
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(disableWebGl);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    const sandbox = getSandboxFrame(page);
+    await recordSceneSwitches(sandbox);
+
+    await pickScene(sandbox, sceneNames.PsychedelicCube);
+    await expect(frame.locator('#webgl-unavailable-notice')).toBeVisible();
+    await pickScene(sandbox, sceneNames.ParticleCircle);
+    const afterPick = (await sceneSwitches(sandbox)).length;
+    await expect
+        .poll(async () => (await sceneSwitches(sandbox)).length, { timeout: 15_000 })
+        .toBeGreaterThan(afterPick);
+    // Next after ParticleCircle is PsychedelicCube; it was skipped
+    expect((await sceneSwitches(sandbox))[afterPick].name).toBe(sceneNames.AudioTerrain);
+
+    // The pop-out learns the list from the sandbox when it sends its first set-scene
+    const popupPromise = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await popupPromise;
+    const popupErrors = collectErrors(popup);
+    await expect(cycleSetting(popup, 'Cycle scenes')).toBeChecked();
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // The list arrives in reply to the pop-out's first set-scene
+    await page.waitForTimeout(1000);
+    const beforePopupPick = (await sceneSwitches(sandbox)).length;
+    await pickScene(popup, sceneNames.ParticleCircle);
+    const popupPickIndex = async () =>
+        (await sceneSwitches(sandbox)).findIndex(
+            (sw, k) => k >= beforePopupPick && sw.name === sceneNames.ParticleCircle,
+        );
+    await expect.poll(popupPickIndex).toBeGreaterThanOrEqual(0);
+    const pickIndex = await popupPickIndex();
+    await expect
+        .poll(async () => (await sceneSwitches(sandbox)).length, { timeout: 15_000 })
+        .toBeGreaterThan(pickIndex + 1);
+    const names = (await sceneSwitches(sandbox)).map((sw) => sw.name);
+    expect(names[pickIndex + 1], names.join(', ')).toBe(sceneNames.AudioTerrain);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await popup.close();
     await page.close();
 });
 
