@@ -47,6 +47,8 @@ export class Butterchurn implements IScene {
         if (!settings.cyclePresets) {
             if (this.cyclePresetInterval !== null) {
                 clearInterval(this.cyclePresetInterval);
+                // Forget it, so turning cycling back on re-arms it even with the same cycleSeconds
+                this.cyclePresetInterval = null;
             }
         } else if (settings.cycleSeconds !== this.lastCycleSeconds || this.cyclePresetInterval === null) {
             if (this.cyclePresetInterval !== null) {

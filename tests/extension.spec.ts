@@ -1439,6 +1439,58 @@ test('sandbox settings writes reach localStorage via proxy', async () => {
     await page.close();
 });
 
+test('butterchurn preset cycling resumes after it is turned off and on again', async () => {
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // The scene announces each automatic preset change on the sandbox window.
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycled: string[] };
+        w.__cycled = [];
+        window.addEventListener('butterchurn-preset-cycled', (e) => w.__cycled.push((e as CustomEvent<string>).detail));
+    });
+    const cycleCount = () => sandbox.evaluate(() => (window as unknown as { __cycled: string[] }).__cycled.length);
+    const preset = await butterchurnPreset(frame);
+    expect(preset, 'Butterchurn settings UI shows a preset').toBeTruthy();
+    // The external settings window's path: each change arrives as a fresh settings object.
+    const sendSettings = (cyclePresets: boolean) =>
+        postToSandbox(page, {
+            target: 'animation',
+            action: 'set-scene-settings',
+            sceneSettings: { preset, blendLength: 0, cycleSeconds: 1, cyclePresets },
+        });
+
+    await sendSettings(true);
+    await expect.poll(cycleCount, { timeout: 10000, message: 'cycling starts' }).toBeGreaterThan(0);
+
+    // A tick may already be due when the off message lands: take the baseline once no preset change
+    // has happened for 2 s, which a still-running 1 s interval never allows.
+    await sendSettings(false);
+    const offSince = Date.now();
+    let afterOff = await cycleCount();
+    let quietSince = Date.now();
+    while (Date.now() - quietSince < 2000) {
+        expect(Date.now() - offSince, 'no cycling while turned off').toBeLessThan(8000);
+        await page.waitForTimeout(100);
+        const count = await cycleCount();
+        if (count !== afterOff) {
+            afterOff = count;
+            quietSince = Date.now();
+        }
+    }
+
+    await sendSettings(true);
+    await expect
+        .poll(cycleCount, { timeout: 10000, message: 'cycling resumes after turning it back on' })
+        .toBeGreaterThan(afterOff);
+    // One interval, not two: about one preset change per second.
+    const resumed = await cycleCount();
+    await page.waitForTimeout(3000);
+    expect((await cycleCount()) - resumed, 'preset changes in 3 s at cycleSeconds 1').toBeLessThanOrEqual(4);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn preset cycle updates settings state', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
