@@ -24,7 +24,17 @@ export enum messageAction {
     primeMicrophone = 'prime-microphone',
     primeMicrophoneFailed = 'prime-microphone-failed',
     micPrimeSucceeded = 'mic-prime-succeeded',
+    keepAlive = 'keep-alive',
 }
+/**
+ * Per-frame audio goes offscreen → animation window over this BroadcastChannel, not chrome.runtime:
+ * a runtime message is dispatched through the browser process to every extension context (the
+ * service worker included) and opens a message channel each time. Offscreen posts the analyser
+ * Uint8Arrays; the animation window converts them to number[] before relaying to the sandbox.
+ * Offscreen sends a 1 Hz `keepAlive` runtime message to background instead, so the service worker
+ * keeps getting events while capture runs.
+ */
+export const audioChannelName = 'cave-audio';
 export enum streamType {
     butterChurn = 'butterChurn',
     normal = 'singleChannel',

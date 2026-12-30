@@ -54,11 +54,12 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 | leak, rapid switching, WebGL context limit | canvases leak, rapid switches crash, or a WebGL scene cannot get a live context after 42 builds |
 | malformed audio, non-existent scene, non-animation targets | bad input breaks the scene for good, or replaces the current scene |
 | persistence, custom presets, stale/malformed settings, settings proxy, preset cycle | stored selection or presets are not applied, bad stored values break startup, or sandbox settings writes do not reach localStorage |
-| capture source (3) | Tab→Mic does not ack or deliver mic frames, a concurrent restart is not rejected, or mic denial does not fall back to Tab |
+| capture source (6) | Tab→Mic does not ack or deliver mic frames, a concurrent restart is not rejected, or mic denial does not fall back to Tab; audio goes over `chrome.runtime` or misses the sandbox, the service worker gets no ~1 Hz keep-alive, closing the window leaves capture or the keep-alive running, or a stopped service worker is not woken again |
 
 ## What cannot be tested this way
 
 - **Real tab capture**: dispatching `chrome.action.onClicked` from the test does not grant the activeTab invocation `chrome.tabCapture.getMediaStreamId()` needs, so tab streams never start. Microphone capture works with Chromium's fake device.
+- **Service-worker idle shutdown**: headless and test Chromium did not idle the worker out even without messages (76 s observed), so the keep-alive is only checked by count and by waking a worker stopped through CDP. A long real-Chrome session (chrome://serviceworker-internals) is the real check.
 - **Looks**: the suite checks that scenes draw and react, not that they look right.
 - **Partial scene settings**: an app hazard, not covered. `SceneManager.setScene` skips `updateSettings()` for `{}` (WebGL scenes then draw black); `SceneManager.updateSettings` passes `{}` or a partial object on as the scene's whole settings, leaving fields undefined; a stored preset missing a field throws in dat.gui. Tests send full settings, as the settings UI does.
 

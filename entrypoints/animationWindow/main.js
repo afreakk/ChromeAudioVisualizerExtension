@@ -1,4 +1,4 @@
-import { messageAction, messageTarget } from '@/src/utils/eventMessage';
+import { audioChannelName, messageAction, messageTarget } from '@/src/utils/eventMessage';
 import { STORAGE_PREFIX } from '@/src/utils/settings';
 
 let theFrame = null;
@@ -55,6 +55,31 @@ window.addEventListener('load', function () {
         '*',
     );
 });
+
+// Per-frame audio from offscreen arrives on a BroadcastChannel as Uint8Arrays. Scenes expect number[],
+// so convert here, once, into reused plain arrays (postMessage copies them synchronously). Relaying
+// the channel's cloned object as-is cost the sandbox 2.5-3.5 ms per Butterchurn frame to deserialize.
+const plainAudioArrays = new Map();
+function toPlainArray(key, src) {
+    let dst = plainAudioArrays.get(key);
+    if (!dst || dst.length !== src.length) {
+        dst = new Array(src.length).fill(0);
+        plainAudioArrays.set(key, dst);
+    }
+    for (let i = 0; i < src.length; i++) {
+        dst[i] = src[i];
+    }
+    return dst;
+}
+new BroadcastChannel(audioChannelName).onmessage = (e) => {
+    const message = e.data;
+    if (message?.action !== messageAction.updateAudioData || !message.audioData) return;
+    const audioData = {};
+    for (const [key, value] of Object.entries(message.audioData)) {
+        audioData[key] = ArrayBuffer.isView(value) ? toPlainArray(key, value) : value;
+    }
+    theFrame?.contentWindow?.postMessage({ target: message.target, action: message.action, audioData }, '*');
+};
 
 chrome.runtime.onMessage.addListener((message) => {
     if (message.target === messageTarget.animation && message.action === messageAction.primeMicrophone) {

@@ -2092,11 +2092,46 @@ test.describe('capture source live switching', () => {
             chrome.runtime.onMessage.addListener((m: Ack & { action?: string }) => {
                 if (m?.action === 'restart-capture-ack') {
                     w.__acks.push({ nonce: m.nonce ?? '', success: m.success ?? false, activeSource: m.activeSource });
-                } else if (m?.action === 'update-audio-data') {
-                    w.__audioFrameCount++;
                 }
             });
+            // Audio frames come from offscreen on a BroadcastChannel, not chrome.runtime
+            new BroadcastChannel('cave-audio').onmessage = (e) => {
+                if (e.data?.action === 'update-audio-data') w.__audioFrameCount++;
+            };
         });
+    }
+
+    /** Pick Microphone in the embedded dropdown and wait for the successful ack (needs recordAcks). */
+    async function switchToMicrophone(page: Page, frame: FrameLocator) {
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement | null;
+            if (!select) throw new Error('capture source select not found');
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(page))[0]?.success, { timeout: 15_000 }).toBe(true);
+    }
+
+    /** An extension page that counts offscreen's audio frames on the BroadcastChannel. It outlives the
+     *  animation window, and Playwright loses its handle on a restarted service worker. */
+    async function openAudioProbe() {
+        const probe = await captureContext.newPage();
+        await probe.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        const framesPerSecond = () =>
+            probe.evaluate(async () => {
+                let n = 0;
+                const channel = new BroadcastChannel('cave-audio');
+                channel.onmessage = (e) => {
+                    if (e.data?.action === 'update-audio-data') n++;
+                };
+                await new Promise((r) => setTimeout(r, 1000));
+                channel.close();
+                return n;
+            });
+        return { probe, framesPerSecond };
     }
 
     const readAcks = (page: Page) => page.evaluate(() => (window as unknown as { __acks: Ack[] }).__acks);
@@ -2150,7 +2185,7 @@ test.describe('capture source live switching', () => {
 
         // Audio frames must continue flowing on the mic stream after the switch. The fake mic
         // (--use-fake-device-for-media-stream) drives getUserMedia in the offscreen document,
-        // and offscreen's capture loop emits update-audio-data on the runtime bus.
+        // and offscreen's capture loop posts update-audio-data on the audio BroadcastChannel.
         const beforeCount = await countFrames();
         await expect
             .poll(async () => (await countFrames()) - beforeCount, { timeout: 15_000 })
@@ -2238,6 +2273,108 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors, [denial]);
 
         await page.close();
+    });
+
+    test('audio reaches the sandbox off chrome.runtime; the service worker gets a ~1 Hz keep-alive instead', async () => {
+        const { seedPage, page, frame, errors } = await openViaAction();
+        await recordAcks(page);
+        await switchToMicrophone(page, frame);
+        const sw = await getServiceWorker(captureContext);
+
+        const windowMs = 5000;
+        const [atServiceWorker, atSandbox] = await Promise.all([
+            sw.evaluate(async (ms) => {
+                const seen = { keepAlive: 0, audio: 0 };
+                const count = (m: { action?: string }) => {
+                    if (m?.action === 'keep-alive') seen.keepAlive++;
+                    if (m?.action === 'update-audio-data') seen.audio++;
+                };
+                chrome.runtime.onMessage.addListener(count);
+                await new Promise((r) => setTimeout(r, ms));
+                chrome.runtime.onMessage.removeListener(count);
+                return seen;
+            }, windowMs),
+            frame.locator('body').evaluate(async (_body, ms) => {
+                let n = 0;
+                const count = (e: MessageEvent) => {
+                    if (e.data?.action === 'update-audio-data' && Array.isArray(e.data.audioData?.timeByteArray)) n++;
+                };
+                window.addEventListener('message', count);
+                await new Promise((r) => setTimeout(r, ms));
+                window.removeEventListener('message', count);
+                return n;
+            }, windowMs),
+        ]);
+
+        // Audio still reaches the scene as number[] at the capture rate (>= 30/s; loose for slow CI)
+        expect(atSandbox).toBeGreaterThan(10 * (windowMs / 1000));
+        // ...but none of it goes through the service worker
+        expect(atServiceWorker.audio).toBe(0);
+        // The keep-alive comes about once a second
+        expect(atServiceWorker.keepAlive).toBeGreaterThanOrEqual(3);
+        expect(atServiceWorker.keepAlive).toBeLessThanOrEqual(7);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('closing the window stops capture and the keep-alive', async () => {
+        const { seedPage, page, frame } = await openViaAction();
+        await recordAcks(page);
+        await switchToMicrophone(page, frame);
+        const { probe, framesPerSecond } = await openAudioProbe();
+        expect(await framesPerSecond()).toBeGreaterThan(10);
+
+        await page.close();
+        await expect.poll(framesPerSecond, { timeout: 10_000 }).toBe(0);
+        // Nothing keeps the service worker busy once capture is off
+        const sw = await getServiceWorker(captureContext);
+        const keepAlives = await sw.evaluate(async () => {
+            let n = 0;
+            const count = (m: { action?: string }) => {
+                if (m?.action === 'keep-alive') n++;
+            };
+            chrome.runtime.onMessage.addListener(count);
+            await new Promise((r) => setTimeout(r, 2500));
+            chrome.runtime.onMessage.removeListener(count);
+            return n;
+        });
+        expect(keepAlives).toBe(0);
+        await seedPage.close();
+        await probe.close();
+    });
+
+    // Last in this block: it restarts the shared context's service worker.
+    test('after a service-worker stop, the keep-alive wakes it again and audio keeps flowing', async () => {
+        const { seedPage, page, frame } = await openViaAction();
+        await recordAcks(page);
+        await switchToMicrophone(page, frame);
+        const { probe, framesPerSecond } = await openAudioProbe();
+        expect(await framesPerSecond()).toBeGreaterThan(10);
+
+        // Stop the worker as Chrome does when it is idle. Audio no longer passes through it, so only
+        // the keep-alive (or another runtime message) can start it again.
+        const cdp = await captureContext.newCDPSession(probe);
+        const statuses: string[] = [];
+        cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+            for (const v of versions) {
+                if (v.scriptURL.startsWith(`chrome-extension://${captureExtensionId}/`)) statuses.push(v.runningStatus);
+            }
+        });
+        await cdp.send('ServiceWorker.enable');
+        await cdp.send('ServiceWorker.stopAllWorkers');
+        await expect.poll(() => statuses.includes('stopped'), { timeout: 10_000 }).toBe(true);
+        const stoppedAt = statuses.lastIndexOf('stopped');
+        await expect.poll(() => statuses.slice(stoppedAt + 1).includes('running'), { timeout: 5_000 }).toBe(true);
+        await cdp.detach();
+        expect(await framesPerSecond()).toBeGreaterThan(10);
+
+        // Closing the window after the restart is not asserted here: background loses its in-memory
+        // window id on a restart, so capture keeps running (pre-existing; fixed by PR #49).
+        await page.close();
+        await seedPage.close();
+        await probe.close();
     });
 });
 

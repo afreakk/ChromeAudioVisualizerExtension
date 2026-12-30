@@ -130,6 +130,13 @@ export default defineBackground(() => {
             return;
         }
 
+        // 1 Hz from offscreen while capturing. Receiving it is the point: each event resets the service
+        // worker's idle timer, so this in-memory state survives a long session (audio itself goes
+        // over a BroadcastChannel, which the service worker does not see).
+        if (message.action === messageAction.keepAlive) {
+            return;
+        }
+
         // Handle offscreen stream-recovery request (hot-reload / retry path).
         if (message.action === messageAction.initiateStream) {
             if (animationWindowId === null) {
