@@ -3,16 +3,16 @@ import { NOTICE_LOOK } from './webGlNotice';
 
 const NOTICE_ID = 'no-audio-notice';
 
-const RESTART_HINT = 'Close this window, then click the extension icon on the tab that plays sound.';
+const RESTART_HINT = 'Click the extension icon on the tab that plays sound.';
 
 const MESSAGES: Record<audioProblem, string> = {
     [audioProblem.tabCaptureFailed]: `Couldn't capture this tab's audio. Some pages can't be captured, like chrome:// pages, the Chrome Web Store and the new tab page. ${RESTART_HINT}`,
     [audioProblem.recoveryFailed]: `The audio stopped and couldn't be restarted. ${RESTART_HINT}`,
     [audioProblem.tabClosed]: `The captured tab was closed or stopped, so there's no audio. ${RESTART_HINT}`,
     [audioProblem.micEnded]:
-        "The microphone stopped sending audio. Check that it's connected, then close this window and start the visualizer again.",
+        "The microphone stopped sending audio. Check that it's connected, then switch Capture source to Current tab and back to Microphone.",
     [audioProblem.noSoundYet]:
-        'No sound yet. Play something in this tab, or close this window and start the visualizer from the tab that plays sound.',
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.',
 };
 
 /** Say why the visuals don't react: audio capture failed or stopped. Small, at the top, with a

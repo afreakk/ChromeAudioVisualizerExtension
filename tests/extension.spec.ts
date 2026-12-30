@@ -891,7 +891,9 @@ test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first 
     await sendFrameViaRuntime(sw, silence, 0);
     await expect(notice).toBeVisible();
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
-    await expect(notice).toContainText('No sound yet. Play something in this tab');
+    await expect(notice).toContainText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.',
+    );
 
     // The quietest possible sound removes it
     await sendFrameViaRuntime(sw, quiet, 0);
@@ -2267,6 +2269,7 @@ test.describe('capture source live switching', () => {
         await expect(notice).toBeVisible({ timeout: 10_000 });
         await expect(notice).toHaveAttribute('data-problem', 'tab-capture-failed');
         await expect(notice).toContainText("Couldn't capture this tab's audio");
+        await expect(notice).toContainText('Click the extension icon on the tab that plays sound.');
         // Small and at the top, not over the middle of the visuals
         const box = await notice.boundingBox();
         expect(box?.y).toBeLessThan(100);
