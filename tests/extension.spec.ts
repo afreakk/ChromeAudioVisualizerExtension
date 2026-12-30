@@ -2228,6 +2228,10 @@ test.describe('capture source live switching', () => {
     });
 
     test('a failed tab capture is explained in the window; the notice goes when audio starts', async () => {
+        // Fresh offscreen document, as after a browser start. An earlier test's offscreen remembers the
+        // mic source and restarts it on the next start-stream, which (correctly) hides the notice.
+        const sw0 = await getServiceWorker(captureContext);
+        await sw0.evaluate(() => chrome.offscreen.closeDocument().catch(() => {}));
         const { seedPage, page, frame, errors } = await openViaAction();
         // Tab capture fails here (see the Tab→Mic test): what a user sees on a chrome:// page.
         const notice = page.locator('#no-audio-notice');
