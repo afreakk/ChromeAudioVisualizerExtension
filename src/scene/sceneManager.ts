@@ -73,6 +73,7 @@ export class SceneManager {
                 this.scene.updateSettings(settings);
             }
         } catch (_error) {
+            // biome-ignore lint/suspicious/noConsole: scene build failures should be visible in the sandbox console
             console.error('Failed to build scene:', _error);
         } finally {
             const animationWindowCreated = new StartStreamEvent(
