@@ -3360,7 +3360,7 @@ test.describe('capture source live switching', () => {
             await blur();
 
             // Preset dropdown focused (dat.gui doesn't update a focused dropdown, so read it after blur)
-            const shown = await focusSelect('preset');
+            const shown = await focusSelect('Preset');
             expect(shown).toBeTruthy();
             await page.keyboard.press('n');
             await toggleFullscreenTwice();
