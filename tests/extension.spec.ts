@@ -1595,6 +1595,54 @@ test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D s
     await page.close();
 });
 
+test('keys: ←/→ step through the scene dropdown and persist, N picks another Butterchurn preset', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const stored = () => page.evaluate(() => localStorage.getItem('audio-visualizer-settings-selectedScene'));
+    const order = Object.values(sceneNames);
+    const next = order[order.indexOf(LIGHT_SCENE) + 1];
+
+    // → picks the next scene in dropdown order, as a pick in the dropdown does: stored, and built
+    await frame.locator('body').evaluate((body) => {
+        for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+    });
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(next);
+    await expect.poll(stored).toBe(JSON.stringify(next));
+    await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+    await expect.poll(stored).toBe(JSON.stringify(LIGHT_SCENE));
+
+    // Ignored while a text field has focus, and with modifier keys
+    await frame.locator('body').evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
+            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'New Scene Name',
+        );
+        (row?.querySelector('input') as HTMLInputElement).focus();
+    });
+    await page.keyboard.press('ArrowRight');
+    await page.keyboard.press('f');
+    await frame.locator('body').evaluate(() => (document.activeElement as HTMLElement).blur());
+    await page.keyboard.press('Control+ArrowRight');
+    await page.keyboard.press('Shift+ArrowRight');
+    await page.waitForTimeout(500);
+    expect(await selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+    expect(await stored()).toBe(JSON.stringify(LIGHT_SCENE));
+    expect(await page.evaluate(() => document.fullscreenElement)).toBeNull();
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+
+    // N on Butterchurn: another preset
+    await clearExtensionStorage();
+    const bc = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const before = await butterchurnPreset(bc.frame);
+    expect(before, 'Butterchurn settings UI shows a preset').toBeTruthy();
+    await bc.page.keyboard.press('n');
+    await expect.poll(() => butterchurnPreset(bc.frame)).not.toBe(before);
+    expectNoUnexpectedErrors(bc.errors);
+    await bc.page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
@@ -2110,6 +2158,29 @@ test.describe('capture source live switching', () => {
             return select ? { value: select.value, disabled: select.disabled } : null;
         });
     }
+
+    // In this describe because fullscreen goes through the offscreen document, which only the action creates
+    test('F and double-click toggle fullscreen through the same path as the panel button', async () => {
+        const { seedPage, page, errors } = await openViaAction();
+        const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
+        expect(await isFullscreen()).toBe(false);
+
+        await page.keyboard.press('f');
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await page.keyboard.press('f');
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+
+        // The first mouse input to this action-opened window can get lost in the test browser: move first
+        await page.mouse.move(790, 440);
+        await page.mouse.dblclick(800, 450);
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await page.mouse.dblclick(800, 450);
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
 
     test('Tab→Mic switch through extension action: success ack and mic audio frames flow', async () => {
         const { seedPage, page: animationPage, frame, errors } = await openViaAction();

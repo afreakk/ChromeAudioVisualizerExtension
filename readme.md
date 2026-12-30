@@ -16,6 +16,8 @@ presets rendered by [Butterchurn](https://github.com/jberg/butterchurn).
 3. Use the settings panel in that window to pick a scene and tweak it, save your tweaks as a custom
    scene, switch the capture source to the microphone, toggle fullscreen, or pop the settings out
    into their own window.
+4. Keys in the visualizer window: `H` hide the settings panel, `F` (or double-click) fullscreen,
+   `←`/`→` previous/next scene, `N` next Butterchurn preset.
 
 ## Dev environment
 

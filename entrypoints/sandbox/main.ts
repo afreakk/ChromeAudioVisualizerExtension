@@ -138,6 +138,42 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
     }
 });
 
+// Keyboard shortcuts (dat.gui's own H hides the panel). Not while typing in a panel field, not with
+// modifier keys (Ctrl+Q is the extension's own shortcut), not on key repeat (scene builds are heavy).
+window.addEventListener('keydown', (event) => {
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    if (
+        target instanceof HTMLSelectElement ||
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement && target.type !== 'checkbox')
+    ) {
+        return;
+    }
+    switch (event.key.toLowerCase()) {
+        case 'f':
+            settingsUserInterface.toggleFullScreen();
+            break;
+        case 'arrowright':
+            settingsUserInterface.stepScene(1);
+            break;
+        case 'arrowleft':
+            settingsUserInterface.stepScene(-1);
+            break;
+        case 'n':
+            settingsUserInterface.nextButterchurnPreset();
+            break;
+        default:
+            return;
+    }
+    event.preventDefault();
+});
+// Double-click on the visuals (not on the settings panel) toggles fullscreen
+window.addEventListener('dblclick', (event) => {
+    if (event.target instanceof Element && event.target.closest('.dg')) return;
+    settingsUserInterface.toggleFullScreen();
+});
+
 // Custom event listeners (for events dispatched via CustomEvent, not postMessage)
 window.addEventListener(messageAction.toggleFullScreen, (_event) => {
     if (!window.sandboxEventMessageHolder?.source) return;
