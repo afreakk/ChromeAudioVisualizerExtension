@@ -55,6 +55,7 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 | malformed audio, non-existent scene, non-animation targets | bad input breaks the scene for good, or replaces the current scene |
 | persistence, custom presets, stale/malformed settings, settings proxy, preset cycle | stored selection or presets are not applied, bad stored values break startup, or sandbox settings writes do not reach localStorage |
 | capture source (3) | Tab→Mic does not ack or deliver mic frames, a concurrent restart is not rejected, or mic denial does not fall back to Tab |
+| second action click (3) | a click while the window is open opens another window instead of focusing it, a double click opens two windows, or a click after a failed first capture does not capture the clicked tab in the open window |
 
 ## What cannot be tested this way
 

@@ -41,14 +41,18 @@ export default defineBackground(() => {
         const streamId = await chrome.tabCapture.getMediaStreamId({
             targetTabId: targetTabId,
         });
+        sendTabStream(streamId);
+    }
 
+    function sendTabStream(streamId: string) {
         const startStreamMessage = new InitiateStreamEvent(
             messageTarget.offscreen,
             messageAction.initiateStream,
-            streamId as string,
+            streamId,
             captureSource.tab,
         );
-        chrome.runtime.sendMessage(startStreamMessage.toMessage());
+        // MV3 sendMessage returns a promise; a missing receiver rejects it rather than throwing.
+        chrome.runtime.sendMessage(startStreamMessage.toMessage()).catch(() => {});
         streaming = true;
     }
 
@@ -85,10 +89,81 @@ export default defineBackground(() => {
         streaming = false;
     }
 
+    /** Bring the visualizer window to the front, restoring it first if it is minimized. */
+    async function focusAnimationWindow(): Promise<void> {
+        if (animationWindowId === null) return;
+        try {
+            const win = await chrome.windows.get(animationWindowId);
+            await chrome.windows.update(
+                animationWindowId,
+                win.state === 'minimized' ? { state: 'normal', focused: true } : { focused: true },
+            );
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
+            console.warn('Could not focus the visualizer window:', error);
+        }
+    }
+
+    /** True for tabs in the extension's own windows (visualizer, settings) or showing its pages. */
+    function isOwnTab(tab: chrome.tabs.Tab): boolean {
+        if (tab.windowId === animationWindowId || tab.windowId === settingsWindowId) return true;
+        return tab.url?.startsWith(chrome.runtime.getURL('')) ?? false;
+    }
+
+    /**
+     * Start capturing `targetTabId` for the already-open visualizer window. The stream id is
+     * requested first, so a tab that cannot be captured (chrome:// pages, the Web Store, a tab
+     * that is already captured) changes nothing. Holds restartInFlight so a capture-source
+     * restart from the dropdown cannot interleave; it gets a reject ack instead.
+     */
+    async function captureTabForOpenWindow(targetTabId: number): Promise<void> {
+        restartInFlight = true;
+        priorCaptureSource = activeCaptureSource;
+        try {
+            const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId });
+            if (animationWindowId === null) return; // closed while we waited
+            tabId = targetTabId;
+            sendTabStream(streamId);
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: capture failures should be visible in extension logs
+            console.warn('Could not capture the clicked tab:', error);
+        } finally {
+            restartInFlight = false;
+        }
+    }
+
+    // Set while a click is being handled, so a double click cannot open two windows.
+    let actionInFlight = false;
+
     chrome.action.onClicked.addListener(async (tab) => {
-        if (streaming) {
+        if (actionInFlight) {
+            await focusAnimationWindow();
             return;
         }
+        actionInFlight = true;
+        try {
+            if (animationWindowId !== null) {
+                // The window is already open. If its capture failed (e.g. started on a chrome:// or
+                // New Tab page), try the clicked tab in it instead of opening a second window.
+                if (
+                    !streaming &&
+                    !restartInFlight &&
+                    activeCaptureSource === captureSource.tab &&
+                    tab.id !== undefined &&
+                    !isOwnTab(tab)
+                ) {
+                    await captureTabForOpenWindow(tab.id);
+                }
+                await focusAnimationWindow();
+                return;
+            }
+            await startVisualizer(tab);
+        } finally {
+            actionInFlight = false;
+        }
+    });
+
+    async function startVisualizer(tab: chrome.tabs.Tab) {
         tabId = tab.id as number;
         // captureSource is session-only and always starts on Tab. The sandbox dropdown
         // drives later switches via restart-capture messages that carry the new source.
@@ -122,7 +197,7 @@ export default defineBackground(() => {
             console.error('Failed to start visualization:', error);
             streaming = false;
         }
-    });
+    }
 
     chrome.runtime.onMessage.addListener((message: SettingsWindowEvent | GenericEvent | RestartCaptureEvent) => {
         // Only handle messages targeted at background

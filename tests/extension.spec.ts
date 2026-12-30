@@ -2047,6 +2047,7 @@ test.describe('capture source live switching', () => {
     });
 
     test.afterEach(async () => {
+        await restoreTabCapture();
         await closeExtraPages(captureContext);
     });
 
@@ -2238,6 +2239,174 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors, [denial]);
 
         await page.close();
+    });
+
+    // ---- A second action click (toolbar icon or Ctrl+Q) while the visualizer is open ----
+
+    type StreamMessage = { action: string; streamId?: string; source?: string };
+
+    /** The tab id of `page`, which is brought to the front of the (single) normal window. */
+    async function tabIdOf(page: Page): Promise<number> {
+        await page.bringToFront();
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(async () => {
+            const [tab] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+            if (tab?.id === undefined) throw new Error('no active tab in the normal window');
+            return tab.id;
+        });
+    }
+
+    /** Dispatch the action click for tab `id` `times` times without waiting in between, as a toolbar
+     *  click or Ctrl+Q on that tab does. */
+    async function clickAction(id: number, times = 1) {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(
+            async ({ id, times }) => {
+                const tab = await chrome.tabs.get(id);
+                const clicked = chrome.action.onClicked as unknown as { dispatch: (t: chrome.tabs.Tab) => unknown };
+                for (let i = 0; i < times; i++) clicked.dispatch(tab);
+            },
+            { id, times },
+        );
+    }
+
+    async function popupWindows(): Promise<{ id: number; focused: boolean }[]> {
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(async () =>
+            (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({
+                id: w.id as number,
+                focused: w.focused,
+            })),
+        );
+    }
+
+    async function focusNormalWindow() {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(async () => {
+            const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            await chrome.windows.update(normal.id as number, { focused: true });
+        });
+    }
+
+    /** The real getMediaStreamId always rejects here (the dispatched click has no activeTab grant).
+     *  Replace it in the service worker with one that returns `fake-stream-<tabId>`, except for
+     *  `realTabIds`, which still get the real call. Every requested tab id is recorded. */
+    async function stubTabCapture(realTabIds: number[] = []) {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate((real) => {
+            type Opts = chrome.tabCapture.GetMediaStreamOptions;
+            const g = globalThis as unknown as {
+                __realGetMediaStreamId?: (o: Opts) => Promise<string>;
+                __streamIdRequests: number[];
+            };
+            const tabCapture = chrome.tabCapture as unknown as { getMediaStreamId: (o: Opts) => Promise<string> };
+            g.__realGetMediaStreamId ??= tabCapture.getMediaStreamId;
+            const realCall = g.__realGetMediaStreamId;
+            g.__streamIdRequests = [];
+            tabCapture.getMediaStreamId = async (opts: Opts) => {
+                g.__streamIdRequests.push(opts.targetTabId as number);
+                if (real.includes(opts.targetTabId as number)) return realCall.call(chrome.tabCapture, opts);
+                return `fake-stream-${opts.targetTabId}`;
+            };
+        }, realTabIds);
+    }
+
+    async function restoreTabCapture() {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as { __realGetMediaStreamId?: unknown };
+            if (g.__realGetMediaStreamId) {
+                (chrome.tabCapture as unknown as { getMediaStreamId: unknown }).getMediaStreamId =
+                    g.__realGetMediaStreamId;
+            }
+        });
+    }
+
+    async function streamIdRequests(): Promise<number[]> {
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(() => (globalThis as unknown as { __streamIdRequests?: number[] }).__streamIdRequests ?? []);
+    }
+
+    /** Record the stream messages background sends the offscreen document (the animation window
+     *  hears every runtime message). */
+    async function recordStreamMessages(page: Page) {
+        await page.evaluate(() => {
+            const w = window as unknown as { __streamMessages: StreamMessage[] };
+            w.__streamMessages = [];
+            chrome.runtime.onMessage.addListener((m: StreamMessage & { target?: string }) => {
+                if (m?.target === 'offscreen' && (m.action === 'initiate-stream' || m.action === 'stop-stream')) {
+                    w.__streamMessages.push({ action: m.action, streamId: m.streamId, source: m.source });
+                }
+            });
+        });
+    }
+
+    const readStreamMessages = (page: Page) =>
+        page.evaluate(() => (window as unknown as { __streamMessages: StreamMessage[] }).__streamMessages);
+
+    test('a second action click while the visualizer is open focuses it instead of opening another window', async () => {
+        // The first capture fails here (no activeTab grant), as it does for a click on a chrome:// page
+        const { seedPage, page, errors } = await openViaAction();
+        const seedTabId = await tabIdOf(seedPage);
+        await focusNormalWindow();
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([false]);
+
+        await clickAction(seedTabId);
+
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        // A second window would come up within this time; none may
+        await page.waitForTimeout(1500);
+        expect(await popupWindows()).toHaveLength(1);
+        expect(captureContext.pages().filter((p) => p.url().includes('/animationWindow.html'))).toHaveLength(1);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('a double action click opens one visualizer window', async () => {
+        const seedPage = await captureContext.newPage();
+        await seedPage.goto('about:blank');
+        const seedTabId = await tabIdOf(seedPage);
+        // As on any click after the first window of a session: the offscreen document already exists
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(async () => {
+            const contexts = await chrome.runtime.getContexts({
+                contextTypes: ['OFFSCREEN_DOCUMENT' as chrome.runtime.ContextType],
+            });
+            if (contexts.length === 0) {
+                await chrome.offscreen.createDocument({
+                    url: 'offscreenWindow.html',
+                    reasons: ['USER_MEDIA' as chrome.offscreen.Reason],
+                    justification: 'test',
+                });
+            }
+        });
+        const animationPagePromise = captureContext.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/animationWindow.html'),
+            timeout: 10_000,
+        });
+
+        await clickAction(seedTabId, 2);
+
+        const page = await animationPagePromise;
+        await page.waitForTimeout(2000);
+        expect(await popupWindows()).toHaveLength(1);
+    });
+
+    test('when the first capture failed, an action click on another tab captures it in the open window', async () => {
+        const { page, errors } = await openViaAction();
+        await recordStreamMessages(page);
+        await stubTabCapture();
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+
+        await clickAction(otherTabId);
+
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([{ action: 'initiate-stream', streamId: `fake-stream-${otherTabId}`, source: 'tab' }]);
+        expect(await streamIdRequests()).toEqual([otherTabId]);
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        expectNoUnexpectedErrors(errors);
     });
 });
 
