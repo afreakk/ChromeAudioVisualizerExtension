@@ -63,6 +63,7 @@ declare module 'dat.gui' {
         getValue(): unknown;
         name(name: string): GUIController;
         listen(): GUIController;
+        updateDisplay(): GUIController;
         remove(): GUIController;
         min(min: number): GUIController;
         max(max: number): GUIController;

@@ -11,6 +11,7 @@ import {
     test,
     type Worker,
 } from '@playwright/test';
+import butterchurnPresets from 'butterchurn-presets';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { ChromaWaveSetting } from '@/src/scene/scenes/chromaWave/setting';
 import { RoundSpectrumSetting } from '@/src/scene/scenes/roundSpectrum/setting';
@@ -2392,4 +2393,219 @@ test.describe('offscreen initiateStream cleanup on failure', () => {
         expect(events).toContain('audioContext.close.end');
         expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
     });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Butterchurn favourites cycle list (issue #13)
+// ---------------------------------------------------------------------------------------------
+
+const ALL_PRESETS = Object.keys(butterchurnPresets.getPresets());
+const [FAV_A, FAV_B, FAV_C] = [ALL_PRESETS[3], ALL_PRESETS[42], ALL_PRESETS[77]];
+
+/** Start recording every preset the scene cycles to (it announces them on the sandbox window). */
+async function recordPresetCycles(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycled: string[] };
+        w.__cycled = [];
+        window.addEventListener('butterchurn-preset-cycled', (e) => w.__cycled.push((e as CustomEvent<string>).detail));
+    });
+}
+
+async function cycledPresets(sandbox: Frame): Promise<string[]> {
+    return sandbox.evaluate(() => (window as unknown as { __cycled: string[] }).__cycled);
+}
+
+/** Make the running Butterchurn scene start on `preset` and cycle every second, then return the
+ *  presets it shows over its first 4 changes (~4 s), starting with `preset`. */
+async function cycleFastFor4s(page: Page, preset: string): Promise<string[]> {
+    const sandbox = getSandboxFrame(page);
+    await recordPresetCycles(sandbox);
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { preset, blendLength: 0, cycleSeconds: 1, cyclePresets: true },
+    });
+    await expect
+        .poll(async () => (await cycledPresets(sandbox)).length, {
+            timeout: 15000,
+            message: '4 preset changes at cycleSeconds 1',
+        })
+        .toBeGreaterThanOrEqual(4);
+    const cycled = await cycledPresets(sandbox);
+    // Stop cycling, so nothing changes under the rest of the test
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { preset: cycled.at(-1) ?? preset, blendLength: 0, cycleSeconds: 1, cyclePresets: false },
+    });
+    return [preset, ...cycled];
+}
+
+function backToBackRepeats(sequence: string[]): string[] {
+    return sequence.filter((name, i) => i > 0 && name === sequence[i - 1]);
+}
+
+/** The read-only favourites count in `target`'s Butterchurn settings. */
+function favouritesCount(target: Page | Frame | FrameLocator) {
+    return target
+        .locator('.dg li.cr')
+        .filter({ hasText: /^Favourites/ })
+        .locator('input');
+}
+
+async function storedFavourites(page: Page): Promise<unknown> {
+    return page.evaluate(() =>
+        JSON.parse(localStorage.getItem('audio-visualizer-settings-butterchurnFavourites') ?? 'null'),
+    );
+}
+
+async function setCycleOnlyFavourites(target: Page | Frame) {
+    const checkbox = target.locator('.dg li.cr').filter({ hasText: 'Only Favourites' }).locator('input');
+    await checkbox.check();
+    await expect(checkbox).toBeChecked();
+}
+
+test('butterchurn favourites: with "Only Favourites" on, cycling shows only favourites, never one twice in a row', async () => {
+    await seedLocalStorage({
+        butterchurnFavourites: JSON.stringify([FAV_A, FAV_B]),
+        butterchurnCycleOnlyFavourites: 'true',
+    });
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    // The first preset already comes from the favourites
+    expect([FAV_A, FAV_B]).toContain(await butterchurnPreset(frame));
+    await expect(favouritesCount(frame)).toHaveValue('2');
+
+    const shown = await cycleFastFor4s(page, FAV_A);
+    expect(
+        shown.filter((name) => name !== FAV_A && name !== FAV_B),
+        `shown: ${shown.join(' > ')}`,
+    ).toEqual([]);
+    expect(backToBackRepeats(shown), `shown: ${shown.join(' > ')}`).toEqual([]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('butterchurn favourites: with the option off, cycling still draws from the whole pack', async () => {
+    await seedLocalStorage({ butterchurnFavourites: JSON.stringify([FAV_A, FAV_B]) });
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    await expect(favouritesCount(frame)).toHaveValue('2');
+
+    const shown = await cycleFastFor4s(page, FAV_A);
+    // 4+ random picks from 99 others all landing on FAV_B: (1/99)^4
+    expect(
+        shown.filter((name) => name !== FAV_A && name !== FAV_B).length,
+        `shown: ${shown.join(' > ')}`,
+    ).toBeGreaterThan(0);
+    expect(
+        shown.filter((name) => !ALL_PRESETS.includes(name)),
+        'every pick is a real preset',
+    ).toEqual([]);
+    expect(backToBackRepeats(shown), `shown: ${shown.join(' > ')}`).toEqual([]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('butterchurn favourites: add/remove buttons in the embedded UI update the stored list and the count', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await expect(favouritesCount(sandbox)).toHaveValue('0');
+
+    // Make each preset current the way auto-cycling does, then press the buttons as a user does
+    await expectDropdownFollowsCycle(sandbox, FAV_A);
+    await clickGuiButton(sandbox, 'Add Current Preset to Favourites');
+    await expect.poll(() => storedFavourites(page)).toEqual([FAV_A]);
+    await expect(favouritesCount(sandbox)).toHaveValue('1');
+    await clickGuiButton(sandbox, 'Add Current Preset to Favourites'); // no duplicates
+    await expectDropdownFollowsCycle(sandbox, FAV_B);
+    await clickGuiButton(sandbox, 'Add Current Preset to Favourites');
+    await expect.poll(() => storedFavourites(page)).toEqual([FAV_A, FAV_B]);
+    await expect(favouritesCount(sandbox)).toHaveValue('2');
+    await expectDropdownFollowsCycle(sandbox, FAV_A);
+    await clickGuiButton(sandbox, 'Remove Current Preset from Favourites');
+    await expect.poll(() => storedFavourites(page)).toEqual([FAV_B]);
+    await expect(favouritesCount(sandbox)).toHaveValue('1');
+
+    // Fewer than 2: the count says why cycling uses the whole pack
+    await setCycleOnlyFavourites(sandbox);
+    await expect(favouritesCount(sandbox)).toHaveValue('1 (need 2 to cycle them)');
+    await expect
+        .poll(() =>
+            page.evaluate(() => localStorage.getItem('audio-visualizer-settings-butterchurnCycleOnlyFavourites')),
+        )
+        .toBe('true');
+
+    // The list the embedded UI saved drives the scene in the same sandbox
+    await expectDropdownFollowsCycle(sandbox, FAV_C);
+    await clickGuiButton(sandbox, 'Add Current Preset to Favourites');
+    await expect(favouritesCount(sandbox)).toHaveValue('2');
+    const shown = await cycleFastFor4s(page, FAV_B);
+    expect(
+        shown.filter((name) => name !== FAV_B && name !== FAV_C),
+        `shown: ${shown.join(' > ')}`,
+    ).toEqual([]);
+    expect(backToBackRepeats(shown)).toEqual([]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('butterchurn favourites set in the pop-out settings window drive the running scene', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const popup = await context.newPage();
+    const popupErrors = collectErrors(popup);
+    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await expect(favouritesCount(popup)).toHaveValue('0');
+
+    await expectDropdownFollowsCycle(popup, FAV_A);
+    await clickGuiButton(popup, 'Add Current Preset to Favourites');
+    await expectDropdownFollowsCycle(popup, FAV_C);
+    await clickGuiButton(popup, 'Add Current Preset to Favourites');
+    await expect(favouritesCount(popup)).toHaveValue('2');
+    await setCycleOnlyFavourites(popup);
+    expect(await storedFavourites(popup)).toEqual([FAV_A, FAV_C]);
+
+    // The pop-out writes localStorage; the scene in the animation window's sandbox must see it
+    const shown = await cycleFastFor4s(page, FAV_A);
+    expect(
+        shown.filter((name) => name !== FAV_A && name !== FAV_C),
+        `shown: ${shown.join(' > ')}`,
+    ).toEqual([]);
+    expect(backToBackRepeats(shown)).toEqual([]);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await popup.close();
+    await page.close();
+});
+
+test('butterchurn favourites: a stored list with unknown or malformed entries does not break', async () => {
+    await seedLocalStorage({
+        butterchurnFavourites: JSON.stringify(['No Such Preset', FAV_A, 42, null, FAV_B, FAV_A]),
+        butterchurnCycleOnlyFavourites: 'true',
+    });
+    const first = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    // Only the 2 real presets count, and cycling uses just them
+    await expect(favouritesCount(first.frame)).toHaveValue('2');
+    const shown = await cycleFastFor4s(first.page, FAV_B);
+    expect(
+        shown.filter((name) => name !== FAV_A && name !== FAV_B),
+        `shown: ${shown.join(' > ')}`,
+    ).toEqual([]);
+    expect(backToBackRepeats(shown)).toEqual([]);
+    expectNoUnexpectedErrors(first.errors);
+    await first.page.close();
+
+    // Not a list at all: reads as no favourites, and the buttons still work
+    await seedLocalStorage({ butterchurnFavourites: '{"oops":1}' });
+    const second = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(second.page);
+    // "Only Favourites" is still on from the first seed
+    await expect(favouritesCount(sandbox)).toHaveValue('0 (need 2 to cycle them)');
+    await expectDropdownFollowsCycle(sandbox, FAV_C);
+    await clickGuiButton(sandbox, 'Add Current Preset to Favourites');
+    await expect.poll(() => storedFavourites(second.page)).toEqual([FAV_C]);
+    expectNoUnexpectedErrors(second.errors);
+    await second.page.close();
 });
