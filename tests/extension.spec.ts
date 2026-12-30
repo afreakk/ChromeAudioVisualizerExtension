@@ -399,7 +399,7 @@ async function markCurrentCanvas(frame: FrameLocator) {
 async function butterchurnPreset(frame: FrameLocator): Promise<string | null> {
     return frame.locator('body').evaluate(() => {
         const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
-            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'preset',
+            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Preset',
         );
         return (row?.querySelector('select') as HTMLSelectElement | null)?.value ?? null;
     });
@@ -1651,7 +1651,7 @@ async function expectDropdownFollowsCycle(target: Page | Frame, preset: string) 
     await expect(
         target
             .locator('.dg li.cr')
-            .filter({ hasText: /^preset/ })
+            .filter({ hasText: /^Preset/ })
             .locator('select'),
     ).toHaveValue(preset);
 }
@@ -1661,7 +1661,7 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
     const presetNames = (target: Page | Frame) =>
         target
             .locator('.dg li.cr')
-            .filter({ hasText: /^preset/ })
+            .filter({ hasText: /^Preset/ })
             .locator('select option')
             .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
 
@@ -1682,7 +1682,7 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
     await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
-    await expect(popup.locator('.dg li.cr').filter({ hasText: /^preset/ })).toHaveCount(1);
+    await expect(popup.locator('.dg li.cr').filter({ hasText: /^Preset/ })).toHaveCount(1);
     await trackDetachedSelectWrites(popup);
     for (let i = 0; i < REBUILDS; i++) {
         await clickGuiButton(popup, 'Reset Settings');

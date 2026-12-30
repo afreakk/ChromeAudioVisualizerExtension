@@ -11,6 +11,7 @@ export function buildButterchurnSetting(
 ): void {
     const presetController = settingsFolder
         .add(butterchurnSettings, 'preset', Object.keys(butterchurnPresets.getPresets()))
+        .name('Preset')
         .onChange((value: string) => {
             butterchurnSettings.preset = value;
             setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
@@ -30,16 +31,25 @@ export function buildButterchurnSetting(
         const index = listening?.indexOf(presetController) ?? -1;
         if (index !== -1) listening?.splice(index, 1);
     });
-    settingsFolder.add(butterchurnSettings, 'blendLength').onChange((value: number) => {
-        butterchurnSettings.blendLength = value;
-        setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
-    });
-    settingsFolder.add(butterchurnSettings, 'cycleSeconds').onChange((value: number) => {
-        butterchurnSettings.cycleSeconds = value;
-        setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
-    });
-    settingsFolder.add(butterchurnSettings, 'cyclePresets').onChange((value: boolean) => {
-        butterchurnSettings.cyclePresets = value;
-        setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
-    });
+    settingsFolder
+        .add(butterchurnSettings, 'blendLength')
+        .name('Blend Seconds')
+        .onChange((value: number) => {
+            butterchurnSettings.blendLength = value;
+            setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
+        });
+    settingsFolder
+        .add(butterchurnSettings, 'cycleSeconds')
+        .name('Seconds per Preset')
+        .onChange((value: number) => {
+            butterchurnSettings.cycleSeconds = value;
+            setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
+        });
+    settingsFolder
+        .add(butterchurnSettings, 'cyclePresets')
+        .name('Cycle Presets')
+        .onChange((value: boolean) => {
+            butterchurnSettings.cyclePresets = value;
+            setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
+        });
 }

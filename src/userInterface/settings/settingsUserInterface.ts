@@ -127,7 +127,8 @@ export class SettingsUserInterface {
         }
     }
     public buildScene() {
-        this.gui = new dat.GUI();
+        // dat.gui defaults to 245 px, which cuts off many labels
+        this.gui = new dat.GUI({ width: 300 });
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
             this.generalSettingsFolder
