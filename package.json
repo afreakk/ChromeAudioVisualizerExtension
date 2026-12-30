@@ -2,7 +2,7 @@
     "name": "audiovisualizer",
     "description": "Visualizes music in a cool way",
     "private": true,
-    "version": "12.2.3",
+    "version": "12.2.4",
     "type": "module",
     "packageManager": "pnpm@10.28.0",
     "scripts": {
