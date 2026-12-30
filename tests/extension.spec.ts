@@ -986,6 +986,9 @@ function collectFpsReports(sw: Worker, count: number, timeoutMs: number): Promis
                 const timeout = setTimeout(finish, timeoutMs);
                 function listener(msg: { fps?: unknown; target: string; action: string }) {
                     if (msg.action !== 'set-fps' || typeof msg.fps !== 'number') return;
+                    // fps 1 is the sandbox asking for 1 Hz audio because no frame rendered for 1 s (a
+                    // stalled CI runner can trigger it), not a frame-rate measurement
+                    if (msg.fps <= 1) return;
                     collected.push({ fps: msg.fps, target: msg.target, action: msg.action, receivedAt: Date.now() });
                     if (collected.length >= count) {
                         clearTimeout(timeout);
@@ -2630,6 +2633,44 @@ test.describe('audio send rate follows rendering', () => {
 
         expectNoUnexpectedErrors(errors);
         await cdp.detach();
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('a window reopened after closing a minimized one gets audio at full rate at once', async () => {
+        // The offscreen document outlives the window. Closing a minimized window (offscreen at 1 Hz)
+        // must not leave the next window on 1 Hz until its first frame-rate report (~2 s).
+        const first = await openCapturingWindow();
+        const cdp = await rateContext.newCDPSession(first.page);
+        const { windowId } = await cdp.send('Browser.getWindowForTarget');
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+        await recordAudioArrivals(first.sandbox, 'postMessage');
+        // Wait until the 1 Hz rate is on: two messages ~1 s apart
+        await expect
+            .poll(
+                () =>
+                    first.sandbox.evaluate(() => {
+                        const t = (window as unknown as { __audioAt: number[] }).__audioAt;
+                        return t.length >= 2 ? t[t.length - 1] - t[t.length - 2] : 0;
+                    }),
+                { timeout: 10_000 },
+            )
+            .toBeGreaterThan(500);
+        await cdp.detach();
+        await first.page.close();
+        await first.seedPage.close();
+
+        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        await recordAudioArrivals(sandbox, 'postMessage');
+        const audioAt = () => sandbox.evaluate(() => (window as unknown as { __audioAt: number[] }).__audioAt);
+        await expect.poll(async () => (await audioAt()).length, { timeout: 5000 }).toBeGreaterThan(0);
+        const firstAt = (await audioAt())[0];
+        await sleep(1000);
+        const inFirstHalfSecond = (await audioAt()).filter((t) => t < firstAt + 500).length;
+        expect(inFirstHalfSecond, 'audio messages in the first 0.5 s of the new window').toBeGreaterThanOrEqual(12);
+
+        expectNoUnexpectedErrors(errors);
+        expectNoUnexpectedErrors(first.errors);
         await page.close();
         await seedPage.close();
     });

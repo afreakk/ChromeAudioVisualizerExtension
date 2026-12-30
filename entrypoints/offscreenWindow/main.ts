@@ -148,6 +148,10 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
         }
         case messageAction.stopStream: {
             stopStream();
+            // This document outlives the window (closed, or capture restarted): the next window must
+            // start at the default rate, not at a minimized window's 1 Hz
+            captureInterval = 17;
+            targetFps = 60;
             break;
         }
         case messageAction.setFps: {
