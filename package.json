@@ -21,7 +21,7 @@
     },
     "devDependencies": {
         "@biomejs/biome": "^2.4.2",
-        "@playwright/test": "1.57.0",
+        "@playwright/test": "1.65.2",
         "@types/chrome": "^0.1.33",
         "typescript": "^5.9.3",
         "wxt": "^0.20.13"
