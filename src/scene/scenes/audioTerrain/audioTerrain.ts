@@ -64,7 +64,6 @@ export class AudioTerrain implements IScene {
     private grid: TerrainPoint[][] = [];
     private allocatedGridW: number = 0;
     private allocatedGridH: number = 0;
-    private scanLinePattern: CanvasPattern | null = null;
     private heightColorLut: string[] = [];
     private static readonly HEIGHT_COLOR_STEPS = 64;
 
@@ -81,18 +80,6 @@ export class AudioTerrain implements IScene {
         this.ctx = this.canvas.getContext('2d');
         if (!this.ctx) {
             return;
-        }
-
-        // One dark row every 3px, tiled over the frame in a single fill instead of
-        // ~height/3 individual fillRect calls per frame.
-        const stripe = document.createElement('canvas');
-        stripe.width = 1;
-        stripe.height = 3;
-        const stripeCtx = stripe.getContext('2d');
-        if (stripeCtx) {
-            stripeCtx.fillStyle = 'rgba(0, 0, 0, 0.03)';
-            stripeCtx.fillRect(0, 0, 1, 1);
-            this.scanLinePattern = this.ctx.createPattern(stripe, 'repeat');
         }
 
         this.rebuildHeightColorLut();
@@ -449,9 +436,9 @@ export class AudioTerrain implements IScene {
         ctx.globalAlpha = 1;
 
         // Add scan line effect for extra retro feel
-        if (this.scanLinePattern) {
-            ctx.fillStyle = this.scanLinePattern;
-            ctx.fillRect(0, 0, width, height);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.03)';
+        for (let y = 0; y < height; y += 3) {
+            ctx.fillRect(0, y, width, 1);
         }
     }
 
@@ -465,6 +452,5 @@ export class AudioTerrain implements IScene {
         this.canvas.remove();
         this.canvas = null;
         this.ctx = null;
-        this.scanLinePattern = null;
     }
 }
