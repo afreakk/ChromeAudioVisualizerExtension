@@ -150,11 +150,13 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
     }
 });
 async function initiateStream(streamId: string, streamSource: captureSource) {
+    let nextStream: MediaStream | null = null;
+    let nextAudioContext: AudioContext | null = null;
     try {
         if (streamSource === captureSource.microphone) {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            nextStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         } else {
-            stream = await navigator.mediaDevices.getUserMedia({
+            nextStream = await navigator.mediaDevices.getUserMedia({
                 audio: {
                     mandatory: {
                         chromeMediaSource: 'tab',
@@ -163,45 +165,70 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
                 } as MediaTrackConstraints,
             });
         }
-        audioContext = new AudioContext();
+        nextAudioContext = new AudioContext();
 
-        const source = audioContext.createMediaStreamSource(stream);
+        const source = nextAudioContext.createMediaStreamSource(nextStream);
         // Create the normal analyser
-        analyserNormal = audioContext.createAnalyser();
-        analyserNormal.fftSize = numSamplesNormal;
-        source.connect(analyserNormal);
+        const nextAnalyserNormal = nextAudioContext.createAnalyser();
+        nextAnalyserNormal.fftSize = numSamplesNormal;
+        source.connect(nextAnalyserNormal);
         // Tab capture mutes the original tab audio, so we route it back to the speakers.
         // Microphone input isn't muted by the OS — routing it would cause feedback.
         if (streamSource !== captureSource.microphone) {
-            analyserNormal.connect(audioContext.destination);
+            nextAnalyserNormal.connect(nextAudioContext.destination);
         }
 
         // Create the butterchurn analysers
-        analyserButterChurn = audioContext.createAnalyser();
-        analyserButterChurn.smoothingTimeConstant = 0.0;
-        analyserButterChurn.fftSize = numSamplesButterChurn;
+        const nextAnalyserButterChurn = nextAudioContext.createAnalyser();
+        nextAnalyserButterChurn.smoothingTimeConstant = 0.0;
+        nextAnalyserButterChurn.fftSize = numSamplesButterChurn;
 
-        analyserButterChurnL = audioContext.createAnalyser();
-        analyserButterChurnL.smoothingTimeConstant = 0.0;
-        analyserButterChurnL.fftSize = numSamplesButterChurn;
+        const nextAnalyserButterChurnL = nextAudioContext.createAnalyser();
+        nextAnalyserButterChurnL.smoothingTimeConstant = 0.0;
+        nextAnalyserButterChurnL.fftSize = numSamplesButterChurn;
 
-        analyserButterChurnR = audioContext.createAnalyser();
-        analyserButterChurnR.smoothingTimeConstant = 0.0;
-        analyserButterChurnR.fftSize = numSamplesButterChurn;
+        const nextAnalyserButterChurnR = nextAudioContext.createAnalyser();
+        nextAnalyserButterChurnR.smoothingTimeConstant = 0.0;
+        nextAnalyserButterChurnR.fftSize = numSamplesButterChurn;
 
-        source.connect(analyserButterChurn);
+        source.connect(nextAnalyserButterChurn);
 
-        const splitter = audioContext.createChannelSplitter(2);
+        const splitter = nextAudioContext.createChannelSplitter(2);
 
         source.connect(splitter);
-        splitter.connect(analyserButterChurnL, 0);
-        splitter.connect(analyserButterChurnR, 1);
+        splitter.connect(nextAnalyserButterChurnL, 0);
+        splitter.connect(nextAnalyserButterChurnR, 1);
+
+        stream = nextStream;
+        audioContext = nextAudioContext;
+        analyserNormal = nextAnalyserNormal;
+        analyserButterChurn = nextAnalyserButterChurn;
+        analyserButterChurnL = nextAnalyserButterChurnL;
+        analyserButterChurnR = nextAnalyserButterChurnR;
+
         window.captureIsActive = true;
         streamRetryCount = 0; // Reset on success
         recoveryState = 'idle';
     } catch (error) {
-        // Clear the invalid stream ID
-        initiateStreamId = null;
+        // Clear the invalid stream ID synchronously before awaiting close(),
+        // so a newer initiateStream cannot have its fresh ID clobbered.
+        if (initiateStreamId === streamId) {
+            initiateStreamId = null;
+        }
+        // Release resources obtained in this attempt so a captured tab does not
+        // stay muted or leak streams/contexts across recovery retries.
+        if (nextStream) {
+            for (const track of nextStream.getTracks()) {
+                track.stop();
+            }
+        }
+        if (nextAudioContext) {
+            try {
+                await nextAudioContext.close();
+            } catch {
+                // Ignore close errors so recovery still runs and the original error propagates
+            }
+        }
         scheduleRecovery();
         throw error; // Re-throw so caller knows it failed
     }
