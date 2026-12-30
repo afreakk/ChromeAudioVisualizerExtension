@@ -1,3 +1,4 @@
+import { hideAudioNotice, showAudioNotice } from '@/src/utils/audioNotice';
 import { messageAction, messageTarget } from '@/src/utils/eventMessage';
 import { STORAGE_PREFIX } from '@/src/utils/settings';
 
@@ -56,7 +57,25 @@ window.addEventListener('load', function () {
     );
 });
 
+// Tab capture can fail before this window listens, so ask background once whether it did.
+chrome.runtime
+    .sendMessage({ target: messageTarget.background, action: messageAction.getAudioProblem })
+    .then((response) => {
+        if (response?.problem) showAudioNotice(response.problem);
+    })
+    .catch(() => {
+        // Background unreachable: nothing to show
+    });
+
 chrome.runtime.onMessage.addListener((message) => {
+    if (message.target === messageTarget.animation && message.action === messageAction.audioProblem) {
+        showAudioNotice(message.problem);
+        return;
+    }
+    if (message.target === messageTarget.animation && message.action === messageAction.audioStarted) {
+        hideAudioNotice();
+        return;
+    }
     if (message.target === messageTarget.animation && message.action === messageAction.primeMicrophone) {
         runMicrophonePrime();
         return;

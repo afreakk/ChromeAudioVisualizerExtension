@@ -1,5 +1,7 @@
 import { SettingsWindowEvent } from '@/src/userInterface/settings/events/SettingsWindowEvent';
 import {
+    AudioProblemEvent,
+    audioProblem,
     captureSource,
     GenericEvent,
     InitiateStreamEvent,
@@ -8,6 +10,8 @@ import {
     RestartCaptureAckEvent,
     type RestartCaptureEvent,
 } from '@/src/utils/eventMessage';
+
+type BackgroundMessage = SettingsWindowEvent | GenericEvent | RestartCaptureEvent;
 
 function toCaptureSource(value: unknown): captureSource {
     return value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
@@ -23,6 +27,22 @@ export default defineBackground(() => {
     let restartInFlight = false;
     let pendingRestartNonce: string | null = null;
     let awaitingMicPrime = false;
+    // Tab whose audio is being captured, for the "tab was closed" notice.
+    let capturedTabId: number | null = null;
+    // Why the current animation window has no audio. Kept for the window to ask for on load,
+    // because a capture failure at startup happens before the window can receive messages.
+    let currentAudioProblem: audioProblem | null = null;
+
+    function reportAudioProblem(problem: audioProblem): void {
+        currentAudioProblem = problem;
+        try {
+            chrome.runtime.sendMessage(new AudioProblemEvent(problem).toMessage()).catch(() => {
+                // The window may not be listening yet; it asks for currentAudioProblem on load.
+            });
+        } catch (_e) {
+            // Receiving end may not exist
+        }
+    }
 
     function sendRestartAck(success: boolean): void {
         if (pendingRestartNonce === null) return;
@@ -50,6 +70,7 @@ export default defineBackground(() => {
         );
         chrome.runtime.sendMessage(startStreamMessage.toMessage());
         streaming = true;
+        capturedTabId = targetTabId;
     }
 
     function initiateMicrophoneStream() {
@@ -83,6 +104,7 @@ export default defineBackground(() => {
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
         chrome.runtime.sendMessage(stopStreamMessage.toMessage());
         streaming = false;
+        capturedTabId = null;
     }
 
     chrome.action.onClicked.addListener(async (tab) => {
@@ -93,6 +115,8 @@ export default defineBackground(() => {
         // captureSource is session-only and always starts on Tab. The sandbox dropdown
         // drives later switches via restart-capture messages that carry the new source.
         activeCaptureSource = captureSource.tab;
+        currentAudioProblem = null;
+        let windowOpened = false;
 
         try {
             const existingContexts = await chrome.runtime.getContexts({});
@@ -115,18 +139,33 @@ export default defineBackground(() => {
                 throw new Error('Failed to create animation window');
             }
             animationWindowId = win.id as number;
+            windowOpened = true;
 
             await initiateTabStream(tabId);
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: startup failures should be visible in extension logs
             console.error('Failed to start visualization:', error);
             streaming = false;
+            if (windowOpened) {
+                reportAudioProblem(audioProblem.tabCaptureFailed);
+            }
         }
     });
 
-    chrome.runtime.onMessage.addListener((message: SettingsWindowEvent | GenericEvent | RestartCaptureEvent) => {
+    chrome.runtime.onMessage.addListener((message: BackgroundMessage, _sender, sendResponse) => {
+        // Offscreen tells the animation window that capture started; the problem is over.
+        if (message.action === messageAction.audioStarted) {
+            currentAudioProblem = null;
+            return;
+        }
         // Only handle messages targeted at background
         if (message.target !== messageTarget.background) {
+            return;
+        }
+
+        // The animation window asks once on load whether capture already failed.
+        if (message.action === messageAction.getAudioProblem) {
+            sendResponse({ problem: currentAudioProblem });
             return;
         }
 
@@ -260,6 +299,17 @@ export default defineBackground(() => {
             return;
         }
     });
+    chrome.tabs.onRemoved.addListener((removedTabId) => {
+        if (
+            removedTabId === capturedTabId &&
+            streaming &&
+            animationWindowId !== null &&
+            activeCaptureSource === captureSource.tab
+        ) {
+            reportAudioProblem(audioProblem.tabClosed);
+        }
+    });
+
     // Listen for windows being closed and handle both settings and animation windows
     chrome.windows.onRemoved.addListener((windowId) => {
         if (windowId === settingsWindowId) {
@@ -276,6 +326,7 @@ export default defineBackground(() => {
         if (windowId === animationWindowId) {
             animationWindowId = null;
             tabId = null;
+            currentAudioProblem = null;
             if (settingsWindowId) {
                 chrome.windows.remove(settingsWindowId);
             }

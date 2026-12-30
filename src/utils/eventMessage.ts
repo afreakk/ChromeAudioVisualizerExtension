@@ -24,6 +24,15 @@ export enum messageAction {
     primeMicrophone = 'prime-microphone',
     primeMicrophoneFailed = 'prime-microphone-failed',
     micPrimeSucceeded = 'mic-prime-succeeded',
+    audioProblem = 'audio-problem',
+    audioStarted = 'audio-started',
+    getAudioProblem = 'get-audio-problem',
+}
+/** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
+export enum audioProblem {
+    tabCaptureFailed = 'tab-capture-failed',
+    recoveryFailed = 'recovery-failed',
+    tabClosed = 'tab-closed',
 }
 export enum streamType {
     butterChurn = 'butterChurn',
@@ -242,6 +251,22 @@ export class AnimationReadyEvent extends GenericEvent {
             target: this.target,
             action: this.action,
             storedSettings: this.storedSettings,
+        };
+    }
+}
+export class AudioProblemEvent extends GenericEvent {
+    problem: audioProblem;
+
+    constructor(problem: audioProblem) {
+        super(messageTarget.animation, messageAction.audioProblem);
+        this.problem = problem;
+    }
+
+    override toMessage() {
+        return {
+            target: this.target,
+            action: this.action,
+            problem: this.problem,
         };
     }
 }

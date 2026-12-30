@@ -829,6 +829,27 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
     await page.close();
 });
 
+test('no no-audio notice while audio flows normally', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    // ~6 s of quiet but non-silent audio through the real relay, as offscreen sends it
+    await sw.evaluate(async () => {
+        const quiet = Array.from({ length: 256 }, (_, i) => (i < 40 ? 3 : 0));
+        const end = Date.now() + 6000;
+        while (Date.now() < end) {
+            await chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: quiet, timestamp: Date.now() },
+            });
+            await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+    });
+    await expect(page.locator('#no-audio-notice')).toHaveCount(0);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -2159,6 +2180,70 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors);
         await animationPage.close();
         await seedPage.close();
+    });
+
+    test('a failed tab capture is explained in the window; the notice goes when audio starts', async () => {
+        const { seedPage, page, frame, errors } = await openViaAction();
+        // Tab capture fails here (see the Tab→Mic test): what a user sees on a chrome:// page.
+        const notice = page.locator('#no-audio-notice');
+        await expect(notice).toBeVisible({ timeout: 10_000 });
+        await expect(notice).toHaveAttribute('data-problem', 'tab-capture-failed');
+        await expect(notice).toContainText("Couldn't capture this tab's audio");
+        // Small and at the top, not over the middle of the visuals
+        const box = await notice.boundingBox();
+        expect(box?.y).toBeLessThan(100);
+        expect(box?.width).toBeLessThanOrEqual(560);
+        if (process.env.NO_AUDIO_NOTICE_SHOT) await page.screenshot({ path: process.env.NO_AUDIO_NOTICE_SHOT });
+
+        // Capture starting (here: switching to the fake mic) removes the notice
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect(notice).toHaveCount(0, { timeout: 15_000 });
+
+        // A later problem shows again, and the close button dismisses it
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+        );
+        await expect(notice).toHaveAttribute('data-problem', 'recovery-failed');
+        await notice.getByRole('button', { name: 'Dismiss' }).click();
+        await expect(notice).toHaveCount(0);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('closing the captured tab is explained in the window', async () => {
+        const sw = await getServiceWorker(captureContext);
+        // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async () => 'fake-stream-id';
+        });
+        try {
+            const { seedPage, page, errors } = await openViaAction();
+            const notice = page.locator('#no-audio-notice');
+            await expect(notice).toHaveCount(0);
+            await seedPage.close();
+            await expect(notice).toBeVisible({ timeout: 10_000 });
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
+            await expect(notice).toContainText('The captured tab was closed');
+            expectNoUnexpectedErrors(errors);
+            await page.close();
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
     });
 
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
