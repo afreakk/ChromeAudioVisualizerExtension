@@ -4,6 +4,7 @@ import type { IScene } from '@/src/scene/scene';
 import { SceneManager } from '@/src/scene/sceneManager';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
+import { startIdleHide } from '@/src/userInterface/idleHide';
 import { SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import {
     type AnimationReadyEvent,
@@ -36,6 +37,7 @@ window.sandboxEventMessageHolder = null;
 
 // Initialize settings UI
 let settingsUserInterface = new SettingsUserInterface(false);
+startIdleHide();
 
 // Scene last switched to, so a lost WebGL context can rebuild it (see webglcontextlost below)
 let currentSceneName: string | null = null;

@@ -50,6 +50,8 @@ function getAllStoredSettings() {
 
 window.addEventListener('load', function () {
     theFrame = document.getElementById('theFrame');
+    // Keys go to the focused document: focus the sandbox, which hosts the scene and the settings panel
+    theFrame?.focus();
     theFrame?.contentWindow?.postMessage(
         { target: 'animation', action: 'animation-ready', storedSettings: getAllStoredSettings() },
         '*',

@@ -696,6 +696,8 @@ test('a slider in the embedded settings UI changes the running scene', async () 
     const slider = intensityRow.locator('.slider');
     // Clicking a dat.gui slider sets the value under the pointer: left edge = min, right edge = max
     async function clickSlider(edge: 'left' | 'right') {
+        // Wake the panel if it auto-hid while idle, as the user's pointer does on its way to it
+        await page.mouse.move(800, 450);
         const box = await slider.boundingBox();
         if (!box) throw new Error('Intensity slider is not visible');
         await slider.click({ position: { x: edge === 'left' ? 1 : box.width - 1, y: box.height / 2 } });
@@ -1611,6 +1613,80 @@ test('malformed settings in localStorage does not crash', async () => {
 
     expectNoUnexpectedErrors(errors);
     await page.close();
+});
+
+test('idle: the settings panel and cursor hide, and mouse movement brings them back', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    const state = () =>
+        sandbox.evaluate(() => ({
+            panel: getComputedStyle(document.querySelector('.dg.ac') as Element).visibility,
+            cursor: getComputedStyle(document.body).cursor,
+        }));
+    const hidden = { panel: 'hidden', cursor: 'none' };
+    const shown = { panel: 'visible', cursor: 'auto' };
+    const guiControl = (label: string, control: string) =>
+        frame
+            .locator('.dg li.cr')
+            .filter({ has: frame.locator('.property-name', { hasText: new RegExp(`^${label}$`) }) })
+            .locator(control);
+
+    // Pointer resting on the visuals: hidden after ~3 s (plus the fade), not before
+    await page.mouse.move(800, 450);
+    await page.waitForTimeout(2000);
+    expect(await state()).toEqual(shown);
+    await expect.poll(state, { timeout: 5000 }).toEqual(hidden);
+
+    // Any mouse movement brings both back at once
+    await page.mouse.move(700, 400);
+    expect(await state()).toEqual(shown);
+
+    // A focused dropdown (an open native <select> fires no mousemove) keeps the panel...
+    await guiControl('Select Scene', 'select').focus();
+    await page.waitForTimeout(4500);
+    expect(await state()).toEqual(shown);
+    // ...until the mouse moves over the visuals
+    await page.mouse.move(800, 450);
+    await expect.poll(state, { timeout: 8000 }).toEqual(hidden);
+
+    // The pointer over the panel keeps it (the first move only wakes the hidden panel)
+    const panelBox = await frame.locator('.dg.main').first().boundingBox();
+    if (!panelBox) throw new Error('settings panel has no box');
+    await page.mouse.move(panelBox.x - 50, panelBox.y + 20);
+    await page.mouse.move(panelBox.x + panelBox.width / 2, panelBox.y + 20, { steps: 5 });
+    await page.waitForTimeout(4500);
+    expect(await state()).toEqual(shown);
+
+    // Turned off: stored, and never hides
+    await guiControl('Auto-hide controls', 'input[type=checkbox]').uncheck();
+    await expect
+        .poll(() => page.evaluate(() => localStorage.getItem('audio-visualizer-settings-autoHideControls')))
+        .toBe('false');
+    await sandbox.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.mouse.move(800, 450);
+    await page.waitForTimeout(4500);
+    expect(await state()).toEqual(shown);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+
+    // A new window keeps it off
+    const reopened = await openAnimationPage();
+    await reopened.page.mouse.move(800, 450);
+    await reopened.page.waitForTimeout(4500);
+    expect(
+        await reopened.frame
+            .locator('.dg li.cr')
+            .filter({ has: reopened.frame.locator('.property-name', { hasText: /^Auto-hide controls$/ }) })
+            .locator('input[type=checkbox]')
+            .isChecked(),
+    ).toBe(false);
+    expect(
+        await getSandboxFrame(reopened.page).evaluate(
+            () => getComputedStyle(document.querySelector('.dg.ac') as Element).visibility,
+        ),
+    ).toBe('visible');
+    expectNoUnexpectedErrors(reopened.errors);
+    await reopened.page.close();
 });
 
 /** Record every <select> whose value is written while detached from the DOM. dat.gui's listen()
