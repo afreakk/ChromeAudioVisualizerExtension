@@ -14,6 +14,7 @@ export class Butterchurn implements IScene {
     private lastTime: number = 0;
     private lastCycleSeconds: number = 0;
     private cyclePresetInterval: ReturnType<typeof setInterval> | null = null;
+    private settings: ButterchurnSetting | null = null;
     private audioBuffer: Uint8Array = new Uint8Array(1024);
     private audioBufferL: Uint8Array = new Uint8Array(1024);
     private audioBufferR: Uint8Array = new Uint8Array(1024);
@@ -54,6 +55,7 @@ export class Butterchurn implements IScene {
         if (!this.visualizer) return;
         const preset = presets[settings.preset];
         if (!preset) return;
+        this.settings = settings;
         this.visualizer.loadPreset(preset, settings.blendLength);
         if (!settings.cyclePresets) {
             if (this.cyclePresetInterval !== null) {
@@ -67,9 +69,12 @@ export class Butterchurn implements IScene {
             }
             this.lastCycleSeconds = settings.cycleSeconds;
             this.cyclePresetInterval = setInterval(() => {
-                settings.preset = getRandomPreset();
-                window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: settings.preset }));
-                this.updateSettings(settings);
+                // The latest settings object, not the one that armed the interval: the settings pop-out sends
+                // a new object on every change, and the sandbox seeds a rebuilt settings UI from the latest
+                const current = this.settings ?? settings;
+                current.preset = getRandomPreset();
+                window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: current.preset }));
+                this.updateSettings(current);
             }, settings.cycleSeconds * 1000);
         }
     }

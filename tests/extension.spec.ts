@@ -1697,6 +1697,136 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
     await page.close();
 });
 
+/** A dat.gui row in `target`, by its label. */
+function guiRow(target: Page | Frame, label: string) {
+    return target
+        .locator('.dg li.cr')
+        .filter({ has: target.locator('.property-name', { hasText: new RegExp(`^${label}$`) }) });
+}
+
+/** What a dat.gui row shows: a checkbox's state, else its input's or dropdown's value. */
+async function guiValue(target: Page | Frame, label: string): Promise<string | boolean | null> {
+    return guiRow(target, label).evaluate((row) => {
+        const checkbox = row.querySelector('input[type=checkbox]') as HTMLInputElement | null;
+        if (checkbox) return checkbox.checked;
+        return (row.querySelector('input, select') as HTMLInputElement | HTMLSelectElement | null)?.value ?? null;
+    });
+}
+
+/** Change a dat.gui number field or checkbox as a user does. */
+async function setGuiValue(target: Page | Frame, label: string, value: number | boolean) {
+    await guiRow(target, label).evaluate((row, v) => {
+        const checkbox = row.querySelector('input[type=checkbox]') as HTMLInputElement | null;
+        if (checkbox) {
+            if (checkbox.checked !== v) checkbox.click();
+            return;
+        }
+        const input = row.querySelector('input') as HTMLInputElement;
+        input.value = String(v);
+        input.dispatchEvent(new Event('change'));
+    }, value);
+}
+
+/** Click "Open settings in Window" in the embedded UI and return the pop-out once it shows its panel. */
+async function openSettingsPopOut(sandbox: Frame): Promise<Page> {
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    await expect(guiRow(popup, 'preset')).toHaveCount(1);
+    return popup;
+}
+
+test('opening and closing the settings pop-out keeps the running scene and its settings', async () => {
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // A fresh browser on GPU-less CI loses its first WebGL context ~0.6 s in, and the scene is rebuilt
+    // 1 s later: let that happen before counting rebuilds.
+    await page.waitForTimeout(2500);
+    // User tweaks; cycling off so the preset holds still
+    await setGuiValue(sandbox, 'blendLength', 2);
+    await setGuiValue(sandbox, 'cyclePresets', false);
+    const preset = await butterchurnPreset(frame);
+    expect(preset).toBeTruthy();
+    await markCurrentCanvas(frame);
+    await countSceneBuilds(page);
+    const sceneKept = async () => ({
+        builds: await scenesBuilt(page),
+        canvases: await frame.locator('canvas').count(),
+        marked: await frame.locator('canvas[data-test-marker]').count(),
+    });
+
+    const popup = await openSettingsPopOut(sandbox);
+    const popupErrors = collectErrors(popup);
+    expect.soft(await guiValue(popup, 'preset'), 'pop-out preset').toBe(preset);
+    expect.soft(await guiValue(popup, 'blendLength'), 'pop-out blendLength').toBe('2');
+    expect.soft(await guiValue(popup, 'cyclePresets'), 'pop-out cyclePresets').toBe(false);
+    // A change in the pop-out reaches the scene (checked after closing: the embedded UI shows it)
+    await setGuiValue(popup, 'blendLength', 3);
+    await page.waitForTimeout(1000);
+    expect.soft(await sceneKept(), 'after opening the pop-out').toEqual({ builds: 0, canvases: 1, marked: 1 });
+
+    await popup.close();
+    await expect(guiRow(sandbox, 'preset')).toHaveCount(1);
+    expect.soft(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(preset);
+    expect.soft(await guiValue(sandbox, 'blendLength'), 'embedded blendLength after closing').toBe('3');
+    expect.soft(await guiValue(sandbox, 'cyclePresets'), 'embedded cyclePresets after closing').toBe(false);
+    await page.waitForTimeout(1000);
+    expect(await sceneKept(), 'after closing the pop-out').toEqual({ builds: 0, canvases: 1, marked: 1 });
+
+    // Picking a different scene in the rebuilt embedded UI still switches
+    await switchScene(page, frame, sceneNames.ChromaWave);
+    expect(await scenesBuilt(page)).toBe(1);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('closing the settings pop-out shows the preset Butterchurn cycled to while it was open', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // Run preset cycling by hand: keep the interval callback Butterchurn arms for cycleSeconds 600
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycleTick: (() => void) | null };
+        w.__cycleTick = null;
+        const original = window.setInterval;
+        window.setInterval = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+            if (ms === 600_000) w.__cycleTick = fn;
+            return original(fn, ms, ...args);
+        }) as typeof window.setInterval;
+    });
+    await setGuiValue(sandbox, 'cycleSeconds', 600);
+    expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
+        'function',
+    );
+
+    const popup = await openSettingsPopOut(sandbox);
+    const popupErrors = collectErrors(popup);
+    // A change in the pop-out hands the scene a copy of the settings
+    await setGuiValue(popup, 'blendLength', 1);
+    await page.waitForTimeout(500);
+    const cycled = await sandbox.evaluate(() => {
+        let preset = '';
+        const record = (e: Event) => {
+            preset = (e as CustomEvent<string>).detail;
+        };
+        window.addEventListener('butterchurn-preset-cycled', record);
+        (window as unknown as { __cycleTick: () => void }).__cycleTick();
+        window.removeEventListener('butterchurn-preset-cycled', record);
+        return preset;
+    });
+    expect(cycled).toBeTruthy();
+    await expect(guiRow(popup, 'preset').locator('select'), 'pop-out follows the cycle').toHaveValue(cycled);
+    await popup.close();
+    await expect(guiRow(sandbox, 'preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'blendLength')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('rapid scene switching does not exhaust WebGL context limit', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
