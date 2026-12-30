@@ -20,13 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # pnpm version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Lint (Biome)
@@ -35,34 +34,40 @@ jobs:
         run: pnpm run check:scenes
       - name: Type check
         run: pnpm run compile
+      # Any manifest change (permissions, CSP, commands, ...) fails here until scripts/manifest-snapshot.json
+      # is updated in the same PR.
+      - name: Build extension
+        run: pnpm run build
+      - name: Manifest security snapshot
+        run: pnpm run check:manifest
 
   e2e:
     # Pinned (not ubuntu-latest): relies on the image's preinstalled xvfb-run.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # pnpm version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          version: 10
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Build extension
         run: pnpm run build
       # Chromium comes from the flake (pkgs.playwright-driver.browsers, pinned by
       # flake.lock) so its version matches the pinned @playwright/test.
-      - uses: cachix/install-nix-action@v32
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Fetch Nix devShell (Playwright browsers)
         run: nix develop --command true
       # Tests launch Chromium headed (extensions need it), so give it a virtual display.
       # Step timeout below the job timeout so a hang fails the step and the
       # artifact upload still runs.
       #
-      # No retries: the suite shares one browser across tests, and a retry runs in a
-      # fresh browser, which would hide bugs that only show after many scene switches.
+      # retries: 1 with failOnFlakyTests (playwright.config.ts): a retry runs in a fresh
+      # browser, which could hide bugs that only show after many scene switches, so a test
+      # that passes only on retry still fails the run; the report labels it flaky.
       - name: Playwright E2E
         timeout-minutes: 20
         run: >-
@@ -71,11 +76,9 @@ jobs:
           npx playwright test --forbid-only
       - name: Upload Playwright artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: playwright-artifacts-${{ github.run_attempt }}
-          path: |
-            test-results/
-            tests/screenshots/
+          path: test-results/
           if-no-files-found: ignore
           retention-days: 14
