@@ -1,6 +1,6 @@
 import * as dat from 'dat.gui';
 import { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
-import { isSceneUnusable } from '@/src/scene/sceneHealth';
+import { isSceneUnusable, unusableScenesList } from '@/src/scene/sceneHealth';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
@@ -209,8 +209,13 @@ export class SettingsUserInterface {
                             const running = this.currentBaseScene
                                 ? { sceneName: this.currentBaseScene, sceneSettings: this.currentSettings }
                                 : {};
+                            // ...and the scenes cycling skips: it sends no set-scene on open to learn them
                             window.sandboxEventMessageHolder?.source?.postMessage(
-                                { ...openSettingsWindowEvent.toMessage(), ...running },
+                                {
+                                    ...openSettingsWindowEvent.toMessage(),
+                                    ...running,
+                                    unusableScenes: unusableScenesList(),
+                                },
                                 { targetOrigin: window.sandboxEventMessageHolder.origin },
                             );
                         },

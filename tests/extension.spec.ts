@@ -2670,6 +2670,48 @@ test('cycle scenes skips scenes that failed in this session, also from the pop-o
     await page.close();
 });
 
+// With #54 the pop-out sends no set-scene when it opens on the running scene, so it cannot learn the
+// failed scenes in reply to one: it gets them with the running scene instead
+test('cycle scenes: a pop-out opened next to a failed scene skips it on its first switch', async () => {
+    await seedLocalStorage({
+        selectedScene: JSON.stringify(sceneNames.ParticleCircle),
+        cycleScenes: 'true',
+        cycleScenesSeconds: String(CYCLE_TEST_SECONDS),
+    });
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(disableWebGl);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    const sandbox = getSandboxFrame(page);
+
+    // PsychedelicCube (WebGL) fails without WebGL; then run ParticleCircle, the scene before it
+    await pickScene(sandbox, sceneNames.PsychedelicCube);
+    await expect(frame.locator('#webgl-unavailable-notice')).toBeVisible();
+    await pickScene(sandbox, sceneNames.ParticleCircle);
+    await recordSceneSwitches(sandbox);
+
+    // Open the pop-out right away, before the embedded countdown runs out; only its timer runs now
+    const popupPromise = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await popupPromise;
+    const popupErrors = collectErrors(popup);
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    await expect.poll(async () => (await sceneSwitches(sandbox)).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    const names = (await sceneSwitches(sandbox)).map((sw) => sw.name);
+    expect(names[0], names.join(', ')).toBe(sceneNames.AudioTerrain);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await popup.close();
+    await page.close();
+});
+
 test('cycle scenes runs in one settings UI only: the pop-out window while open, else the embedded one', async () => {
     await seedLocalStorage({
         selectedScene: JSON.stringify(sceneNames.SeventiesScene),

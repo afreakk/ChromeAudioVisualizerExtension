@@ -430,6 +430,11 @@ export default defineBackground(() => {
                     params.set('scene', sceneName);
                     params.set('settings', JSON.stringify(sceneSettings));
                 }
+                // Scenes that failed in the animation window, for the pop-out's scene cycling to skip
+                const { unusableScenes } = message as { unusableScenes?: unknown };
+                if (Array.isArray(unusableScenes) && unusableScenes.length > 0) {
+                    params.set('unusable', JSON.stringify(unusableScenes));
+                }
                 const win = await chrome.windows.create({
                     url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
                     type: 'popup',
