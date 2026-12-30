@@ -63,6 +63,8 @@ export class AudioTerrain implements IScene {
     private grid: TerrainPoint[][] = [];
     private allocatedGridW: number = 0;
     private allocatedGridH: number = 0;
+    private heightColorLut: string[] = [];
+    private static readonly HEIGHT_COLOR_STEPS = 64;
 
     constructor() {
         this.audioData = new NormalAudioDataDto([]);
@@ -78,10 +80,31 @@ export class AudioTerrain implements IScene {
         if (!this.ctx) {
             return;
         }
+
+        this.rebuildHeightColorLut();
     }
 
     updateSettings(settings: AudioTerrainSetting): void {
         this.settings = settings;
+        this.rebuildHeightColorLut();
+    }
+
+    // getHeightColor builds an rgb() string per call; the filled-polygon mode calls
+    // it twice per quad (~1,500 strings/frame). The gradient only depends on the
+    // terrain color settings, so quantize it to a lookup table instead.
+    private rebuildHeightColorLut(): void {
+        const steps = AudioTerrain.HEIGHT_COLOR_STEPS;
+        this.heightColorLut = [];
+        for (let i = 0; i < steps; i++) {
+            this.heightColorLut.push(this.getHeightColor(i / (steps - 1)));
+        }
+    }
+
+    private heightColorAt(heightRatio: number): string {
+        const lut = this.heightColorLut;
+        if (lut.length === 0) return this.getHeightColor(heightRatio);
+        const index = Math.min(lut.length - 1, Math.max(0, Math.round(heightRatio * (lut.length - 1))));
+        return lut[index];
     }
 
     updateAudioData(data: NormalAudioDataDto): void {
@@ -118,7 +141,9 @@ export class AudioTerrain implements IScene {
         return (data[i] || 0) / 255;
     }
 
-    private projectPoint(x: number, y: number, z: number): { x: number; y: number; scale: number } | null {
+    // Writes the projection into `out` (the preallocated grid point) instead of
+    // returning a fresh object — this runs once per grid point per frame.
+    private projectPoint(x: number, y: number, z: number, out: TerrainPoint): boolean {
         const s = this.settings;
         const canvas = this.canvas!;
 
@@ -130,15 +155,15 @@ export class AudioTerrain implements IScene {
         const relZ = z - camZ;
 
         // Don't render points behind camera
-        if (relZ >= -1) return null;
+        if (relZ >= -1) return false;
 
         // Perspective projection
         const fov = 400;
         const scale = fov / -relZ;
-        const screenX = canvas.width / 2 + x * scale;
-        const screenY = canvas.height / 2 - (y - camY) * scale + s.horizonOffset;
-
-        return { x: screenX, y: screenY, scale };
+        out.x = canvas.width / 2 + x * scale;
+        out.y = canvas.height / 2 - (y - camY) * scale + s.horizonOffset;
+        out.scale = scale;
+        return true;
     }
 
     private getTerrainHeight(x: number, z: number, audioBoost: number): number {
@@ -292,13 +317,9 @@ export class AudioTerrain implements IScene {
             for (let x = 0; x < gridW; x++) {
                 const worldX = (x - halfW) * s.tileSize;
                 const terrainY = this.getTerrainHeight(worldX, worldZ, normalizedAudio * 3 + 0.5);
-                const projected = this.projectPoint(worldX, terrainY, worldZ);
                 const point = points[z][x];
 
-                if (projected) {
-                    point.x = projected.x;
-                    point.y = projected.y;
-                    point.scale = projected.scale;
+                if (this.projectPoint(worldX, terrainY, worldZ, point)) {
                     point.worldY = terrainY;
                     point.valid = true;
                 } else {
@@ -315,19 +336,23 @@ export class AudioTerrain implements IScene {
             // Wireframe mode - draw grid lines
             ctx.lineWidth = s.lineWidth;
 
+            // Canvas applies only the strokeStyle/globalAlpha in effect at stroke()
+            // time, so a single polyline can only ever render with one color — the
+            // old per-point assignments built ~1,500 discarded color strings per
+            // frame. Track the last valid point's values and set them once.
+
             // Draw horizontal lines (rows)
             for (let z = 0; z < gridH; z++) {
                 ctx.beginPath();
                 let started = false;
+                let lastHeightRatio = 0;
+                let lastScale = 0;
 
                 for (let x = 0; x < gridW; x++) {
                     const p = points[z][x];
                     if (p.valid) {
-                        const heightRatio = Math.min(Math.max(p.worldY / s.mountainHeight, 0), 1);
-                        const alpha = Math.min(1, p.scale * 0.5) * (0.5 + s.glowIntensity * 0.5);
-
-                        ctx.strokeStyle = this.getHeightColor(heightRatio);
-                        ctx.globalAlpha = alpha;
+                        lastHeightRatio = Math.min(Math.max(p.worldY / s.mountainHeight, 0), 1);
+                        lastScale = p.scale;
 
                         if (!started) {
                             ctx.moveTo(p.x, p.y);
@@ -337,22 +362,25 @@ export class AudioTerrain implements IScene {
                         }
                     }
                 }
-                ctx.stroke();
+                if (started) {
+                    ctx.strokeStyle = this.heightColorAt(lastHeightRatio);
+                    ctx.globalAlpha = Math.min(1, lastScale * 0.5) * (0.5 + s.glowIntensity * 0.5);
+                    ctx.stroke();
+                }
             }
 
             // Draw vertical lines (columns)
             for (let x = 0; x < gridW; x++) {
                 ctx.beginPath();
                 let started = false;
+                let lastHeightRatio = 0;
+                let lastScale = 0;
 
                 for (let z = 0; z < gridH; z++) {
                     const p = points[z][x];
                     if (p.valid) {
-                        const heightRatio = Math.min(Math.max(p.worldY / s.mountainHeight, 0), 1);
-                        const alpha = Math.min(1, p.scale * 0.5) * (0.5 + s.glowIntensity * 0.5);
-
-                        ctx.strokeStyle = this.getHeightColor(heightRatio);
-                        ctx.globalAlpha = alpha;
+                        lastHeightRatio = Math.min(Math.max(p.worldY / s.mountainHeight, 0), 1);
+                        lastScale = p.scale;
 
                         if (!started) {
                             ctx.moveTo(p.x, p.y);
@@ -362,7 +390,11 @@ export class AudioTerrain implements IScene {
                         }
                     }
                 }
-                ctx.stroke();
+                if (started) {
+                    ctx.strokeStyle = this.heightColorAt(lastHeightRatio);
+                    ctx.globalAlpha = Math.min(1, lastScale * 0.5) * (0.5 + s.glowIntensity * 0.5);
+                    ctx.stroke();
+                }
             }
         } else {
             // Filled polygon mode
@@ -379,7 +411,7 @@ export class AudioTerrain implements IScene {
                         const alpha = Math.min(1, p1.scale * 0.3) * 0.8;
 
                         ctx.globalAlpha = alpha;
-                        ctx.fillStyle = this.getHeightColor(heightRatio);
+                        ctx.fillStyle = this.heightColorAt(heightRatio);
 
                         ctx.beginPath();
                         ctx.moveTo(p1.x, p1.y);
@@ -391,7 +423,7 @@ export class AudioTerrain implements IScene {
 
                         // Draw edges with brighter color
                         ctx.globalAlpha = alpha * 0.7;
-                        ctx.strokeStyle = this.getHeightColor(Math.min(heightRatio + 0.2, 1));
+                        ctx.strokeStyle = this.heightColorAt(Math.min(heightRatio + 0.2, 1));
                         ctx.lineWidth = 0.5;
                         ctx.stroke();
                     }
