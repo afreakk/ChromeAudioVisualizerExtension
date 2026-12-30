@@ -27,8 +27,6 @@ export default defineBackground(() => {
     let restartInFlight = false;
     let pendingRestartNonce: string | null = null;
     let awaitingMicPrime = false;
-    // Tab whose audio is being captured, for the "tab was closed" notice.
-    let capturedTabId: number | null = null;
     // Why the current animation window has no audio. Kept for the window to ask for on load,
     // because a capture failure at startup happens before the window can receive messages.
     let currentAudioProblem: audioProblem | null = null;
@@ -70,7 +68,6 @@ export default defineBackground(() => {
         );
         chrome.runtime.sendMessage(startStreamMessage.toMessage());
         streaming = true;
-        capturedTabId = targetTabId;
     }
 
     function initiateMicrophoneStream() {
@@ -104,7 +101,6 @@ export default defineBackground(() => {
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
         chrome.runtime.sendMessage(stopStreamMessage.toMessage());
         streaming = false;
-        capturedTabId = null;
     }
 
     chrome.action.onClicked.addListener(async (tab) => {
@@ -313,12 +309,6 @@ export default defineBackground(() => {
         stopStream();
         reportAudioProblem(problem);
     }
-
-    chrome.tabs.onRemoved.addListener((removedTabId) => {
-        if (removedTabId === capturedTabId && activeCaptureSource === captureSource.tab) {
-            captureEnded();
-        }
-    });
 
     // Listen for windows being closed and handle both settings and animation windows
     chrome.windows.onRemoved.addListener((windowId) => {

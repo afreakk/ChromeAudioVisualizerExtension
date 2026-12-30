@@ -2269,51 +2269,45 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
-    for (const trigger of ['the captured tab closes', 'offscreen reports the track ended'] as const) {
-        test(`capture stops and the window says so when ${trigger}`, async () => {
-            const sw = await getServiceWorker(captureContext);
-            // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
+    test('capture stops and the window says so when offscreen reports the captured track ended', async () => {
+        const sw = await getServiceWorker(captureContext);
+        // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async () => 'fake-stream-id';
+        });
+        try {
+            const { seedPage, page, errors } = await openViaAction();
+            const notice = page.locator('#no-audio-notice');
+            await expect(notice).toHaveCount(0);
+            // Background stopping the dead capture (streaming=false) shows as a stop-stream message
+            await page.evaluate(() => {
+                const w = window as unknown as { __stopStreams: number };
+                w.__stopStreams = 0;
+                chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+                    if (m?.action === 'stop-stream') w.__stopStreams++;
+                });
+            });
+            // What offscreen sends when the track ends (tab closed or crashed); the offscreen side
+            // is tested in 'offscreen tells background when the captured track ends…'
+            await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(notice).toBeVisible({ timeout: 10_000 });
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
+            await expect(notice).toContainText('The captured tab was closed or stopped');
+            await expect
+                .poll(() => page.evaluate(() => (window as unknown as { __stopStreams: number }).__stopStreams))
+                .toBe(1);
+            expectNoUnexpectedErrors(errors);
+            await page.close();
+            await seedPage.close();
+        } finally {
             await sw.evaluate(() => {
                 const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
-                tc.__orig = tc.getMediaStreamId;
-                tc.getMediaStreamId = async () => 'fake-stream-id';
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
             });
-            try {
-                const { seedPage, page, errors } = await openViaAction();
-                const notice = page.locator('#no-audio-notice');
-                await expect(notice).toHaveCount(0);
-                // Background stopping the dead capture (streaming=false) shows as a stop-stream message
-                await page.evaluate(() => {
-                    const w = window as unknown as { __stopStreams: number };
-                    w.__stopStreams = 0;
-                    chrome.runtime.onMessage.addListener((m: { action?: string }) => {
-                        if (m?.action === 'stop-stream') w.__stopStreams++;
-                    });
-                });
-                if (trigger === 'the captured tab closes') {
-                    await seedPage.close();
-                } else {
-                    await page.evaluate(() =>
-                        chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }),
-                    );
-                }
-                await expect(notice).toBeVisible({ timeout: 10_000 });
-                await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
-                await expect(notice).toContainText('The captured tab was closed or stopped');
-                await expect
-                    .poll(() => page.evaluate(() => (window as unknown as { __stopStreams: number }).__stopStreams))
-                    .toBe(1);
-                expectNoUnexpectedErrors(errors);
-                await page.close();
-                await seedPage.close();
-            } finally {
-                await sw.evaluate(() => {
-                    const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
-                    if (tc.__orig) tc.getMediaStreamId = tc.__orig;
-                });
-            }
-        });
-    }
+        }
+    });
 
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
         const { seedPage, page, errors } = await openViaAction();
