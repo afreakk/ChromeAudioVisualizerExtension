@@ -7,6 +7,7 @@ import {
     StartStreamEvent,
     streamType,
 } from '@/src/utils/eventMessage';
+import { hideWebGlUnavailableNotice } from '@/src/utils/webGlNotice';
 
 export class SceneManager {
     private scene: IScene | null = null;
@@ -77,6 +78,8 @@ export class SceneManager {
         const newScene = scene;
         this.sceneSettings = settings;
         this.buildingScene = true;
+        // The new scene shows the notice again if it needs WebGL and can't get it
+        hideWebGlUnavailableNotice();
         try {
             // Clean up the current scene first to free WebGL context
             // before building the new one (avoids hitting browser context limit)

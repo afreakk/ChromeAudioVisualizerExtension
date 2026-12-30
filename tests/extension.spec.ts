@@ -1439,6 +1439,58 @@ test('sandbox settings writes reach localStorage via proxy', async () => {
     await page.close();
 });
 
+test('butterchurn preset cycling resumes after it is turned off and on again', async () => {
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // The scene announces each automatic preset change on the sandbox window.
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycled: string[] };
+        w.__cycled = [];
+        window.addEventListener('butterchurn-preset-cycled', (e) => w.__cycled.push((e as CustomEvent<string>).detail));
+    });
+    const cycleCount = () => sandbox.evaluate(() => (window as unknown as { __cycled: string[] }).__cycled.length);
+    const preset = await butterchurnPreset(frame);
+    expect(preset, 'Butterchurn settings UI shows a preset').toBeTruthy();
+    // The external settings window's path: each change arrives as a fresh settings object.
+    const sendSettings = (cyclePresets: boolean) =>
+        postToSandbox(page, {
+            target: 'animation',
+            action: 'set-scene-settings',
+            sceneSettings: { preset, blendLength: 0, cycleSeconds: 1, cyclePresets },
+        });
+
+    await sendSettings(true);
+    await expect.poll(cycleCount, { timeout: 10000, message: 'cycling starts' }).toBeGreaterThan(0);
+
+    // A tick may already be due when the off message lands: take the baseline once no preset change
+    // has happened for 2 s, which a still-running 1 s interval never allows.
+    await sendSettings(false);
+    const offSince = Date.now();
+    let afterOff = await cycleCount();
+    let quietSince = Date.now();
+    while (Date.now() - quietSince < 2000) {
+        expect(Date.now() - offSince, 'no cycling while turned off').toBeLessThan(8000);
+        await page.waitForTimeout(100);
+        const count = await cycleCount();
+        if (count !== afterOff) {
+            afterOff = count;
+            quietSince = Date.now();
+        }
+    }
+
+    await sendSettings(true);
+    await expect
+        .poll(cycleCount, { timeout: 10000, message: 'cycling resumes after turning it back on' })
+        .toBeGreaterThan(afterOff);
+    // One interval, not two: about one preset change per second.
+    const resumed = await cycleCount();
+    await page.waitForTimeout(3000);
+    expect((await cycleCount()) - resumed, 'preset changes in 3 s at cycleSeconds 1').toBeLessThanOrEqual(4);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn preset cycle updates settings state', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -1476,6 +1528,73 @@ test('butterchurn preset cycle updates settings state', async () => {
     await page.close();
 });
 
+/** Init script, every frame: the browser gives no WebGL, as Chrome without GPU acceleration on
+ *  macOS/Linux (no software fallback any more). 2D canvases still work. */
+function disableWebGl() {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: unknown) {
+        if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+        return (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+    } as typeof original;
+}
+
+test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D scenes still draw', async () => {
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(disableWebGl);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    // First run: the app's default scene, Butterchurn (WebGL2)
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    const notice = frame.locator('#webgl-unavailable-notice');
+    await expect(notice, 'default scene (Butterchurn)').toBeVisible();
+    await expect(notice).toContainText("WebGL isn't available");
+    await expect(frame.locator('canvas'), 'no empty canvas left behind').toHaveCount(0);
+
+    const noticeShownFor: string[] = [];
+    for (const scene of SCENES) {
+        // Pick it in the "Select Scene" dropdown; the embedded UI switches the scene synchronously.
+        const canvases = await frame.locator('body').evaluate((body, name) => {
+            const row = Array.from(body.querySelectorAll('.dg li.cr')).find(
+                (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+            );
+            const select = row?.querySelector('select');
+            if (!select) throw new Error('no scene dropdown');
+            select.value = name;
+            select.dispatchEvent(new Event('change'));
+            return Array.from(body.querySelectorAll('canvas')).map((c) => c.dataset.contextType ?? 'none');
+        }, scene);
+        await pumpAudioFrames(page, 10, audioShapeFor(scene));
+        if (canvases.length > 0) {
+            expect(canvases, `${scene}: one 2D canvas, none left over`).toEqual(['2d']);
+            await expect(notice, `${scene} is 2D: no notice`).toHaveCount(0);
+            expect((await readCanvas(frame)).nonBlack, `${scene} draws`).toBeGreaterThan(0);
+        } else {
+            await expect(notice, `${scene} needs WebGL: notice`).toBeVisible();
+            noticeShownFor.push(scene);
+        }
+    }
+    // Exactly the WebGL scenes went without a canvas and showed the notice; every other scene drew in 2D
+    expect(noticeShownFor.sort()).toEqual(
+        [
+            sceneNames.Butterchurn,
+            sceneNames.ChromaWave,
+            sceneNames.CircleBurst,
+            sceneNames.Dancing3DCubes,
+            sceneNames.DancingCubes3DSinus,
+            sceneNames.DancingHorizon,
+            sceneNames.FrostFire,
+            sceneNames.PsychedelicCube,
+            sceneNames.SunFlower,
+            sceneNames.SynthBars,
+        ].sort(),
+    );
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
@@ -1491,6 +1610,90 @@ test('malformed settings in localStorage does not crash', async () => {
     expect(r.contextLost).toBe(false);
 
     expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+/** Record every <select> whose value is written while detached from the DOM. dat.gui's listen()
+ *  loop writes the listened dropdown's value every frame; a detached dropdown still being written
+ *  is a leaked loop. */
+async function trackDetachedSelectWrites(target: Page | Frame) {
+    await target.evaluate(() => {
+        const w = window as unknown as { __detachedSelects: Set<HTMLSelectElement> };
+        w.__detachedSelects = new Set();
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value') as PropertyDescriptor;
+        Object.defineProperty(HTMLSelectElement.prototype, 'value', {
+            ...desc,
+            set(this: HTMLSelectElement, value: string) {
+                if (!this.isConnected) w.__detachedSelects.add(this);
+                desc.set?.call(this, value);
+            },
+        });
+    });
+}
+
+/** How many detached <select>s get written during `ms`. */
+async function detachedSelectsWrittenDuring(target: Page | Frame, ms = 1000): Promise<number> {
+    await target.evaluate(() => (window as unknown as { __detachedSelects: Set<unknown> }).__detachedSelects.clear());
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    return target.evaluate(() => (window as unknown as { __detachedSelects: Set<unknown> }).__detachedSelects.size);
+}
+
+/** Click a dat.gui button (function controller) by its label, as a user does. */
+async function clickGuiButton(target: Page | Frame, label: string) {
+    await target.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
+}
+
+/** Pretend Butterchurn auto-cycled to `preset`, and wait until the dropdown in `target` shows it. */
+async function expectDropdownFollowsCycle(target: Page | Frame, preset: string) {
+    await target.evaluate((p) => {
+        window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: p }));
+    }, preset);
+    await expect(
+        target
+            .locator('.dg li.cr')
+            .filter({ hasText: /^preset/ })
+            .locator('select'),
+    ).toHaveValue(preset);
+}
+
+test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still follow cycling', async () => {
+    const REBUILDS = 5;
+    const presetNames = (target: Page | Frame) =>
+        target
+            .locator('.dg li.cr')
+            .filter({ hasText: /^preset/ })
+            .locator('select option')
+            .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
+
+    // Embedded settings UI (sandbox iframe). Reset Settings rebuilds the Scene Settings panel, as a
+    // scene switch or the settings window closing does.
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await trackDetachedSelectWrites(sandbox);
+    for (let i = 0; i < REBUILDS; i++) {
+        await clickGuiButton(sandbox, 'Reset Settings');
+        await page.waitForTimeout(200);
+    }
+    expect(await detachedSelectsWrittenDuring(sandbox), `embedded UI after ${REBUILDS} rebuilds`).toBe(0);
+    const [firstPreset, secondPreset] = await presetNames(sandbox);
+    await expectDropdownFollowsCycle(sandbox, secondPreset);
+
+    // The pop-out settings window builds the same panel.
+    const popup = await context.newPage();
+    const popupErrors = collectErrors(popup);
+    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await expect(popup.locator('.dg li.cr').filter({ hasText: /^preset/ })).toHaveCount(1);
+    await trackDetachedSelectWrites(popup);
+    for (let i = 0; i < REBUILDS; i++) {
+        await clickGuiButton(popup, 'Reset Settings');
+        await popup.waitForTimeout(200);
+    }
+    expect(await detachedSelectsWrittenDuring(popup), `settings window after ${REBUILDS} rebuilds`).toBe(0);
+    await expectDropdownFollowsCycle(popup, firstPreset);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await popup.close();
     await page.close();
 });
 
@@ -2035,5 +2238,158 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors, [denial]);
 
         await page.close();
+    });
+});
+
+// Regression coverage for #19: initiateStream() must release MediaStream tracks and close
+// any created AudioContext if setup throws after getUserMedia().
+test.describe('offscreen initiateStream cleanup on failure', () => {
+    async function runOffscreenFailureScenario(
+        failureMode: 'constructor-throws' | 'setup-throws' | 'close-rejects',
+    ): Promise<{ events: string[]; captureIsActive: boolean | undefined; recoverySent: boolean }> {
+        const page = await context.newPage();
+        try {
+            await page.addInitScript((mode: string) => {
+                const events: string[] = [];
+                (window as unknown as { __events: string[] }).__events = events;
+
+                const origSetTimeout = window.setTimeout.bind(window);
+                window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
+                    events.push('recovery.scheduled');
+                    return origSetTimeout(handler, timeout, ...args);
+                }) as typeof window.setTimeout;
+
+                const fakeStream = {
+                    getTracks: () => [
+                        {
+                            stop: () => {
+                                events.push('track.stop');
+                            },
+                        },
+                        {
+                            stop: () => {
+                                events.push('track.stop');
+                            },
+                        },
+                    ],
+                } as unknown as MediaStream;
+
+                (navigator.mediaDevices as { getUserMedia: typeof navigator.mediaDevices.getUserMedia }).getUserMedia =
+                    async () => {
+                        events.push('getUserMedia');
+                        return fakeStream;
+                    };
+
+                class FailingAudioContext {
+                    constructor() {
+                        events.push('audioContext.construct');
+                        if (mode === 'constructor-throws') {
+                            throw new Error('Synthetic AudioContext constructor failure');
+                        }
+                    }
+
+                    createMediaStreamSource(): MediaStreamAudioSourceNode {
+                        events.push('audioContext.createMediaStreamSource');
+                        throw new Error('Synthetic createMediaStreamSource failure');
+                    }
+
+                    close(): Promise<void> {
+                        events.push('audioContext.close.start');
+                        return new Promise<void>((resolve, reject) => {
+                            origSetTimeout(() => {
+                                events.push('audioContext.close.end');
+                                if (mode === 'close-rejects') {
+                                    reject(new Error('Synthetic AudioContext close failure'));
+                                } else {
+                                    resolve();
+                                }
+                            }, 50);
+                        });
+                    }
+                }
+
+                (window as unknown as { AudioContext: unknown }).AudioContext = FailingAudioContext;
+            }, failureMode);
+
+            await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+            await page.waitForLoadState('load');
+
+            let sw = context.serviceWorkers()[0];
+            if (!sw) {
+                sw = await context.waitForEvent('serviceworker');
+            }
+
+            const recoveryPromise = sw.evaluate(() => {
+                return new Promise<boolean>((resolve) => {
+                    const timeout = setTimeout(() => {
+                        chrome.runtime.onMessage.removeListener(listener);
+                        resolve(false);
+                    }, 3000);
+                    function listener(msg: { target?: string; action?: string; source?: string }) {
+                        if (
+                            msg?.target === 'background' &&
+                            msg?.action === 'initiate-stream' &&
+                            msg?.source === 'tab'
+                        ) {
+                            clearTimeout(timeout);
+                            chrome.runtime.onMessage.removeListener(listener);
+                            resolve(true);
+                        }
+                    }
+                    chrome.runtime.onMessage.addListener(listener);
+                });
+            });
+
+            await sw.evaluate(() => {
+                chrome.runtime.sendMessage({
+                    target: 'offscreen',
+                    action: 'initiate-stream',
+                    streamId: 'fake-tab-stream-id',
+                    source: 'tab',
+                });
+            });
+
+            const recoverySent = await recoveryPromise;
+            const result = await page.evaluate(() => ({
+                events: (window as unknown as { __events: string[] }).__events,
+                captureIsActive: (window as unknown as { captureIsActive?: boolean }).captureIsActive,
+            }));
+
+            return { ...result, recoverySent };
+        } finally {
+            await page.close();
+        }
+    }
+
+    test('stops captured stream tracks before scheduling recovery when new AudioContext() throws', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('constructor-throws');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events.indexOf('track.stop')).toBeLessThan(events.indexOf('recovery.scheduled'));
+    });
+
+    test('stops tracks and closes AudioContext before scheduling recovery when graph setup throws', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('setup-throws');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events).toContain('audioContext.close.start');
+        expect(events).toContain('audioContext.close.end');
+        expect(events.lastIndexOf('track.stop')).toBeLessThan(events.indexOf('recovery.scheduled'));
+        expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
+    });
+
+    test('still schedules recovery if AudioContext.close() rejects during failure cleanup', async () => {
+        const { events, captureIsActive, recoverySent } = await runOffscreenFailureScenario('close-rejects');
+
+        expect(captureIsActive).not.toBe(true);
+        expect(recoverySent).toBe(true);
+        expect(events.filter((e) => e === 'track.stop')).toHaveLength(2);
+        expect(events).toContain('audioContext.close.start');
+        expect(events).toContain('audioContext.close.end');
+        expect(events.indexOf('audioContext.close.end')).toBeLessThan(events.indexOf('recovery.scheduled'));
     });
 });
