@@ -33,6 +33,8 @@ export enum audioProblem {
     tabCaptureFailed = 'tab-capture-failed',
     recoveryFailed = 'recovery-failed',
     tabClosed = 'tab-closed',
+    // Not a capture error: nothing but silence since the window opened (animationWindow/main.js)
+    noSoundYet = 'no-sound-yet',
 }
 export enum streamType {
     butterChurn = 'butterChurn',

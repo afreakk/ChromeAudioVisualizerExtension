@@ -1,5 +1,5 @@
-import { hideAudioNotice, showAudioNotice } from '@/src/utils/audioNotice';
-import { messageAction, messageTarget } from '@/src/utils/eventMessage';
+import { audioHasSound, hideAudioNotice, showAudioNotice } from '@/src/utils/audioNotice';
+import { audioProblem, messageAction, messageTarget } from '@/src/utils/eventMessage';
 import { STORAGE_PREFIX } from '@/src/utils/settings';
 
 let theFrame = null;
@@ -67,7 +67,19 @@ chrome.runtime
         // Background unreachable: nothing to show
     });
 
+// First-run hint: capture works but the tab plays nothing yet (the user hasn't pressed play, or
+// started from a page with no sound). Only until the first sound; after that, never again in this
+// window, so quiet passages or pauses later on can't trigger it.
+const NO_SOUND_HINT_MS = 5000;
+let soundHeard = false;
+const noSoundTimer = setTimeout(() => showAudioNotice(audioProblem.noSoundYet), NO_SOUND_HINT_MS);
+
 chrome.runtime.onMessage.addListener((message) => {
+    if (!soundHeard && message.action === messageAction.updateAudioData && audioHasSound(message.audioData)) {
+        soundHeard = true;
+        clearTimeout(noSoundTimer);
+        hideAudioNotice(audioProblem.noSoundYet);
+    }
     if (message.target === messageTarget.animation && message.action === messageAction.audioProblem) {
         showAudioNotice(message.problem);
         return;

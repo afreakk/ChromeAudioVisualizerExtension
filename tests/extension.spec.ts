@@ -850,6 +850,47 @@ test('no no-audio notice while audio flows normally', async () => {
     await page.close();
 });
 
+test('a "no sound yet" hint shows after 5 s of silence, goes on the first sound, and never returns', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    /** Send frames through the real relay for `ms`, as offscreen does. */
+    const sendViaRuntime = (bins: number[], ms: number) =>
+        sw.evaluate(
+            async ({ bins, ms }) => {
+                const end = Date.now() + ms;
+                do {
+                    await chrome.runtime.sendMessage({
+                        target: 'animation',
+                        action: 'update-audio-data',
+                        audioData: { timeByteArray: bins, timestamp: Date.now() },
+                    });
+                    await new Promise((resolve) => setTimeout(resolve, 16));
+                } while (Date.now() < end);
+            },
+            { bins, ms },
+        );
+    const silence = new Array(256).fill(0);
+    const quiet = Array.from({ length: 256 }, (_, i) => (i === 10 ? 1 : 0));
+
+    // A silent tab: capture works, frames arrive, all zero
+    await sendViaRuntime(silence, 6000);
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toContainText('No sound yet');
+
+    // The quietest possible sound removes it
+    await sendViaRuntime(quiet, 0);
+    await expect(notice).toHaveCount(0);
+
+    // A later pause does not bring it back
+    await sendViaRuntime(silence, 6000);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
