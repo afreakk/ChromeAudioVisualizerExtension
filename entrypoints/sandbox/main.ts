@@ -2,10 +2,8 @@ import type { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
 import type { SetSceneSettingsEvent } from '@/src/scene/events/setSceneSettingsEvent';
 import type { IScene } from '@/src/scene/scene';
 import { SceneManager } from '@/src/scene/sceneManager';
-import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
-import { getRandomPreset } from '@/src/scene/scenes/butterchurn/setting';
 import { SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import {
     type AnimationReadyEvent,
@@ -195,17 +193,8 @@ document.addEventListener(
 function rebuildAfterContextLoss() {
     const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
     if (!createScene) return;
-    let settings = sceneManager.currentSettings;
-    const runningPreset = (settings as { preset?: unknown }).preset;
-    if (currentSceneName === sceneNames.Butterchurn && typeof runningPreset === 'string') {
-        // The running preset's shaders may be what reset the GPU: rebuild with another one, keeping
-        // the other settings, and let the settings UI follow as for automatic preset cycling.
-        let preset = getRandomPreset();
-        for (let i = 0; i < 10 && preset === runningPreset; i++) preset = getRandomPreset();
-        settings = { ...settings, preset };
-        window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: preset }));
-    }
-    sceneManager.setScene(createScene(), settings);
+    // Current settings, so Butterchurn keeps its preset (preset cycling updates settings.preset in place)
+    sceneManager.setScene(createScene(), sceneManager.currentSettings);
 }
 
 window.addEventListener(messageAction.setSceneSettings, (event) => {

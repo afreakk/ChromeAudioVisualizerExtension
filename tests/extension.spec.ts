@@ -1641,7 +1641,7 @@ test('a WebGL scene recovers from a lost context with its custom scene settings'
     await page.close();
 });
 
-test('butterchurn recovers from a lost WebGL context with a different preset', async () => {
+test('butterchurn recovers from a lost WebGL context with the same preset', async () => {
     const page = await context.newPage();
     const errors = collectErrors(page);
     await page.addInitScript(startOnScene, LIGHT_SCENE);
@@ -1689,7 +1689,7 @@ test('butterchurn recovers from a lost WebGL context with a different preset', a
     await switchScene(page, frame, sceneNames.Butterchurn);
 
     // Settings as the pop-out settings window sends them (a copy, not the embedded UI's object), with
-    // automatic cycling off, so only the rebuild can change the preset
+    // automatic cycling off, so only the rebuild could change the preset
     await postToSandbox(page, {
         target: 'animation',
         action: 'set-scene-settings',
@@ -1719,12 +1719,12 @@ test('butterchurn recovers from a lost WebGL context with a different preset', a
     expect(await frame.locator('canvas').count()).toBe(1);
     expect(await renderFramesWhilePumping(page, sandbox, 30, 'butterchurn')).toBeGreaterThan(0);
     expect((await readCanvas(frame)).contextLost).toBe(false);
-    // ...and loaded another preset than the one running at the loss (it may have reset the GPU)
+    // ...and loaded the preset that was running at the loss, not another one
     const reloads = (await loads()).slice(loadedBefore.length).map((p) => p === presetSourceAtLoss);
     expect(reloads.length, 'the rebuilt scene loaded a preset').toBeGreaterThan(0);
-    expect(reloads, 'presets loaded after the loss: same as at the loss?').not.toContain(true);
-    // The settings UI follows it
-    await expect.poll(() => butterchurnPreset(frame)).not.toBe(presetAtLoss);
+    expect(reloads, 'presets loaded after the loss: same as at the loss?').not.toContain(false);
+    // The settings UI still shows it
+    expect(await butterchurnPreset(frame)).toBe(presetAtLoss);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
