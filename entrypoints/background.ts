@@ -68,7 +68,7 @@ export default defineBackground(() => {
         flushRejectedRestarts();
         const ack = new RestartCaptureAckEvent(pendingRestartNonce, success, activeCaptureSource);
         try {
-            chrome.runtime.sendMessage(ack.toMessage());
+            chrome.runtime.sendMessage(ack.toMessage()).catch(() => {});
         } catch (_e) {
             // Receiving end may not exist
         }
@@ -482,7 +482,8 @@ export default defineBackground(() => {
                 messageAction.closeSettingsWindow,
                 sourceForSandbox,
             );
-            chrome.runtime.sendMessage(closeSettingsWindow.toMessage());
+            // Rejects when the visualizer closed first (closing it removes the pop-out too)
+            chrome.runtime.sendMessage(closeSettingsWindow.toMessage()).catch(() => {});
         }
 
         if (windowId === animationWindowId) {
