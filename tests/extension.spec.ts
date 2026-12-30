@@ -4205,6 +4205,38 @@ test('butterchurn favourites: with "Only Favourites" on, cycling shows only favo
     await page.close();
 });
 
+// Each settings change from the pop-out arrives as a new object (structured clone). With the same
+// cycleSeconds the running interval is kept, so it must pick the next preset from the latest object's
+// preset, not from the one that armed it (PR #54 + #55).
+test('butterchurn favourites: after a settings change from the pop-out, cycling still never repeats the shown preset', async () => {
+    await seedLocalStorage({
+        butterchurnFavourites: JSON.stringify([FAV_A, FAV_B]),
+        butterchurnCycleOnlyFavourites: 'true',
+    });
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    const settings = (preset: string) => ({ preset, blendLength: 0, cycleSeconds: 1, cyclePresets: true });
+    // Arms the 1 s interval with an object showing FAV_A...
+    await postToSandbox(page, { target: 'animation', action: 'set-scene-settings', sceneSettings: settings(FAV_A) });
+    // ...then a new object (same cycleSeconds, so the interval stays) switches to FAV_B
+    await postToSandbox(page, { target: 'animation', action: 'set-scene-settings', sceneSettings: settings(FAV_B) });
+    await recordPresetCycles(sandbox);
+    await expect
+        .poll(async () => (await cycledPresets(sandbox)).length, { timeout: 15000, message: '3 preset changes' })
+        .toBeGreaterThanOrEqual(3);
+    const shown = [FAV_B, ...(await cycledPresets(sandbox))];
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { ...settings(shown.at(-1) ?? FAV_A), cyclePresets: false },
+    });
+    // Two favourites, never the current one: they alternate
+    expect(backToBackRepeats(shown), `shown: ${shown.join(' > ')}`).toEqual([]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn favourites: with the option off, cycling still draws from the whole pack', async () => {
     await seedLocalStorage({ butterchurnFavourites: JSON.stringify([FAV_A, FAV_B]) });
     const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
