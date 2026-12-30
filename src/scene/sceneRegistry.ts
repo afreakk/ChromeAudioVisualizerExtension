@@ -1,3 +1,4 @@
+import type { GUIFolder } from 'dat.gui';
 import type { IScene } from '@/src/scene/scene';
 import { sceneNames } from '@/src/scene/sceneNames';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
@@ -74,8 +75,9 @@ export interface SceneRegistryEntry {
     createDefaultSettings: () => ISceneSetting;
     buildSettingsUI: (
         sceneName: string,
+        // biome-ignore lint/suspicious/noExplicitAny: ISceneSetting is intentionally empty — concrete builder signatures are contravariant against it and only assign to any
         settings: any,
-        settingsFolder: any,
+        settingsFolder: GUIFolder,
         isExternalUi: boolean,
         onCleanup?: (cb: () => void) => void,
     ) => void;
