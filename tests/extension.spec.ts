@@ -1528,6 +1528,73 @@ test('butterchurn preset cycle updates settings state', async () => {
     await page.close();
 });
 
+/** Init script, every frame: the browser gives no WebGL, as Chrome without GPU acceleration on
+ *  macOS/Linux (no software fallback any more). 2D canvases still work. */
+function disableWebGl() {
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, type: string, attrs?: unknown) {
+        if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') return null;
+        return (original as (t: string, a?: unknown) => RenderingContext | null).call(this, type, attrs);
+    } as typeof original;
+}
+
+test('without WebGL, WebGL scenes say so instead of showing a blank window; 2D scenes still draw', async () => {
+    const page = await context.newPage();
+    const errors = collectErrors(page);
+    await page.addInitScript(disableWebGl);
+    await page.setViewportSize({ width: 1600, height: 900 });
+    // First run: the app's default scene, Butterchurn (WebGL2)
+    await page.goto(`chrome-extension://${extensionId}/animationWindow.html`);
+    const frame = page.frameLocator('#theFrame');
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    const notice = frame.locator('#webgl-unavailable-notice');
+    await expect(notice, 'default scene (Butterchurn)').toBeVisible();
+    await expect(notice).toContainText("WebGL isn't available");
+    await expect(frame.locator('canvas'), 'no empty canvas left behind').toHaveCount(0);
+
+    const noticeShownFor: string[] = [];
+    for (const scene of SCENES) {
+        // Pick it in the "Select Scene" dropdown; the embedded UI switches the scene synchronously.
+        const canvases = await frame.locator('body').evaluate((body, name) => {
+            const row = Array.from(body.querySelectorAll('.dg li.cr')).find(
+                (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+            );
+            const select = row?.querySelector('select');
+            if (!select) throw new Error('no scene dropdown');
+            select.value = name;
+            select.dispatchEvent(new Event('change'));
+            return Array.from(body.querySelectorAll('canvas')).map((c) => c.dataset.contextType ?? 'none');
+        }, scene);
+        await pumpAudioFrames(page, 10, audioShapeFor(scene));
+        if (canvases.length > 0) {
+            expect(canvases, `${scene}: one 2D canvas, none left over`).toEqual(['2d']);
+            await expect(notice, `${scene} is 2D: no notice`).toHaveCount(0);
+            expect((await readCanvas(frame)).nonBlack, `${scene} draws`).toBeGreaterThan(0);
+        } else {
+            await expect(notice, `${scene} needs WebGL: notice`).toBeVisible();
+            noticeShownFor.push(scene);
+        }
+    }
+    // Exactly the WebGL scenes went without a canvas and showed the notice; every other scene drew in 2D
+    expect(noticeShownFor.sort()).toEqual(
+        [
+            sceneNames.Butterchurn,
+            sceneNames.ChromaWave,
+            sceneNames.CircleBurst,
+            sceneNames.Dancing3DCubes,
+            sceneNames.DancingCubes3DSinus,
+            sceneNames.DancingHorizon,
+            sceneNames.FrostFire,
+            sceneNames.PsychedelicCube,
+            sceneNames.SunFlower,
+            sceneNames.SynthBars,
+        ].sort(),
+    );
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 

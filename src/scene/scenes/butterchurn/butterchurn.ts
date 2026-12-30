@@ -2,6 +2,7 @@ import butterchurn from 'butterchurn';
 import butterchurnPresets from 'butterchurn-presets';
 import type { IScene } from '@/src/scene/scene';
 import { ButterChurnAudioDataDto, streamType } from '@/src/utils/eventMessage';
+import { showWebGlUnavailableNotice } from '@/src/utils/webGlNotice';
 import { type ButterchurnSetting, getRandomPreset } from './setting';
 
 const presets = butterchurnPresets.getPresets();
@@ -30,14 +31,24 @@ export class Butterchurn implements IScene {
         this.canvas.style.zIndex = '-1';
         document.body.insertBefore(this.canvas, document.body.firstChild);
         this.lastTime = +Date.now();
-        this.visualizer = butterchurn.createVisualizer(null, this.canvas, {
-            width: this.canvas.width,
-            height: this.canvas.height,
-            mesh_width: 64,
-            mesh_height: 48,
-            pixelRatio: window.devicePixelRatio || 1,
-            textureRatio: 1,
-        });
+        try {
+            this.visualizer = butterchurn.createVisualizer(null, this.canvas, {
+                width: this.canvas.width,
+                height: this.canvas.height,
+                mesh_width: 64,
+                mesh_height: 48,
+                pixelRatio: window.devicePixelRatio || 1,
+                textureRatio: 1,
+            });
+        } catch (error) {
+            // butterchurn throws when the canvas gets no WebGL2 context: say so instead of a blank window
+            if (this.canvas.getContext('webgl2') === null) {
+                this.canvas.remove();
+                showWebGlUnavailableNotice();
+                return;
+            }
+            throw error;
+        }
     }
     updateSettings(settings: ButterchurnSetting): void {
         if (!this.visualizer) return;
@@ -70,7 +81,7 @@ export class Butterchurn implements IScene {
         }
     }
     render(): void {
-        if (this.canvas === null) {
+        if (this.canvas === null || this.visualizer === null) {
             return;
         }
 
