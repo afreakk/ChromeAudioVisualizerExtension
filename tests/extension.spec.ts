@@ -2400,8 +2400,11 @@ test.describe('audio send rate follows rendering', () => {
     let rateContext: BrowserContext;
 
     test.beforeAll(async () => {
+        // New headless mode: minimizing a window through CDP stops its rendering there, but not
+        // under xvfb without a window manager (headed CI)
         rateContext = await chromium.launchPersistentContext('', {
-            headless: false,
+            headless: true,
+            channel: 'chromium',
             args: [
                 `--disable-extensions-except=${EXTENSION_PATH}`,
                 `--load-extension=${EXTENSION_PATH}`,
@@ -2519,6 +2522,56 @@ test.describe('audio send rate follows rendering', () => {
         expect(rate).toBeGreaterThanOrEqual(20);
 
         expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('while the window is minimized audio comes once a second, and at full rate right after restore', async () => {
+        // rAF stops in a minimized window; the sandbox notices and asks offscreen for 1 Hz audio
+        // (still enough to keep the service worker awake). The first frame after restore asks for
+        // the real rate, and offscreen applies it at once instead of finishing its 1 s wait.
+        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        await recordAudioArrivals(sandbox, 'postMessage');
+        const cdp = await rateContext.newCDPSession(page);
+        const { windowId } = await cdp.send('Browser.getWindowForTarget');
+        const setWindowState = (windowState: 'minimized' | 'normal') =>
+            cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
+
+        let from = Date.now();
+        await sleep(2000);
+        expect(await audioRate(sandbox, from, Date.now()), 'audio/s at the scene while visible').toBeGreaterThanOrEqual(
+            25,
+        );
+
+        await setWindowState('minimized');
+        await sleep(3000); // ~1 s to notice that no frame rendered, then the 1 Hz rate applies
+        from = Date.now();
+        await sleep(4000);
+        const hiddenRate = await audioRate(sandbox, from, Date.now());
+        expect(hiddenRate, 'audio/s at the scene while minimized').toBeLessThanOrEqual(2);
+        expect(hiddenRate).toBeGreaterThanOrEqual(0.5);
+
+        // Restore right after a 1 Hz message, when offscreen's pending capture is a full second away
+        await sandbox.evaluate(
+            () =>
+                new Promise<void>((resolve) => {
+                    window.addEventListener('message', function listener(e) {
+                        if (e.data?.action !== 'update-audio-data') return;
+                        window.removeEventListener('message', listener);
+                        resolve();
+                    });
+                }),
+        );
+        await setWindowState('normal');
+        const restoredAt = Date.now();
+        await sleep(1500);
+        const firstHalfSecond = await audioRate(sandbox, restoredAt, restoredAt + 500);
+        expect(firstHalfSecond, 'audio/s at the scene in the first 0.5 s after restore').toBeGreaterThanOrEqual(15);
+        const restoredRate = await audioRate(sandbox, restoredAt + 500, restoredAt + 1500);
+        expect(restoredRate, 'audio/s at the scene 0.5-1.5 s after restore').toBeGreaterThanOrEqual(25);
+
+        expectNoUnexpectedErrors(errors);
+        await cdp.detach();
         await page.close();
         await seedPage.close();
     });

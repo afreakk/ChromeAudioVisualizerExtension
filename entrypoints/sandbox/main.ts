@@ -256,10 +256,32 @@ const RENDER_ERROR_LOG_INTERVAL_MS = 5000;
 let lastRenderErrorLogTime = -Infinity;
 let lastRenderError = '';
 
+// rAF stops while the window is minimized, hidden or occluded: then ask offscreen for audio once a
+// second instead of at the frame rate, and for the real rate again on the first rendered frame.
+let lastRenderAt = performance.now();
+let lowRateRequested = false;
+function postFps(fps: number) {
+    window.sandboxEventMessageHolder?.source?.postMessage(
+        new SetFpsEvent(messageTarget.offscreen, messageAction.setFps, fps).toMessage(),
+        { targetOrigin: window.sandboxEventMessageHolder.origin },
+    );
+}
+setInterval(() => {
+    if (!lowRateRequested && performance.now() - lastRenderAt > 1000 && window.sandboxEventMessageHolder?.source) {
+        lowRateRequested = true;
+        postFps(1);
+    }
+}, 500);
+
 function render() {
     // Re-arm first so nothing thrown below can stop the loop
     requestAnimationFrame(render);
     const currentFrameTime = performance.now();
+    lastRenderAt = currentFrameTime;
+    if (lowRateRequested) {
+        lowRateRequested = false;
+        postFps(Math.max(30, Math.min(120, currentFps || 60)));
+    }
     try {
         sceneManager.renderScene();
     } catch (error) {
