@@ -111,8 +111,8 @@ export default defineBackground(() => {
     }
 
     /**
-     * Capture `targetTabId` for the already-open visualizer window, replacing the current tab
-     * capture if there is one. The stream id is requested before anything is stopped, so a tab
+     * Capture `targetTabId` for the already-open visualizer window, replacing whatever the
+     * offscreen document captures now. The stream id is requested before anything is stopped, so a tab
      * that cannot be captured (chrome:// pages, the Web Store, a tab that is already captured)
      * leaves the running capture alone. Holds restartInFlight so a capture-source restart from
      * the dropdown cannot interleave; it gets a reject ack instead.
@@ -123,7 +123,9 @@ export default defineBackground(() => {
         try {
             const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId });
             if (animationWindowId === null) return; // closed while we waited
-            if (streaming) stopStream();
+            // Always stop first (idempotent): after a service-worker restart `streaming` can be
+            // false while the offscreen document still runs a capture (e.g. the microphone).
+            stopStream();
             tabId = targetTabId;
             sendTabStream(streamId);
         } catch (error) {
@@ -136,29 +138,34 @@ export default defineBackground(() => {
 
     /**
      * After the service worker was stopped and restarted, its in-memory state is gone while the
-     * visualizer window (and its capture, in the offscreen document) may still be running. Adopt
-     * that window, and the tab this extension is capturing, so a click focuses it instead of
-     * opening a second one.
+     * visualizer window, its settings pop-out and the capture in the offscreen document may still
+     * be running. Adopt the windows, and the tab this extension is capturing, so a click focuses
+     * the visualizer instead of opening a second one.
+     * Returns 'none' (no open visualizer), 'tab' (adopted, a tab capture found) or 'unknown'
+     * (adopted, no tab capture: the source may be the microphone or a failed capture).
      */
-    async function adoptOpenAnimationWindow(): Promise<void> {
+    async function adoptOpenWindows(): Promise<'none' | 'tab' | 'unknown'> {
         try {
-            const [context] = await chrome.runtime.getContexts({
-                contextTypes: [chrome.runtime.ContextType.TAB],
-                documentUrls: [chrome.runtime.getURL('animationWindow.html')],
-            });
-            if (!context || context.windowId < 0) return;
-            animationWindowId = context.windowId;
+            const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
+            const windowOf = (page: string) =>
+                contexts.find((c) => c.windowId >= 0 && c.documentUrl?.startsWith(chrome.runtime.getURL(page)))
+                    ?.windowId;
+            const visualizerWindowId = windowOf('animationWindow.html');
+            if (visualizerWindowId === undefined) return 'none';
+            animationWindowId = visualizerWindowId;
+            settingsWindowId = windowOf('settingsWindow.html') ?? null;
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(
                 (c) => c.status === 'active' || c.status === 'pending',
             );
-            if (captured) {
-                tabId = captured.tabId;
-                activeCaptureSource = captureSource.tab;
-                streaming = true;
-            }
+            if (!captured) return 'unknown';
+            tabId = captured.tabId;
+            activeCaptureSource = captureSource.tab;
+            streaming = true;
+            return 'tab';
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: adoption failures should be visible in extension logs
-            console.warn('Could not look up an open visualizer window:', error);
+            console.warn('Could not look up open extension windows:', error);
+            return 'none';
         }
     }
 
@@ -172,15 +179,17 @@ export default defineBackground(() => {
         }
         actionInFlight = true;
         try {
-            if (animationWindowId === null) {
-                await adoptOpenAnimationWindow();
-            }
+            // After adopting a window whose source is unknown, this click only focuses it.
+            const adopted = animationWindowId === null ? await adoptOpenWindows() : 'none';
             if (animationWindowId !== null) {
-                // The window is already open. In Tab mode, capture the clicked tab if it is not the
-                // one being captured, or if the capture failed (e.g. started on a chrome:// or New
-                // Tab page). Microphone mode and a restart in flight are left alone.
+                // The window is already open. In Tab mode, capture the clicked tab if the capture
+                // failed (e.g. started on a chrome:// or New Tab page), or if it is another tab that
+                // is playing sound. A click from a silent tab (raising the window from Gmail while
+                // music plays elsewhere) only focuses. Microphone mode and a restart in flight are
+                // left alone.
                 if (
-                    (!streaming || tab.id !== tabId) &&
+                    adopted !== 'unknown' &&
+                    (!streaming || (tab.id !== tabId && tab.audible === true)) &&
                     !restartInFlight &&
                     activeCaptureSource === captureSource.tab &&
                     tab.id !== undefined &&
@@ -388,9 +397,9 @@ export default defineBackground(() => {
             if (settingsWindowId) {
                 chrome.windows.remove(settingsWindowId);
             }
-            if (streaming) {
-                stopStream();
-            }
+            // Always (idempotent): `streaming` can be false while the offscreen document still
+            // captures, e.g. the microphone after a service-worker restart.
+            stopStream();
             if (restartInFlight) {
                 sendRestartAck(false);
             }
