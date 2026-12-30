@@ -48,6 +48,10 @@ function sceneSwitched(sceneName: string) {
     clearTimeout(contextLossRebuildTimer);
     contextLossRebuildTimer = undefined;
     contextLossRebuilt = false;
+    // Measure the new scene's frame rate, not the old one's: drop old frames and the frame interval
+    // that spans the scene build
+    frameTimes.length = 0;
+    lastFrameTime = Number.POSITIVE_INFINITY;
 }
 
 // Consolidated message listener - handles all postMessage events
@@ -275,9 +279,9 @@ function render() {
     const frameTime = currentFrameTime - lastFrameTime;
     lastFrameTime = currentFrameTime;
 
-    // Track frame times (skip first frame which might be inaccurate)
-    if (frameTime > 0 && frameTime < 100) {
-        // Sanity check: frame time should be 0-100ms
+    // Track frame times. Slow frames count too, so a machine rendering under 10 fps still reports its
+    // rate. Leave out gaps of 1 s or more (the window was hidden, or a stall).
+    if (frameTime > 0 && frameTime < 1000) {
         frameTimes.push(frameTime);
         if (frameTimes.length > MAX_FRAME_SAMPLES) {
             frameTimes.shift();
