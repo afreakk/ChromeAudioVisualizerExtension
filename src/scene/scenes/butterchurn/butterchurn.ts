@@ -32,11 +32,11 @@ export class Butterchurn implements IScene {
         document.body.insertBefore(this.canvas, document.body.firstChild);
         this.lastTime = +Date.now();
         try {
+            // No meshWidth/meshHeight: butterchurn's default 48x36 mesh. A finer one raises the per-vertex
+            // JS cost of every frame.
             this.visualizer = butterchurn.createVisualizer(null, this.canvas, {
                 width: this.canvas.width,
                 height: this.canvas.height,
-                mesh_width: 64,
-                mesh_height: 48,
                 pixelRatio: window.devicePixelRatio || 1,
                 textureRatio: 1,
             });
