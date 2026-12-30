@@ -696,8 +696,6 @@ test('a slider in the embedded settings UI changes the running scene', async () 
     const slider = intensityRow.locator('.slider');
     // Clicking a dat.gui slider sets the value under the pointer: left edge = min, right edge = max
     async function clickSlider(edge: 'left' | 'right') {
-        // Wake the panel if it auto-hid while idle, as the user's pointer does on its way to it
-        await page.mouse.move(800, 450);
         const box = await slider.boundingBox();
         if (!box) throw new Error('Intensity slider is not visible');
         await slider.click({ position: { x: edge === 'left' ? 1 : box.width - 1, y: box.height / 2 } });
@@ -1615,7 +1613,20 @@ test('malformed settings in localStorage does not crash', async () => {
     await page.close();
 });
 
-test('idle: the settings panel and cursor hide, and mouse movement brings them back', async () => {
+test('auto-hide controls: off by default; when on, panel and cursor hide when idle and come back on mouse movement', async () => {
+    // Off by default: a first window never hides
+    const fresh = await openAnimationPage();
+    await fresh.page.mouse.move(800, 450);
+    await fresh.page.waitForTimeout(4500);
+    expect(
+        await getSandboxFrame(fresh.page).evaluate(
+            () => getComputedStyle(document.querySelector('.dg.ac') as Element).visibility,
+        ),
+    ).toBe('visible');
+    expectNoUnexpectedErrors(fresh.errors);
+    await fresh.page.close();
+
+    await seedLocalStorage({ autoHideControls: 'true' });
     const { page, frame, errors } = await openAnimationPage();
     const sandbox = getSandboxFrame(page);
     const state = () =>

@@ -2,7 +2,9 @@ import { loadSettings } from '@/src/utils/settings';
 
 /** General Settings → "Auto-hide controls": stored setting and its default. */
 export const AUTO_HIDE_CONTROLS_KEY = 'autoHideControls';
-export const AUTO_HIDE_CONTROLS_DEFAULT = true;
+// Off: on by default it would change the window for every user on update, and touch-only users would lose
+// the panel after every pause
+export const AUTO_HIDE_CONTROLS_DEFAULT = false;
 
 const IDLE_MS = 3000;
 const IDLE_CLASS = 'controls-idle';
