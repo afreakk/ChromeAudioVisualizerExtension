@@ -54,23 +54,27 @@ export class Butterchurn implements IScene {
         if (!this.visualizer) return;
         const preset = presets[settings.preset];
         if (!preset) return;
-        this.visualizer.loadPreset(preset, settings.blendLength);
+        // Saved custom scenes and the external settings window can still send 0 or negatives: an
+        // interval of 0 loads a new preset on every timer tick (rapid full-screen flashing).
+        const blendLength = Math.max(0, Number(settings.blendLength) || 0);
+        const cycleSeconds = Math.max(1, Number(settings.cycleSeconds) || 0);
+        this.visualizer.loadPreset(preset, blendLength);
         if (!settings.cyclePresets) {
             if (this.cyclePresetInterval !== null) {
                 clearInterval(this.cyclePresetInterval);
                 // Forget it, so turning cycling back on re-arms it even with the same cycleSeconds
                 this.cyclePresetInterval = null;
             }
-        } else if (settings.cycleSeconds !== this.lastCycleSeconds || this.cyclePresetInterval === null) {
+        } else if (cycleSeconds !== this.lastCycleSeconds || this.cyclePresetInterval === null) {
             if (this.cyclePresetInterval !== null) {
                 clearInterval(this.cyclePresetInterval);
             }
-            this.lastCycleSeconds = settings.cycleSeconds;
+            this.lastCycleSeconds = cycleSeconds;
             this.cyclePresetInterval = setInterval(() => {
                 settings.preset = getRandomPreset();
                 window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: settings.preset }));
                 this.updateSettings(settings);
-            }, settings.cycleSeconds * 1000);
+            }, cycleSeconds * 1000);
         }
     }
     updateAudioData(data: ButterChurnAudioDataDto): void {

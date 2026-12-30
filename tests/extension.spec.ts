@@ -1491,6 +1491,34 @@ test('butterchurn preset cycling resumes after it is turned off and on again', a
     await page.close();
 });
 
+test('butterchurn clamps cycleSeconds 0 instead of strobing presets', async () => {
+    const { page, frame, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycled: number };
+        w.__cycled = 0;
+        window.addEventListener('butterchurn-preset-cycled', () => w.__cycled++);
+    });
+    const cycleCount = () => sandbox.evaluate(() => (window as unknown as { __cycled: number }).__cycled);
+    const preset = await butterchurnPreset(frame);
+    expect(preset, 'Butterchurn settings UI shows a preset').toBeTruthy();
+    // A saved custom scene or the external settings window can still send 0 (and a negative blend).
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { preset, blendLength: -3, cycleSeconds: 0, cyclePresets: true },
+    });
+    await page.waitForTimeout(500);
+    const start = await cycleCount();
+    await page.waitForTimeout(3000);
+    const changes = (await cycleCount()) - start;
+    // Clamped to 1 s: about 3 in 3 s. Unclamped it fires on every timer tick (8 in 3 s on SwiftShader).
+    expect(changes, 'preset changes in 3 s at cycleSeconds 0').toBeLessThanOrEqual(4);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn preset cycle updates settings state', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
