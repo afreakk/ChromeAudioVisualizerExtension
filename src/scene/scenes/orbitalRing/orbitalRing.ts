@@ -61,10 +61,13 @@ export class OrbitalRing implements IScene {
 
         this.ctx.lineWidth = this.settings.lineWidth;
 
-        const positions: { x: number; y: number; hue: number; audioValue: number }[] = [];
         let totalAudio = 0;
         let lastX: number | null = null;
         let lastY: number | null = null;
+        // Only the first dot's position/hue are needed after the loop (to close the ring)
+        let firstX = 0;
+        let firstY = 0;
+        let firstHue = 0;
 
         for (let i = 0; i < this.settings.dotCount; i++) {
             // Get audio value for this dot
@@ -92,7 +95,11 @@ export class OrbitalRing implements IScene {
                 this.settings.colorBrightness * (0.5 + audioValue * 0.5),
             );
 
-            positions.push({ x, y, hue, audioValue });
+            if (i === 0) {
+                firstX = x;
+                firstY = y;
+                firstHue = hue;
+            }
 
             // Draw connection line
             if (this.settings.showConnections && lastX !== null && lastY !== null) {
@@ -131,17 +138,15 @@ export class OrbitalRing implements IScene {
         }
 
         // Close the ring with a line
-        if (this.settings.showConnections && positions.length > 1) {
-            const first = positions[0];
-            const lastPos = positions[positions.length - 1];
+        if (this.settings.showConnections && this.settings.dotCount > 1 && lastX !== null && lastY !== null) {
             this.ctx.strokeStyle = this.hslToString(
-                first.hue,
+                firstHue,
                 this.settings.colorSaturation,
                 this.settings.colorBrightness * 0.5,
             );
             this.ctx.beginPath();
-            this.ctx.moveTo(lastPos.x, lastPos.y);
-            this.ctx.lineTo(first.x, first.y);
+            this.ctx.moveTo(lastX, lastY);
+            this.ctx.lineTo(firstX, firstY);
             this.ctx.stroke();
         }
 
