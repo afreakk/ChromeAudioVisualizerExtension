@@ -113,9 +113,10 @@ export default defineBackground(() => {
     /**
      * Capture `targetTabId` for the already-open visualizer window, replacing whatever the
      * offscreen document captures now. The stream id is requested before anything is stopped, so a tab
-     * that cannot be captured (chrome:// pages, the Web Store, a tab that is already captured)
-     * leaves the running capture alone. Holds restartInFlight so a capture-source restart from
-     * the dropdown cannot interleave; it gets a reject ack instead.
+     * that cannot be captured (chrome:// pages, the Web Store, a tab that is already captured, any
+     * getMediaStreamId error) leaves the running capture, tabId and `streaming` as they were.
+     * Holds restartInFlight so a capture-source restart from the dropdown cannot interleave; it gets
+     * a reject ack instead. restartInFlight is always released.
      */
     async function captureTabForOpenWindow(targetTabId: number): Promise<void> {
         restartInFlight = true;
@@ -182,14 +183,14 @@ export default defineBackground(() => {
             // After adopting a window whose source is unknown, this click only focuses it.
             const adopted = animationWindowId === null ? await adoptOpenWindows() : 'none';
             if (animationWindowId !== null) {
-                // The window is already open. In Tab mode, capture the clicked tab if the capture
-                // failed (e.g. started on a chrome:// or New Tab page), or if it is another tab that
-                // is playing sound. A click from a silent tab (raising the window from Gmail while
-                // music plays elsewhere) only focuses. Microphone mode and a restart in flight are
-                // left alone.
+                // The window is already open. In Tab mode, move the capture to the clicked tab if it
+                // is not the captured one (or the capture failed, e.g. it started on a chrome:// or
+                // New Tab page), whether or not that tab plays sound. A tab that cannot be captured
+                // keeps the running capture (see captureTabForOpenWindow). Microphone mode, a restart
+                // in flight and an adopted window with an unknown source only focus.
                 if (
                     adopted !== 'unknown' &&
-                    (!streaming || (tab.id !== tabId && tab.audible === true)) &&
+                    (!streaming || tab.id !== tabId) &&
                     !restartInFlight &&
                     activeCaptureSource === captureSource.tab &&
                     tab.id !== undefined &&

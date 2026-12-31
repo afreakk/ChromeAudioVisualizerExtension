@@ -2475,45 +2475,38 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors);
     });
 
-    test('an action click on another tab switches capture to it; a tab that cannot be captured leaves it alone', async () => {
+    test('an action click on another tab moves capture there, even if it plays no sound; a click on the captured tab only focuses', async () => {
         await stubTabCapture();
         const { seedPage, page, errors } = await openViaAction();
         await recordStreamMessages(page);
         const seedTabId = await tabIdOf(seedPage);
-        const otherPage = await captureContext.newPage();
-        await otherPage.goto('about:blank');
-        const otherTabId = await tabIdOf(otherPage);
+        const silentPage = await captureContext.newPage();
+        await silentPage.goto('about:blank');
+        const silentTabId = await tabIdOf(silentPage);
+        await stubTabCapture();
+        await focusNormalWindow();
 
-        // Capturing the seed tab: a click on the other tab, playing sound, moves the capture there
-        await clickAction(otherTabId, { audible: true });
+        // Capturing the seed tab: a click on a silent tab moves the capture there
+        await clickAction(silentTabId, { audible: false });
         await expect
             .poll(() => readStreamMessages(page))
             .toEqual([
                 { action: 'stop-stream' },
-                { action: 'initiate-stream', streamId: `fake-stream-${otherTabId}`, source: 'tab' },
+                { action: 'initiate-stream', streamId: `fake-stream-${silentTabId}`, source: 'tab' },
             ]);
         await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        expect(await streamIdRequests()).toEqual([silentTabId]);
 
-        // A chrome:// tab gets the real getMediaStreamId, which rejects: nothing may be stopped
-        const chromePage = await captureContext.newPage();
-        await chromePage.goto('chrome://version');
-        const chromeTabId = await tabIdOf(chromePage);
-        await stubTabCapture([chromeTabId]);
+        // A click on the tab already captured asks for no new stream
         await recordStreamMessages(page);
         await focusNormalWindow();
-        await clickAction(chromeTabId, { audible: true });
-        await expect.poll(() => streamIdRequests()).toEqual([chromeTabId]);
+        await clickAction(silentTabId, { audible: false });
         await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
         await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([silentTabId]);
         expect(await readStreamMessages(page)).toEqual([]);
 
-        // Background still knows the other tab is captured: clicking it asks for no new stream
-        await clickAction(otherTabId, { audible: true });
-        await page.waitForTimeout(1000);
-        expect(await streamIdRequests()).toEqual([chromeTabId]);
-        expect(await readStreamMessages(page)).toEqual([]);
-
-        // And switching back still works
+        // A tab playing sound is moved to the same way
         await clickAction(seedTabId, { audible: true });
         await expect
             .poll(() => readStreamMessages(page))
@@ -2525,23 +2518,62 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors);
     });
 
-    test('an action click on a silent tab only raises the window; the capture stays where the sound is', async () => {
+    test('an action click on a page that cannot be captured keeps the running capture and leaves nothing stuck', async () => {
         await stubTabCapture();
-        const { page, errors } = await openViaAction();
+        const { seedPage, page, errors } = await openViaAction();
+        await recordAcks(page);
         await recordStreamMessages(page);
-        const silentPage = await captureContext.newPage();
-        await silentPage.goto('about:blank');
-        const silentTabId = await tabIdOf(silentPage);
-        await stubTabCapture();
+        const seedTabId = await tabIdOf(seedPage);
+
+        // A chrome:// tab gets the real getMediaStreamId, which rejects: nothing may be stopped
+        const chromePage = await captureContext.newPage();
+        await chromePage.goto('chrome://version');
+        const chromeTabId = await tabIdOf(chromePage);
+        await stubTabCapture([chromeTabId]);
         await focusNormalWindow();
-
-        // E.g. music plays in the captured tab and the user raises the window from Gmail
-        await clickAction(silentTabId, { audible: false });
-
+        await clickAction(chromeTabId);
+        await expect.poll(() => streamIdRequests()).toEqual([chromeTabId]);
         await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
         await page.waitForTimeout(1000);
-        expect(await streamIdRequests()).toEqual([]);
         expect(await readStreamMessages(page)).toEqual([]);
+
+        // Background still knows the seed tab is captured (tabId and `streaming` kept): clicking it
+        // asks for no new stream
+        await clickAction(seedTabId);
+        await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([chromeTabId]);
+        expect(await readStreamMessages(page)).toEqual([]);
+
+        // restartInFlight was released: a dropdown restart is accepted and re-captures the seed tab
+        await page.evaluate(() =>
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'after',
+                source: 'tab',
+            }),
+        );
+        await expect.poll(() => readAcks(page)).toEqual([{ nonce: 'after', success: true, activeSource: 'tab' }]);
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${seedTabId}`, source: 'tab' },
+            ]);
+
+        // And a later click on a capturable tab still moves the capture
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+        await recordStreamMessages(page);
+        await clickAction(otherTabId);
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${otherTabId}`, source: 'tab' },
+            ]);
+        expect(await popupWindows()).toHaveLength(1);
         expectNoUnexpectedErrors(errors);
     });
 
