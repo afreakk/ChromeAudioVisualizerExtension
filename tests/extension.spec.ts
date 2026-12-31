@@ -1517,6 +1517,64 @@ test('stale custom preset falls back to default scene', async () => {
     await page.close();
 });
 
+/** Record the sceneSettings of every set-scene-settings CustomEvent the embedded settings UI
+ *  dispatches in the sandbox (the route its controls use to reach the running scene). */
+async function recordSettingsEvents(frame: FrameLocator) {
+    await frame.locator('body').evaluate(() => {
+        const w = window as unknown as { __settingsSent: Record<string, unknown>[] };
+        w.__settingsSent = [];
+        window.addEventListener('set-scene-settings', (e) => {
+            const detail = (e as CustomEvent<{ event: { sceneSettings: Record<string, unknown> } }>).detail;
+            w.__settingsSent.push(JSON.parse(JSON.stringify(detail.event.sceneSettings)));
+        });
+    });
+}
+
+const settingsEventsSent = (frame: FrameLocator) =>
+    frame
+        .locator('body')
+        .evaluate(() => (window as unknown as { __settingsSent: Record<string, unknown>[] }).__settingsSent);
+
+test('switching scene in the settings UI does not send the next scene settings to the old scene', async () => {
+    // set-scene carries the new scene's settings; a set-scene-settings sent first reaches the scene
+    // that is about to be replaced. OrbitalRing throws on another scene's settings (its glow sprites
+    // are built from them), so leave from there.
+    const { page, frame, errors } = await openAnimationPage();
+    for (const target of [sceneNames.SunFlower, sceneNames.RoundSpectrum]) {
+        await switchScene(page, frame, sceneNames.OrbitalRing);
+        await recordSettingsEvents(frame);
+        await switchScene(page, frame, target);
+        await pumpAudioFrames(page, 10);
+        expect(await settingsEventsSent(frame), `OrbitalRing -> ${target}`).toEqual([]);
+    }
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('Reset Settings on a custom scene leaves the scene on the settings the panel shows', async () => {
+    await seedLocalStorage({
+        customPresets: JSON.stringify({
+            ResetCheck: { baseScene: 'RoundSpectrum', settings: { ...new RoundSpectrumSetting(), maxBars: 200 } },
+        }),
+        selectedScene: JSON.stringify('custom:ResetCheck'),
+    });
+    const { page, frame, errors } = await openAnimationPage();
+    const maxBarsInput = frame.locator('.dg li.cr').filter({ hasText: 'Max Bars' }).locator('input');
+    await expect(maxBarsInput).toHaveValue('200');
+
+    await recordSettingsEvents(frame);
+    // dat.gui listens on the <li>; dispatch directly because the tall panel can overlap its rows
+    await frame.locator('.dg li.cr.function').filter({ hasText: 'Reset Settings' }).dispatchEvent('click');
+
+    const sent = await settingsEventsSent(frame);
+    expect(sent.length).toBeGreaterThan(0);
+    const shown = Number(await maxBarsInput.inputValue());
+    expect(shown).toBe(200); // Reset on a custom scene reverts to its saved values
+    expect(sent[sent.length - 1].maxBars).toBe(shown);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('sandbox settings writes reach localStorage via proxy', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
