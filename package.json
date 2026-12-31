@@ -20,12 +20,13 @@
         "postinstall": "wxt prepare"
     },
     "devDependencies": {
-        "@biomejs/biome": "^2.4.2",
+        "@biomejs/biome": "^2.6.12",
         "@playwright/test": "1.57.0",
-        "@types/chrome": "^0.1.33",
+        "@types/chrome": "^0.3.10",
         "@types/node": "^24.19.5",
         "typescript": "^7.1.2",
         "vite": "^7.3.8",
+        "web-ext": "^10.10.0",
         "wxt": "^0.21.5"
     },
     "dependencies": {
