@@ -926,6 +926,48 @@ test('the "no sound yet" hint reads Butterchurn frames: 128 is silence, one samp
     await page.close();
 });
 
+/** What background sends after each capture-source dropdown change; the animation window mirrors
+ *  `activeSource` from it. The nonce matches no pending restart, so the settings UI ignores it. */
+async function sendRestartAck(sw: Worker, activeSource: 'tab' | 'microphone') {
+    await sw.evaluate(
+        (activeSource) =>
+            chrome.runtime.sendMessage({
+                target: 'settings',
+                action: 'restart-capture-ack',
+                nonce: 'test-ack',
+                success: true,
+                activeSource,
+            }),
+        activeSource,
+    );
+}
+
+test('the "no sound yet" hint names the capture source; switching source hides it and checks again', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+
+    // Microphone source (e.g. a "Monitor of" input with nothing playing): the mic text, not the tab one
+    await sendRestartAck(sw, 'microphone');
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toHaveText(
+        'No sound yet from Microphone / system audio. Play something, or check which input is selected.×',
+    );
+
+    // Back to Tab: the mic hint goes at once, and the new source gets its own 5 s check
+    await sendRestartAck(sw, 'tab');
+    await expect(notice).toHaveCount(0);
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
+    );
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -2397,6 +2439,41 @@ test.describe('capture source live switching', () => {
                 if (tc.__orig) tc.getMediaStreamId = tc.__orig;
             });
         }
+    });
+
+    test('the window says Microphone / system audio stopped when the mic track ends', async () => {
+        const { seedPage, page, frame, errors } = await openViaAction();
+        await recordAcks(page);
+        await frame.locator('canvas').first().waitFor({ state: 'attached' });
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect
+            .poll(async () => (await readAcks(page)).at(-1)?.activeSource, { timeout: 15_000 })
+            .toBe('microphone');
+        // Fake-mic frames flow, so offscreen's audio-started (which hides notices) has arrived
+        await expect
+            .poll(() => page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount), {
+                timeout: 15_000,
+            })
+            .toBeGreaterThan(0);
+
+        // What offscreen sends when the mic track ends (unplugged, input removed)
+        await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+        const notice = page.locator('#no-audio-notice');
+        await expect(notice).toHaveAttribute('data-problem', 'mic-ended', { timeout: 10_000 });
+        await expect(notice).toHaveText(
+            "Microphone / system audio stopped. Check that it's connected, then select it again under Capture source.×",
+        );
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
     });
 
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {

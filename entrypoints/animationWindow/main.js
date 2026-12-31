@@ -1,5 +1,5 @@
 import { audioHasSound, hideAudioNotice, showAudioNotice } from '@/src/utils/audioNotice';
-import { audioProblem, messageAction, messageTarget } from '@/src/utils/eventMessage';
+import { audioProblem, captureSource, messageAction, messageTarget } from '@/src/utils/eventMessage';
 import { STORAGE_PREFIX } from '@/src/utils/settings';
 
 let theFrame = null;
@@ -67,16 +67,36 @@ chrome.runtime
         // Background unreachable: nothing to show
     });
 
-// First-run hint: capture works but the tab plays nothing yet (the user hasn't pressed play, or
+// First-run hint: capture works but the tab (or mic input) plays nothing yet (the user hasn't pressed play, or
 // started from a page with no sound). Decided per frame on capture timestamps, not by a timer, so a
 // main thread blocked by a slow scene build can't show it ahead of queued frames with sound. Shown
-// at most once; after the first sound the check stops, so later quiet parts or pauses can't show it.
+// at most once per capture source; after the first sound the check stops, so later quiet parts or pauses
+// can't show it.
 const NO_SOUND_HINT_MS = 5000;
 let soundHeard = false;
 let noSoundHintShown = false;
 let firstSilentFrameTime = null;
 
+// The capture source background runs, for the hint's text. The window always opens on Tab; background
+// says which source runs in every restart-capture ack (each dropdown change, success or failure) and
+// in close-settings-window (the embedded panel is rebuilt with it).
+let activeSource = captureSource.tab;
+
+/** A new source gets its own "No sound yet" check: a hint about the old source goes, and silence
+ *  from the new one can show it again (once). */
+function setActiveSource(value) {
+    const next = value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
+    if (next === activeSource) return;
+    activeSource = next;
+    soundHeard = false;
+    noSoundHintShown = false;
+    firstSilentFrameTime = null;
+    hideAudioNotice(audioProblem.noSoundYet);
+}
+
 chrome.runtime.onMessage.addListener((message) => {
+    if (message.action === messageAction.restartCaptureAck) setActiveSource(message.activeSource);
+    if (message.action === messageAction.closeSettingsWindow && message.source) setActiveSource(message.source);
     if (!soundHeard && message.action === messageAction.updateAudioData) {
         if (audioHasSound(message.audioData)) {
             soundHeard = true;
@@ -86,7 +106,7 @@ chrome.runtime.onMessage.addListener((message) => {
             firstSilentFrameTime ??= frameTime;
             if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
                 noSoundHintShown = true;
-                showAudioNotice(audioProblem.noSoundYet);
+                showAudioNotice(audioProblem.noSoundYet, activeSource);
             }
         }
     }

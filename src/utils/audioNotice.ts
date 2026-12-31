@@ -1,4 +1,4 @@
-import { audioProblem, type IAudioDataDto } from './eventMessage';
+import { audioProblem, captureSource, type IAudioDataDto } from './eventMessage';
 import { NOTICE_LOOK } from './webGlNotice';
 
 const NOTICE_ID = 'no-audio-notice';
@@ -10,16 +10,23 @@ const MESSAGES: Record<audioProblem, string> = {
     [audioProblem.recoveryFailed]: `The audio stopped and couldn't be restarted. ${RESTART_HINT}`,
     [audioProblem.tabClosed]: `The captured tab was closed or stopped, so there's no audio. ${RESTART_HINT}`,
     [audioProblem.micEnded]:
-        "The microphone stopped sending audio. Check that it's connected, then switch Capture source to Current tab and back to Microphone.",
+        "Microphone / system audio stopped. Check that it's connected, then select it again under Capture source.",
     [audioProblem.noSoundYet]:
         'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.',
 };
 
+// The "No sound yet" hint for the Microphone source: the tab text would point at the wrong thing.
+const NO_SOUND_YET_MIC =
+    'No sound yet from Microphone / system audio. Play something, or check which input is selected.';
+
 /** Say why the visuals don't react: audio capture failed or stopped. Small, at the top, with a
  *  close button; removed again when audio capture starts. The first problem stays shown (it is
  *  the cause) until audio starts or the user closes it; only the "no sound yet" hint gives way. */
-export function showAudioNotice(problem: unknown): void {
-    const text = MESSAGES[problem as audioProblem];
+export function showAudioNotice(problem: unknown, source: captureSource = captureSource.tab): void {
+    const text =
+        problem === audioProblem.noSoundYet && source === captureSource.microphone
+            ? NO_SOUND_YET_MIC
+            : MESSAGES[problem as audioProblem];
     if (!text) return;
     const shown = document.getElementById(NOTICE_ID);
     if (shown) {
