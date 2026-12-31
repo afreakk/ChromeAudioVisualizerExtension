@@ -66,7 +66,13 @@ export class SceneManager {
                 this.scene.clean();
                 this.scene = null;
             }
-            newScene.build();
+            try {
+                newScene.build();
+            } catch (error) {
+                // Only the new scene's own build: scene cycling skips it from now on
+                markCurrentSceneUnusable();
+                throw error;
+            }
             // Set the new scene
             this.scene = newScene;
             // Apply settings only if non-empty (avoid overwriting defaults with {})
@@ -74,7 +80,6 @@ export class SceneManager {
                 this.scene.updateSettings(settings);
             }
         } catch (_error) {
-            markCurrentSceneUnusable();
             // biome-ignore lint/suspicious/noConsole: scene build failures should be visible in the sandbox console
             console.error('Failed to build scene:', _error);
         } finally {

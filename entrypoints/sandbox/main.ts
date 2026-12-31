@@ -183,13 +183,14 @@ let lastContextLossTime = -Infinity;
 document.addEventListener(
     'webglcontextlost',
     () => {
-        // Scene cycling skips it from now on, even if the rebuild works
-        markCurrentSceneUnusable();
         if (contextLossRebuildTimer !== undefined) return;
         const now = Date.now(); // wall clock: performance.now() may not advance during system sleep
         if (now - lastContextLossTime >= CONTEXT_LOSS_EPISODE_MS) contextLossRebuilt = false;
         lastContextLossTime = now;
         if (contextLossRebuilt) {
+            // Lost again after its rebuild: scene cycling skips it from now on. (A rebuild that
+            // fails is marked by SceneManager or the WebGL notice.)
+            markCurrentSceneUnusable();
             // biome-ignore lint/suspicious/noConsole: explain the black scene in the sandbox console
             console.warn('WebGL context lost again; not rebuilding the scene. Switch scene or reopen the window.');
             return;

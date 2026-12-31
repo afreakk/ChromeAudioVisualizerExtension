@@ -36,6 +36,11 @@ const MAX_CYCLE_SECONDS = 3600;
 // guards against 0, negative or non-numeric values switching scenes in a tight loop
 const MIN_STORED_CYCLE_SECONDS = 1;
 
+// One countdown per page, whichever settings UI last (re)started it: a second UI in the same page
+// (a base bug, e.g. close-settings-window arriving twice) can't double the rate.
+let cycleTimer: ReturnType<typeof setTimeout> | undefined;
+let cycleTimerOwner: SettingsUserInterface | null = null;
+
 function storedCycleSeconds(): number {
     const stored = loadSettings<number>('cycleScenesSeconds');
     if (typeof stored !== 'number' || !Number.isFinite(stored)) return DEFAULT_CYCLE_SECONDS;
@@ -60,7 +65,7 @@ export class SettingsUserInterface {
     private runtimeAckListener: ((message: unknown) => void) | null = null;
     private windowAckListener: ((event: MessageEvent) => void) | null = null;
     private cycleState = { cycleScenes: false, cycleSeconds: DEFAULT_CYCLE_SECONDS };
-    private cycleTimer: ReturnType<typeof setTimeout> | undefined;
+    private sceneNameInput: HTMLInputElement | null = null;
 
     constructor(isExternalUI: boolean, initialCaptureSource: captureSource = captureSource.tab) {
         this.isExternalUI = isExternalUI;
@@ -320,19 +325,26 @@ export class SettingsUserInterface {
     }
 
     private clearCycleTimer(): void {
-        clearTimeout(this.cycleTimer);
-        this.cycleTimer = undefined;
+        if (cycleTimerOwner !== this) return;
+        clearTimeout(cycleTimer);
+        cycleTimer = undefined;
+        cycleTimerOwner = null;
     }
 
     /** (Re)start the countdown to the next scene. Called on every scene switch from this UI and on
      *  every change to the cycle settings, so a manual pick gets the full interval. */
     private restartCycleTimer(): void {
+        if (!this.gui) return;
+        cycleTimerOwner = this;
         this.clearCycleTimer();
-        if (!this.cycleState.cycleScenes || !this.gui) return;
-        this.cycleTimer = setTimeout(() => {
-            this.cycleTimer = undefined;
-            if (this.isTypingInPanel()) {
-                // e.g. a half-typed "New Scene Name": wait until the field loses focus
+        if (!this.cycleState.cycleScenes) return;
+        cycleTimerOwner = this;
+        cycleTimer = setTimeout(() => {
+            cycleTimer = undefined;
+            cycleTimerOwner = null;
+            // Wait while the page is hidden (no scene builds in a minimized window) or a custom scene
+            // name is half-typed (a switch would rebuild the panel and wipe it)
+            if (document.hidden || this.isTypingSceneName()) {
                 this.restartCycleTimer();
                 return;
             }
@@ -340,14 +352,11 @@ export class SettingsUserInterface {
         }, this.cycleState.cycleSeconds * 1000);
     }
 
-    private isTypingInPanel(): boolean {
-        const active = document.activeElement;
-        return (
-            active instanceof HTMLInputElement &&
-            active.type === 'text' &&
-            this.gui !== null &&
-            this.gui.domElement.contains(active)
-        );
+    /** Only "New Scene Name": number boxes and colour fields are text inputs too, and stay focused
+     *  after one tweak. */
+    private isTypingSceneName(): boolean {
+        const input = this.sceneNameInput;
+        return input !== null && document.activeElement === input && input.value !== '';
     }
 
     /** Pick the next built-in scene (sceneNames order) in the scene dropdown, as a user would: it
@@ -470,7 +479,8 @@ export class SettingsUserInterface {
         const customScenesFolder = this.sceneSettingsFolder.addFolder('Custom Scenes');
 
         const saveAsNewState = { presetName: '' };
-        customScenesFolder.add(saveAsNewState, 'presetName').name('New Scene Name');
+        const sceneNameController = customScenesFolder.add(saveAsNewState, 'presetName').name('New Scene Name');
+        this.sceneNameInput = sceneNameController.domElement.querySelector('input');
         customScenesFolder
             .add(
                 {

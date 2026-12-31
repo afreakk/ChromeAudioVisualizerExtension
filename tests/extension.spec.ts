@@ -1962,11 +1962,19 @@ test('cycle scenes: a stored interval past the setTimeout limit does not switch 
     await page.close();
 });
 
-test('cycle scenes waits while the user types in the panel', async () => {
+test('cycle scenes waits for a half-typed scene name and a hidden page, not for a focused number box', async () => {
     await seedLocalStorage({ cycleScenes: 'true', cycleScenesSeconds: String(CYCLE_TEST_SECONDS) });
     const { page, frame, errors } = await openAnimationPage();
     const sandbox = getSandboxFrame(page);
     await recordSceneSwitches(sandbox);
+    const switchCount = async () => (await sceneSwitches(sandbox)).length;
+
+    // A number box stays focused after a tweak (so does a colour field): cycling goes on
+    const seconds = cycleSetting(frame, 'Seconds per scene');
+    await seconds.evaluate((input) => (input as HTMLInputElement).focus());
+    const beforeFocus = await switchCount();
+    await expect.poll(switchCount, { timeout: CYCLE_TEST_MS * 3 }).toBeGreaterThan(beforeFocus);
+    expect(await seconds.evaluate((input) => document.activeElement === input)).toBe(true);
 
     // Half-type a name for a custom scene: no switch rebuilds the panel under the user
     await frame
@@ -1975,14 +1983,75 @@ test('cycle scenes waits while the user types in the panel', async () => {
         .click();
     const name = cycleSetting(frame, 'New Scene Name');
     await name.pressSequentially('party', { delay: 50 });
-    const before = (await sceneSwitches(sandbox)).length;
+    const beforeTyping = await switchCount();
     await page.waitForTimeout(CYCLE_TEST_MS * 2.5);
-    expect((await sceneSwitches(sandbox)).length, 'switches while typing').toBe(before);
+    expect(await switchCount(), 'switches while typing').toBe(beforeTyping);
     await expect(name).toHaveValue('party');
 
     // Leaving the field lets cycling go on
     await name.evaluate((input) => (input as HTMLInputElement).blur());
-    await expect.poll(async () => (await sceneSwitches(sandbox)).length, { timeout: 15_000 }).toBeGreaterThan(before);
+    await expect.poll(switchCount, { timeout: 15_000 }).toBeGreaterThan(beforeTyping);
+
+    // A hidden page (minimized window) builds no scenes; visible again, cycling goes on
+    await sandbox.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }));
+    const beforeHidden = await switchCount();
+    await page.waitForTimeout(CYCLE_TEST_MS * 2.5);
+    expect(await switchCount(), 'switches while hidden').toBe(beforeHidden);
+    await sandbox.evaluate(() => delete (document as unknown as { hidden?: boolean }).hidden);
+    await expect.poll(switchCount, { timeout: 15_000 }).toBeGreaterThan(beforeHidden);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('cycle scenes: a second settings UI in the same page does not double the rate', async () => {
+    await seedLocalStorage({
+        selectedScene: JSON.stringify(sceneNames.SeventiesScene),
+        cycleScenes: 'true',
+        cycleScenesSeconds: String(CYCLE_TEST_SECONDS),
+    });
+    const { page, frame, errors } = await openAnimationPage();
+    await countSceneBuilds(page);
+    // close-settings-window without a pop-out builds a second embedded UI next to the first (base bug)
+    await postToSandbox(page, { target: 'animation', action: 'close-settings-window' });
+    await expect(frame.locator('.dg.main')).toHaveCount(2);
+
+    const windowMs = CYCLE_TEST_MS * 4;
+    const before = await scenesBuilt(page);
+    await page.waitForTimeout(windowMs);
+    const builds = (await scenesBuilt(page)) - before;
+    // One countdown: at most one build per interval (+1 in flight); two would build about twice as many
+    expect(builds, 'scene builds with two settings UIs').toBeGreaterThanOrEqual(2);
+    expect(builds, 'scene builds with two settings UIs').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('cycle scenes keeps a scene whose WebGL context was lost once and rebuilt', async () => {
+    // Longer interval: the context-loss rebuild waits 1 s, and a switch in between would cancel it
+    const intervalMs = 5000;
+    await seedLocalStorage({
+        selectedScene: JSON.stringify(sceneNames.ParticleCircle),
+        cycleScenes: 'true',
+        cycleScenesSeconds: String(intervalMs / 1000),
+    });
+    const { page, errors } = await openAnimationPage();
+    const sandbox = getSandboxFrame(page);
+    await recordSceneSwitches(sandbox);
+
+    await pickScene(sandbox, sceneNames.PsychedelicCube);
+    await markAllCanvases(sandbox);
+    expect(await loseSceneWebGLContext(sandbox)).toBe(true);
+    expect(await waitForFreshWebGLCanvas(sandbox, 4000), 'rebuilt after the context loss').toBe(true);
+
+    await pickScene(sandbox, sceneNames.ParticleCircle);
+    const afterPick = (await sceneSwitches(sandbox)).length;
+    await expect
+        .poll(async () => (await sceneSwitches(sandbox)).length, { timeout: intervalMs * 3 })
+        .toBeGreaterThan(afterPick);
+    // Next after ParticleCircle: PsychedelicCube is still in the cycle
+    expect((await sceneSwitches(sandbox))[afterPick].name).toBe(sceneNames.PsychedelicCube);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
