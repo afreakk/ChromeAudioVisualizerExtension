@@ -24,7 +24,7 @@
         "@playwright/test": "1.57.0",
         "@types/chrome": "^0.3.10",
         "@types/node": "^24.19.5",
-        "typescript": "^5.9.3",
+        "typescript": "^7.1.2",
         "vite": "^7.3.8",
         "web-ext": "^10.10.0",
         "wxt": "^0.21.5"
