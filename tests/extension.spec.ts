@@ -2088,7 +2088,9 @@ test('keys: ←/→ step through the scene dropdown and persist, N picks another
         const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
             (r) => r.querySelector('.property-name')?.textContent?.trim() === 'New Scene Name',
         );
-        (row?.querySelector('input') as HTMLInputElement).focus();
+        const input = row?.querySelector('input');
+        if (!input) throw new Error('New Scene Name input not found');
+        input.focus();
     });
     await page.keyboard.press('ArrowRight');
     await page.keyboard.press('f');
