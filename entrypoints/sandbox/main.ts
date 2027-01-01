@@ -155,11 +155,16 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
     }
 });
 
-// Keyboard shortcuts (dat.gui's own H hides the panel). Not while typing in a panel field, not with
-// modifier keys (Ctrl+Q is the extension's own shortcut), not on key repeat (scene builds are heavy).
-// event.code, so they work on any keyboard layout.
-// A focused dropdown (it stays focused after a pick) keeps its own navigation keys. F and N still work
-// there, and their preventDefault() stops its type-ahead from jumping to a scene or preset.
+// Keyboard shortcuts (dat.gui's own H hides the panel). Not with modifier keys (Ctrl+Q is the
+// extension's own shortcut), not on key repeat (scene builds are heavy). event.code, so they work on
+// any keyboard layout.
+// Keys stay with a panel control while it has focus or was the last one clicked: a slider or checkbox
+// click leaves focus on <body>, and → right after a slider tweak must not switch scene and lose it.
+// A dropdown (it stays focused after a pick) keeps only its navigation keys: F and N still work there,
+// and their preventDefault() stops its type-ahead from jumping to a scene or preset.
+// Buttons (dat.gui function rows), folder titles and the Close Controls bar keep no keys: the user is done
+// with the panel then. A click on the visuals also gives the keys back, and so does a rebuild that removes
+// the clicked control (pop-out round trip, scene switch).
 const SELECT_KEYS = new Set([
     'ArrowUp',
     'ArrowDown',
@@ -173,13 +178,24 @@ const SELECT_KEYS = new Set([
     'PageUp',
     'PageDown',
 ]);
+let lastPointerTarget: EventTarget | null = null;
+window.addEventListener(
+    'pointerdown',
+    (event) => {
+        lastPointerTarget = event.target;
+    },
+    true,
+);
+function keepsKey(node: EventTarget | null, code: string): boolean {
+    if (!(node instanceof Element) || !node.isConnected) return false;
+    const control = node.closest('input, select, textarea, .dg li.cr:not(.function)');
+    if (!control) return false;
+    const isDropdown = control instanceof HTMLSelectElement || control.querySelector('select') !== null;
+    return !isDropdown || SELECT_KEYS.has(code);
+}
 window.addEventListener('keydown', (event) => {
     if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
-    const target = event.target;
-    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== 'checkbox')) {
-        return;
-    }
-    if (target instanceof HTMLSelectElement && SELECT_KEYS.has(event.code)) return;
+    if (keepsKey(event.target, event.code) || keepsKey(lastPointerTarget, event.code)) return;
     switch (event.code) {
         case 'KeyF':
             settingsUserInterface.toggleFullScreen();

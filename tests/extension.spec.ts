@@ -2308,6 +2308,93 @@ test('keys: ←/→ step through the scene dropdown and persist, N picks another
     await bc.page.close();
 });
 
+/** Helpers for the tests on which panel clicks keep ←/→ from switching scene. */
+function panelKeys({ page, frame }: AnimationPage) {
+    const order = Object.values(sceneNames);
+    const next = order[order.indexOf(LIGHT_SCENE) + 1];
+    return {
+        next,
+        // Open a folder without a pointer event on the panel
+        openFolder: (title: string) =>
+            frame.locator('.dg li.title', { hasText: title }).evaluate((el: HTMLElement) => el.click()),
+        control: (label: string) => frame.locator('.dg li.cr', { hasText: label }),
+        clickVisuals: () => page.mouse.click(400, 600),
+        keysIgnored: async () => {
+            await page.keyboard.press('ArrowRight');
+            await page.keyboard.press('ArrowLeft');
+            await page.keyboard.press('ArrowRight');
+            await page.waitForTimeout(500);
+            expect(await selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+        arrowsSwitchScene: async () => {
+            await page.keyboard.press('ArrowRight');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(next);
+            await page.keyboard.press('ArrowLeft');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+    };
+}
+
+test('keys: after a click on a panel slider or checkbox, ←/→ leave the scene alone until a click on the visuals', async () => {
+    // Such a click leaves focus on <body>. A user who drags a slider, then presses → to fine-tune it,
+    // must not get the next scene (and lose the tweak).
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { openFolder, control, clickVisuals, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('BODY');
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    // The switch back rebuilt the scene's folders
+    await openFolder('Visual Effects');
+    await control('Enable Rotation').locator('input[type=checkbox]').click();
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('keys: ←/→ work right after a click on a panel button or the Close Controls bar, and once the clicked slider is gone', async () => {
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { next, openFolder, control, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+    const closeBar = frame.locator('.dg.main > .close-button').first();
+
+    // Close Controls, then Open Controls: the user is done with the panel
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await closeBar.click();
+    await arrowsSwitchScene();
+    await closeBar.click();
+    await arrowsSwitchScene();
+
+    // A button (with no name typed it does nothing, and stays in the panel)
+    await openFolder('Color Settings');
+    await openFolder('Custom Scenes');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await control('Save as New Scene').click();
+    await arrowsSwitchScene();
+
+    // A scene switch without a click (as the scene-cycle timer does) removes the clicked slider
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await switchScene(page, frame, next);
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
