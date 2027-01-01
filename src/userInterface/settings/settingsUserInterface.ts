@@ -79,7 +79,22 @@ export class SettingsUserInterface {
         }
         this.pendingRestartNonce = null;
         this.setCaptureSourceDisabled(false);
+        this.mirrorCaptureSource(activeSource);
 
+        if (success === false) {
+            // biome-ignore lint/suspicious/noConsole: restart failures should be visible without opening background logs
+            console.warn('Capture source restart failed; dropdown mirrors background state');
+        }
+    }
+
+    /** Background changed the source on its own (the mic track ended). A pending restart's ack
+     *  comes later and wins. */
+    private handleCaptureSourceChanged(activeSource: unknown): void {
+        if (this.pendingRestartNonce !== null) return;
+        this.mirrorCaptureSource(activeSource);
+    }
+
+    private mirrorCaptureSource(activeSource: unknown): void {
         const next: captureSource =
             activeSource === captureSource.microphone ? captureSource.microphone : captureSource.tab;
         // Mirror background state without firing onChange (which would start a new restart).
@@ -92,10 +107,6 @@ export class SettingsUserInterface {
                 const select = this.captureSourceController.domElement.querySelector('select');
                 if (select) (select as HTMLSelectElement).value = next;
             }
-        }
-
-        if (success === false) {
-            console.warn('Capture source restart failed; dropdown mirrors background state');
         }
     }
 
@@ -110,6 +121,8 @@ export class SettingsUserInterface {
                 } | null;
                 if (m?.action === messageAction.restartCaptureAck) {
                     this.handleRestartCaptureAck(m.nonce, m.success, m.activeSource);
+                } else if (m?.action === messageAction.captureSourceChanged) {
+                    this.handleCaptureSourceChanged(m.activeSource);
                 }
             };
             chrome.runtime.onMessage.addListener(this.runtimeAckListener);
@@ -121,10 +134,18 @@ export class SettingsUserInterface {
                     success?: unknown;
                     activeSource?: unknown;
                 } | null;
-                if (data?.action !== messageAction.restartCaptureAck) return;
+                if (
+                    data?.action !== messageAction.restartCaptureAck &&
+                    data?.action !== messageAction.captureSourceChanged
+                )
+                    return;
                 const trustedOrigin = window.sandboxEventMessageHolder?.origin;
                 if (!trustedOrigin || event.origin !== trustedOrigin) return;
-                this.handleRestartCaptureAck(data.nonce, data.success, data.activeSource);
+                if (data.action === messageAction.captureSourceChanged) {
+                    this.handleCaptureSourceChanged(data.activeSource);
+                } else {
+                    this.handleRestartCaptureAck(data.nonce, data.success, data.activeSource);
+                }
             };
             window.addEventListener('message', this.windowAckListener);
         }
@@ -210,6 +231,7 @@ export class SettingsUserInterface {
         const validSceneNames = new Set(sceneRegistry.map((entry) => entry.sceneName.toString()));
         let selectedScene = storedSelectedScene ?? defaultScene;
         if (storedSelectedScene && !isCustomPreset(storedSelectedScene) && !validSceneNames.has(storedSelectedScene)) {
+            // biome-ignore lint/suspicious/noConsole: surface silently-discarded stale scene selections
             console.warn(`Stored scene "${storedSelectedScene}" no longer exists; falling back to default`);
             selectedScene = defaultScene;
             saveSettings('selectedScene', selectedScene);
@@ -256,13 +278,14 @@ export class SettingsUserInterface {
     }
 
     private buildSceneSelector(selection: { selectedSceneName: string }): void {
+        if (!this.sceneFolder) return;
         if (this.sceneSelectorController) {
             this.sceneSelectorController.remove();
         }
         const options = this.buildSceneOptions();
-        this.sceneSelectorController = this.sceneFolder!.add(selection, 'selectedSceneName', options).name(
-            'Select Scene',
-        );
+        this.sceneSelectorController = this.sceneFolder
+            .add(selection, 'selectedSceneName', options)
+            .name('Select Scene');
         this.sceneSelectorController.onChange((selectedSceneName) => {
             saveSettings('selectedScene', selectedSceneName as string);
             this.setScene(selectedSceneName as string);
@@ -305,7 +328,8 @@ export class SettingsUserInterface {
             this.sceneFolder.removeFolder(this.sceneSettingsFolder);
         }
 
-        this.sceneSettingsFolder = this.sceneFolder!.addFolder('Scene Settings');
+        if (!this.sceneFolder) return {};
+        this.sceneSettingsFolder = this.sceneFolder.addFolder('Scene Settings');
         this.sceneSettingsFolder.open();
 
         this.currentSceneKey = sceneKey;
@@ -344,18 +368,17 @@ export class SettingsUserInterface {
             return {};
         }
 
-        if (settings !== running?.sceneSettings) {
-            setSceneSettings(settings, baseSceneName, this.isExternalUI);
-        }
+        // Don't push `settings` to the scene here: when switching, the old scene is
+        // still running and would receive the next scene's settings. setScene()
+        // delivers them together with the new scene; Reset sends its own.
 
         this.sceneSettingsFolder
             .add(
                 {
                     reset: () => {
-                        settings = entry.createDefaultSettings();
-                        this.currentSettings = settings;
-                        setSceneSettings(settings, baseSceneName, this.isExternalUI);
+                        // Rebuild first, then send the scene the settings the rebuilt panel shows
                         this.buildSettings(sceneKey);
+                        setSceneSettings(this.currentSettings, baseSceneName, this.isExternalUI);
                     },
                 },
                 'reset',
