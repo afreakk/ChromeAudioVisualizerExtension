@@ -76,7 +76,7 @@ export class Butterchurn implements IScene {
                 // The latest settings object, not the one that armed the interval: the settings pop-out sends
                 // a new object on every change, and the sandbox seeds a rebuilt settings UI from the latest
                 const current = this.settings ?? settings;
-                current.preset = getRandomPreset();
+                current.preset = getRandomPreset(current.preset);
                 window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: current.preset }));
                 this.updateSettings(current);
             }, cycleSeconds * 1000);
