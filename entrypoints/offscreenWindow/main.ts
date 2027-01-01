@@ -67,6 +67,10 @@ const BASE_RETRY_DELAY_MS = 500;
 let streamRetryCount = 0;
 let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let recoveryState: 'idle' | 'pending' = 'idle';
+// Background answered a recovery request with "stopped": the capture ended on purpose (captured tab
+// closed, mic unplugged). Scene builds must not keep asking until background starts or stops a
+// capture, or the retries run out into the recovery-failed error.
+let recoveryStopped = false;
 // Counts stop-stream messages: a capture still waiting for getUserMedia when background stopped it
 // (window closed, source switched) is released instead of kept.
 let stopCount = 0;
@@ -93,7 +97,7 @@ function notifyBackgroundCaptureEnded(): void {
 }
 
 function scheduleRecovery(): void {
-    if (recoveryState === 'pending') {
+    if (recoveryState === 'pending' || recoveryStopped) {
         return;
     }
 
@@ -122,7 +126,12 @@ function scheduleRecovery(): void {
             lastCaptureSource,
         );
         try {
-            chrome.runtime.sendMessage(requestNewStream.toMessage());
+            chrome.runtime.sendMessage(requestNewStream.toMessage()).then(
+                (reply?: { stopped?: boolean }) => {
+                    if (reply?.stopped) recoveryStopped = true;
+                },
+                () => {},
+            );
         } catch (_e) {
             // Receiving end may not exist
         }
@@ -162,6 +171,7 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
         }
         case messageAction.initiateStream: {
             const initiateStreamMessage = message as InitiateStreamEvent;
+            recoveryStopped = false;
             initiateStreamId = initiateStreamMessage.streamId;
             lastCaptureSource = initiateStreamMessage.source ?? captureSource.tab;
             initiateStream(initiateStreamId, lastCaptureSource)
@@ -181,6 +191,7 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // initiate-stream next). Forget the source so the next window's startStream can't
             // reopen the mic through the retry and recovery paths: each window starts on Tab.
             lastCaptureSource = captureSource.tab;
+            recoveryStopped = false;
             stopCount++;
             stopStream();
             break;

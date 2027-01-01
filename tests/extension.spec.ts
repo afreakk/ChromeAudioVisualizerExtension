@@ -3612,6 +3612,62 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    test('after the captured tab closed, scene builds do not keep offscreen retrying until it gives up', async () => {
+        const sw = await getServiceWorker(captureContext);
+        // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async () => 'fake-stream-id';
+        });
+        try {
+            const { seedPage, page, errors } = await openViaAction();
+            await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            const notice = page.locator('#no-audio-notice');
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed', { timeout: 10_000 });
+            // Offscreen's recovery requests (it sends them to background) from here on
+            await page.evaluate(() => {
+                const w = window as unknown as { __recoveryRequests: number };
+                w.__recoveryRequests = 0;
+                chrome.runtime.onMessage.addListener((m: { target?: string; action?: string }) => {
+                    if (m?.target === 'background' && m.action === 'initiate-stream') w.__recoveryRequests++;
+                });
+            });
+            const requests = () =>
+                page.evaluate(() => (window as unknown as { __recoveryRequests: number }).__recoveryRequests);
+            // What the window sends on each scene build (switching scenes)
+            const sceneBuild = () =>
+                page.evaluate(() =>
+                    chrome.runtime.sendMessage({
+                        target: 'offscreen',
+                        action: 'start-stream',
+                        streamType: 'singleChannel',
+                    }),
+                );
+
+            // The first asks once; background answers that the capture ended on purpose
+            await sceneBuild();
+            await expect.poll(requests).toBe(1);
+            // Later ones must not ask again: from the 6th retry on, offscreen logs "Stream recovery
+            // failed" and replaces the notice with "recovery failed"
+            for (let i = 0; i < 3; i++) {
+                await sceneBuild();
+                await page.waitForTimeout(300);
+            }
+            await page.waitForTimeout(2500);
+            expect(await requests()).toBe(1);
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
+            expectNoUnexpectedErrors(errors);
+            await page.close();
+            await seedPage.close();
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
+    });
+
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
         const { seedPage, page, errors } = await openViaAction();
         await recordAcks(page);

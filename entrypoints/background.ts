@@ -385,6 +385,8 @@ export default defineBackground(() => {
             if (animationWindowId === null || stoppedAfterTrackEnded) {
                 // No animation window exists, or its capture ended and was stopped; drop silently.
                 // Restart ack flags are owned by the mic-prime-succeeded path.
+                // After a track end, offscreen stops asking (it would retry until it gives up).
+                if (stoppedAfterTrackEnded) sendResponse({ stopped: true });
                 return;
             }
             const recoverySource = toCaptureSource((message as InitiateStreamEvent).source);
