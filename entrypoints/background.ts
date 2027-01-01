@@ -68,7 +68,7 @@ export default defineBackground(() => {
         flushRejectedRestarts();
         const ack = new RestartCaptureAckEvent(pendingRestartNonce, success, activeCaptureSource);
         try {
-            chrome.runtime.sendMessage(ack.toMessage());
+            chrome.runtime.sendMessage(ack.toMessage()).catch(() => {});
         } catch (_e) {
             // Receiving end may not exist
         }
@@ -430,6 +430,11 @@ export default defineBackground(() => {
                     params.set('scene', sceneName);
                     params.set('settings', JSON.stringify(sceneSettings));
                 }
+                // Scenes that failed in the animation window, for the pop-out's scene cycling to skip
+                const { unusableScenes } = message as { unusableScenes?: unknown };
+                if (Array.isArray(unusableScenes) && unusableScenes.length > 0) {
+                    params.set('unusable', JSON.stringify(unusableScenes));
+                }
                 const win = await chrome.windows.create({
                     url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
                     type: 'popup',
@@ -482,7 +487,8 @@ export default defineBackground(() => {
                 messageAction.closeSettingsWindow,
                 sourceForSandbox,
             );
-            chrome.runtime.sendMessage(closeSettingsWindow.toMessage());
+            // Rejects when the visualizer closed first (closing it removes the pop-out too)
+            chrome.runtime.sendMessage(closeSettingsWindow.toMessage()).catch(() => {});
         }
 
         if (windowId === animationWindowId) {

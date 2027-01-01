@@ -8,6 +8,7 @@ import {
     streamType,
 } from '@/src/utils/eventMessage';
 import { hideWebGlUnavailableNotice } from '@/src/utils/webGlNotice';
+import { markCurrentSceneUnusable } from './sceneHealth';
 
 export class SceneManager {
     private scene: IScene | null = null;
@@ -65,7 +66,13 @@ export class SceneManager {
                 this.scene.clean();
                 this.scene = null;
             }
-            newScene.build();
+            try {
+                newScene.build();
+            } catch (error) {
+                // Only the new scene's own build: scene cycling skips it from now on
+                markCurrentSceneUnusable();
+                throw error;
+            }
             // Set the new scene
             this.scene = newScene;
             // Apply settings only if non-empty (avoid overwriting defaults with {})

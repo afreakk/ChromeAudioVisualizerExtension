@@ -1,3 +1,4 @@
+import { markScenesUnusable, UNUSABLE_SCENES_ACTION } from '@/src/scene/sceneHealth';
 import { type RunningScene, SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import { captureSource } from '@/src/utils/eventMessage';
 
@@ -14,6 +15,13 @@ try {
 } catch {
     // Bad JSON: build from defaults, as without it
 }
+try {
+    const unusable = JSON.parse(params.get('unusable') ?? '[]');
+    if (Array.isArray(unusable))
+        markScenesUnusable(unusable.filter((n: unknown): n is string => typeof n === 'string'));
+} catch {
+    // Bad JSON: the sandbox sends the list again on the next set-scene
+}
 // A reload must not show these values again once they are stale
 history.replaceState(null, '', `?source=${encodeURIComponent(initialSource)}`);
 const settingsUserInterface = new SettingsUserInterface(true, initialSource);
@@ -21,6 +29,9 @@ settingsUserInterface.buildScene(running);
 
 // Forward messages targeted at settings as local CustomEvents (e.g. preset cycle notifications)
 chrome.runtime.onMessage.addListener((message) => {
+    if (message.action === UNUSABLE_SCENES_ACTION && Array.isArray(message.sceneNames)) {
+        markScenesUnusable(message.sceneNames.filter((n: unknown): n is string => typeof n === 'string'));
+    }
     if (message.action === 'butterchurn-preset-cycled') {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: message.preset }));
     }

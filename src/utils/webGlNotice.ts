@@ -1,3 +1,5 @@
+import { markCurrentSceneUnusable } from '@/src/scene/sceneHealth';
+
 const NOTICE_ID = 'webgl-unavailable-notice';
 
 /** Look shared by the in-window notices (this one and audioNotice.ts). */
@@ -8,6 +10,7 @@ export const NOTICE_LOOK =
  *  acceleration off, Chrome on macOS/Linux has no software WebGL fallback any more, only WebGL2
  *  missing, or Chrome blocked WebGL after GPU errors). */
 export function showWebGlUnavailableNotice(): void {
+    markCurrentSceneUnusable();
     if (document.getElementById(NOTICE_ID)) return;
     const notice = document.createElement('div');
     notice.id = NOTICE_ID;

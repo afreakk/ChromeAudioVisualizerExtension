@@ -1,5 +1,6 @@
 import * as dat from 'dat.gui';
 import { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
+import { isSceneUnusable, unusableScenesList } from '@/src/scene/sceneHealth';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
@@ -25,6 +26,30 @@ import { setSceneSettings } from './settingsManager';
 /** The scene running in the animation window, and the settings it runs with. */
 export type RunningScene = { sceneName: string; sceneSettings: ISceneSetting };
 
+// Scene cycling: the settings UI moves to the next built-in scene every N seconds. Custom (saved)
+// scenes are not part of the cycle; from a custom scene it moves on from that scene's base scene.
+// The timer lives here because only one SettingsUserInterface is active at a time: the embedded one
+// is destroyed when the pop-out settings window opens, and rebuilt when it closes.
+const DEFAULT_CYCLE_SECONDS = 60;
+// UI minimum: on machines without a GPU a Butterchurn build alone can take seconds
+const MIN_CYCLE_SECONDS = 15;
+// Maximum: setTimeout overflows above 2^31-1 ms (~24.8 days) and fires at once, every time
+const MAX_CYCLE_SECONDS = 3600;
+// Floor for a stored value, which only tests (or devtools) can set below MIN_CYCLE_SECONDS:
+// guards against 0, negative or non-numeric values switching scenes in a tight loop
+const MIN_STORED_CYCLE_SECONDS = 1;
+
+// One countdown per page, whichever settings UI last (re)started it: a second UI in the same page
+// (a base bug, e.g. close-settings-window arriving twice) can't double the rate.
+let cycleTimer: ReturnType<typeof setTimeout> | undefined;
+let cycleTimerOwner: SettingsUserInterface | null = null;
+
+function storedCycleSeconds(): number {
+    const stored = loadSettings<number>('cycleScenesSeconds');
+    if (typeof stored !== 'number' || !Number.isFinite(stored)) return DEFAULT_CYCLE_SECONDS;
+    return Math.min(MAX_CYCLE_SECONDS, Math.max(MIN_STORED_CYCLE_SECONDS, stored));
+}
+
 export class SettingsUserInterface {
     private gui: dat.GUI | null = null;
     private sceneFolder: dat.GUIFolder | null = null;
@@ -42,6 +67,8 @@ export class SettingsUserInterface {
     private initialCaptureSource: captureSource = captureSource.tab;
     private runtimeAckListener: ((message: unknown) => void) | null = null;
     private windowAckListener: ((event: MessageEvent) => void) | null = null;
+    private cycleState = { cycleScenes: false, cycleSeconds: DEFAULT_CYCLE_SECONDS };
+    private sceneNameInput: HTMLInputElement | null = null;
 
     constructor(isExternalUI: boolean, initialCaptureSource: captureSource = captureSource.tab) {
         this.isExternalUI = isExternalUI;
@@ -155,6 +182,18 @@ export class SettingsUserInterface {
     public buildScene(running?: RunningScene) {
         // dat.gui defaults to 245 px, which cuts off many labels
         this.gui = new dat.GUI({ width: 300 });
+        // Using the panel (dragging a slider, typing a name, scrolling) restarts the countdown, so a
+        // scene switch never rebuilds the Scene Settings folder under the user's hands. Only while this
+        // UI owns the countdown: a stale second panel (base bug) must not take it over
+        for (const type of ['pointerdown', 'pointermove', 'keydown', 'input', 'change', 'wheel']) {
+            this.gui.domElement.addEventListener(
+                type,
+                () => {
+                    if (cycleTimerOwner === this) this.restartCycleTimer();
+                },
+                { passive: true },
+            );
+        }
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
             this.generalSettingsFolder
@@ -170,8 +209,13 @@ export class SettingsUserInterface {
                             const running = this.currentBaseScene
                                 ? { sceneName: this.currentBaseScene, sceneSettings: this.currentSettings }
                                 : {};
+                            // ...and the scenes cycling skips: it sends no set-scene on open to learn them
                             window.sandboxEventMessageHolder?.source?.postMessage(
-                                { ...openSettingsWindowEvent.toMessage(), ...running },
+                                {
+                                    ...openSettingsWindowEvent.toMessage(),
+                                    ...running,
+                                    unusableScenes: unusableScenesList(),
+                                },
                                 { targetOrigin: window.sandboxEventMessageHolder.origin },
                             );
                         },
@@ -224,6 +268,29 @@ export class SettingsUserInterface {
                 const source = value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
                 this.setCaptureSourceDisabled(true);
                 this.sendRestartCapture(source);
+            });
+
+        this.clearCycleTimer();
+        this.cycleState = {
+            cycleScenes: loadSettings<boolean>('cycleScenes') === true,
+            cycleSeconds: storedCycleSeconds(),
+        };
+        this.generalSettingsFolder
+            .add(this.cycleState, 'cycleScenes')
+            .name('Cycle scenes')
+            .onChange((value: unknown) => {
+                saveSettings('cycleScenes', value === true);
+                this.restartCycleTimer();
+            });
+        this.generalSettingsFolder
+            .add(this.cycleState, 'cycleSeconds')
+            .min(MIN_CYCLE_SECONDS)
+            .max(MAX_CYCLE_SECONDS)
+            .step(1)
+            .name('Seconds per scene')
+            .onChange((value: unknown) => {
+                saveSettings('cycleScenesSeconds', value as number);
+                this.restartCycleTimer();
             });
         this.generalSettingsFolder.open();
 
@@ -300,10 +367,78 @@ export class SettingsUserInterface {
         this.setScene(selectedValue);
     }
 
+    private clearCycleTimer(): void {
+        if (cycleTimerOwner !== this) return;
+        clearTimeout(cycleTimer);
+        cycleTimer = undefined;
+        cycleTimerOwner = null;
+    }
+
+    /** (Re)start the countdown to the next scene. Called on every scene switch from this UI and on
+     *  every change to the cycle settings, so a manual pick gets the full interval. */
+    private restartCycleTimer(): void {
+        if (!this.gui) return;
+        cycleTimerOwner = this;
+        this.clearCycleTimer();
+        if (!this.cycleState.cycleScenes) return;
+        cycleTimerOwner = this;
+        cycleTimer = setTimeout(() => {
+            cycleTimer = undefined;
+            cycleTimerOwner = null;
+            // Wait while the visualizer is hidden (no scene builds in a minimized window) or a custom
+            // scene name is half-typed (a switch would rebuild the panel and wipe it). Only the embedded
+            // panel shares the visualizer's document; the pop-out's own visibility says nothing about it
+            if ((!this.isExternalUI && document.hidden) || this.isTypingSceneName()) {
+                this.restartCycleTimer();
+                return;
+            }
+            this.cycleToNextScene();
+        }, this.cycleState.cycleSeconds * 1000);
+    }
+
+    /** Only "New Scene Name": number boxes and colour fields are text inputs too, and stay focused
+     *  after one tweak. */
+    private isTypingSceneName(): boolean {
+        const input = this.sceneNameInput;
+        return input !== null && document.activeElement === input && input.value !== '';
+    }
+
+    /** Pick the next built-in scene (sceneNames order) in the scene dropdown, as a user would: it
+     *  persists selectedScene and switches scene through the dropdown's onChange. Skips scenes that
+     *  failed in this session (sceneHealth); with none left, stays put. */
+    private cycleToNextScene(): void {
+        if (!this.sceneSelectorController) return;
+        const from = this.sceneNames.includes(this.currentSceneKey)
+            ? this.currentSceneKey
+            : (this.currentBaseScene ?? this.sceneNames[0]);
+        const fromIndex = this.sceneNames.indexOf(from);
+        let next: string | undefined;
+        for (let step = 1; step < this.sceneNames.length; step++) {
+            const candidate = this.sceneNames[(fromIndex + step) % this.sceneNames.length];
+            if (!isSceneUnusable(candidate)) {
+                next = candidate;
+                break;
+            }
+        }
+        if (next === undefined) {
+            this.restartCycleTimer();
+            return;
+        }
+        this.sceneSelectorController.setValue(next);
+        // dat.gui skips updating a focused <select> (issue #552), e.g. right after a manual pick:
+        // set it directly, or it shows the old scene and picking that one does nothing
+        const select = this.sceneSelectorController.domElement.querySelector('select');
+        if (select instanceof HTMLSelectElement) select.value = next;
+    }
+
     private setScene(sceneKey: string, running?: RunningScene) {
         const settings = this.buildSettings(sceneKey, running);
-        // Already running with these settings: rebuilding it would lose them (and Butterchurn's preset)
-        if (settings === running?.sceneSettings) return;
+        // Already running with these settings: rebuilding it would lose them (and Butterchurn's preset).
+        // The pop-out opened or closed: this UI is new, so start its scene-cycle countdown here too
+        if (settings === running?.sceneSettings) {
+            this.restartCycleTimer();
+            return;
+        }
         const baseScene = this.currentBaseScene ?? sceneKey;
         const sceneEventMessage = new SetSceneEvent(
             messageTarget.animation,
@@ -319,6 +454,9 @@ export class SettingsUserInterface {
         } else {
             chrome.runtime.sendMessage(sceneEventMessage.toMessage());
         }
+        // After the switch: in the embedded UI the scene builds synchronously above, so a slow
+        // build (Butterchurn without a GPU) doesn't eat into the scene's time
+        this.restartCycleTimer();
     }
 
     private buildSettings(sceneKey: string, running?: RunningScene): ISceneSetting {
@@ -394,7 +532,8 @@ export class SettingsUserInterface {
         const customScenesFolder = this.sceneSettingsFolder.addFolder('Custom Scenes');
 
         const saveAsNewState = { presetName: '' };
-        customScenesFolder.add(saveAsNewState, 'presetName').name('New Scene Name');
+        const sceneNameController = customScenesFolder.add(saveAsNewState, 'presetName').name('New Scene Name');
+        this.sceneNameInput = sceneNameController.domElement.querySelector('input');
         customScenesFolder
             .add(
                 {
@@ -461,6 +600,7 @@ export class SettingsUserInterface {
     }
 
     public destroy(): void {
+        this.clearCycleTimer();
         for (const cleanup of this.sceneCleanups) cleanup();
         this.sceneCleanups = [];
 
