@@ -348,7 +348,6 @@ export default defineBackground(() => {
             // biome-ignore lint/suspicious/noConsole: startup failures should be visible in extension logs
             console.error('Failed to start visualization:', error);
             streaming = false;
-            saveState();
             if (windowOpened) {
                 reportAudioProblem(audioProblem.tabCaptureFailed);
             }
