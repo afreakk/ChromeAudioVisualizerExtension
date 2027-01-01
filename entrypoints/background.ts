@@ -361,6 +361,18 @@ export default defineBackground(() => {
             currentAudioProblem = null;
             return;
         }
+        // Offscreen gave up recovering its capture, so nothing is captured: the notice's "click the
+        // extension icon on the tab that plays sound" must start a capture, also on the same tab.
+        if (
+            message.action === messageAction.audioProblem &&
+            (message as AudioProblemEvent).problem === audioProblem.recoveryFailed
+        ) {
+            stateReady.then(() => {
+                streaming = false;
+                saveState();
+            });
+            return;
+        }
         // Only handle messages targeted at background
         if (message.target !== messageTarget.background) {
             return;

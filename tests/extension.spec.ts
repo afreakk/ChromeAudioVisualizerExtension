@@ -4104,6 +4104,28 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors);
     });
 
+    test('after offscreen gave up recovering, an action click on the captured tab captures it again', async () => {
+        await stubTabCapture();
+        const { seedPage, page, errors } = await openViaAction();
+        await openFakeStreamsInOffscreen(seedPage);
+        const seedTabId = await tabIdOf(seedPage);
+        await stubTabCapture();
+        // What offscreen sends when its retries ran out; the notice says to click the extension icon
+        // on the tab that plays sound. Sent from another extension page so the window gets it too.
+        const probe = await captureContext.newPage();
+        await probe.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        await probe.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+        );
+        await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'recovery-failed');
+        await focusNormalWindow();
+
+        await clickAction(seedTabId);
+
+        await expect.poll(() => streamIdRequests()).toEqual([seedTabId]);
+        expectNoUnexpectedErrors(errors);
+    });
+
     test('an action click on a page that cannot be captured keeps the running capture and leaves nothing stuck', async () => {
         await stubTabCapture();
         const { seedPage, page, errors } = await openViaAction();
