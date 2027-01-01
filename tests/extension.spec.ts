@@ -1159,6 +1159,183 @@ test('pop-out settings round trip: the settings window drives the scene, closing
     await page.close();
 });
 
+test('a double click on "Open settings in Window" opens one pop-out; another open request focuses it', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    // The visualizer is a tab in this context, so every popup window is a settings pop-out
+    const popups = () =>
+        sw.evaluate(async () =>
+            (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({
+                id: w.id as number,
+                focused: w.focused,
+            })),
+        );
+    const popupOpened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+
+    // Both clicks reach background before its reply removes the embedded panel
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').dblclick();
+    const popup = await popupOpened;
+    const popupErrors = collectErrors(popup);
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // A second window would come up within this time; none may
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Another request while the pop-out is open (a click that lands before the panel goes) focuses it
+    await sw.evaluate(async () => {
+        const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+        await chrome.windows.update(normal.id as number, { focused: true });
+    });
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([false]);
+    await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }));
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([true]);
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Background still tracks that window: closing it brings the embedded panel back, once
+    await popup.close();
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a visualizer reload while the pop-out is open leaves one embedded panel after the pop-out closes', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const popups = () => sw.evaluate(async () => (await chrome.windows.getAll({ windowTypes: ['popup'] })).length);
+    const openPopOut = async () => {
+        const opened = context.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+        const popup = await opened;
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        return popup;
+    };
+    // The reloaded visualizer builds its embedded panel again, next to the open pop-out
+    const reload = async () => {
+        await page.reload();
+        await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    };
+
+    // Closing the pop-out rebuilds the panel in place of the one the reload built
+    let popup = await openPopOut();
+    await reload();
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    // "Open settings in Window" on the reloaded panel focuses the pop-out and removes the panel
+    popup = await openPopOut();
+    await reload();
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    expect(await popups()).toBe(1);
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('an open request restores a minimized pop-out, keeps a maximized one, and opens a new one if focusing fails', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const opened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    const popup = await opened;
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // As a click on a panel still showing (e.g. after a visualizer reload)
+    const request = () =>
+        page.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }).catch(() => {}),
+        );
+    const popupWindows = () => sw.evaluate(() => chrome.windows.getAll({ windowTypes: ['popup'] }));
+    type Stubs = { __restore: () => void; __updates: unknown[]; __state: string | null; __failUpdate: boolean };
+    // A bare X server has no window manager to minimize windows: stub the state background reads, and
+    // record the updates it makes (optionally failing the next one)
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as Stubs;
+        const w = chrome.windows as unknown as {
+            get: (...a: unknown[]) => Promise<chrome.windows.Window>;
+            update: (...a: unknown[]) => Promise<unknown>;
+        };
+        const { get, update } = w;
+        g.__updates = [];
+        g.__state = null;
+        g.__failUpdate = false;
+        w.get = async (...a) => {
+            const win = await get.apply(chrome.windows, a);
+            return g.__state ? { ...win, state: g.__state as chrome.windows.WindowState } : win;
+        };
+        w.update = async (...a) => {
+            g.__updates.push(a[1]);
+            if (g.__failUpdate) {
+                g.__failUpdate = false;
+                throw new Error('No window with id');
+            }
+            return update.apply(chrome.windows, a);
+        };
+        g.__restore = () => {
+            w.get = get;
+            w.update = update;
+        };
+    });
+    try {
+        const updates = () => sw.evaluate(() => (globalThis as unknown as Stubs).__updates);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'minimized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }]);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'maximized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }, { focused: true }]);
+
+        // Focusing fails, as for a pop-out gone without background noticing: a new one opens
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as Stubs;
+            g.__state = null;
+            g.__failUpdate = true;
+        });
+        const reopened = context.waitForEvent('page', {
+            predicate: (p) => p !== popup && p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await request();
+        const newPopup = await reopened;
+        // The old window, if still there, is closed (untracked, it would outlive the visualizer), without
+        // bringing the embedded panel back; background tracks the new one
+        await expect.poll(() => popup.isClosed()).toBe(true);
+        await expect.poll(async () => (await popupWindows()).length).toBe(1);
+        await page.waitForTimeout(500);
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        await newPopup.close();
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    } finally {
+        await sw.evaluate(() => (globalThis as unknown as Stubs).__restore());
+    }
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('the Show FPS checkbox shows and hides the FPS overlay, and the choice persists', async () => {
     // The checkbox (embedded UI) dispatches a show-fps-overlay CustomEvent in the sandbox and stores
     // showFps; the sandbox reads it back when the window opens.
@@ -2849,6 +3026,158 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
     await page.close();
 });
 
+/** Run Butterchurn's preset cycling by hand (in the embedded UI): Seconds per Preset 600, and keep the
+ *  interval callback that arms, for cycleButterchurnOnce. */
+async function cycleButterchurnByHand(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycleTick: (() => void) | null };
+        w.__cycleTick = null;
+        const original = window.setInterval;
+        window.setInterval = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+            if (ms === 600_000) w.__cycleTick = fn;
+            return original(fn, ms, ...args);
+        }) as typeof window.setInterval;
+    });
+    await setGuiValue(sandbox, 'Seconds per Preset', 600);
+    expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
+        'function',
+    );
+}
+
+/** Cycle to another preset now, as Butterchurn's timer does. Returns the preset it cycled to. */
+async function cycleButterchurnOnce(sandbox: Frame): Promise<string> {
+    const cycled = await sandbox.evaluate(() => {
+        let preset = '';
+        const record = (e: Event) => {
+            preset = (e as CustomEvent<string>).detail;
+        };
+        window.addEventListener('butterchurn-preset-cycled', record);
+        (window as unknown as { __cycleTick: () => void }).__cycleTick();
+        window.removeEventListener('butterchurn-preset-cycled', record);
+        return preset;
+    });
+    expect(cycled).toBeTruthy();
+    return cycled;
+}
+
+test('a preset Butterchurn cycles to while the pop-out loads shows there, and a change in the pop-out keeps it', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
+    const before = await guiValue(sandbox, 'Preset');
+    // Pin the order a slow pop-out load gives: background opens the window (URL built at the click) only
+    // after the cycle notice went out, so nothing listened for it. Here the notice is otherwise late: the
+    // cycle's preset load holds the thread the animation window forwards it on. One-shot, 5 s at most.
+    const sw = await getServiceWorker();
+    await sw.evaluate(() => {
+        const windows = chrome.windows as unknown as { create: (o: chrome.windows.CreateData) => unknown };
+        const original = windows.create;
+        const noticeSent = new Promise<void>((resolve) => {
+            const onMessage = (m: { action?: string }) => {
+                if (m?.action !== 'butterchurn-preset-cycled') return;
+                chrome.runtime.onMessage.removeListener(onMessage);
+                resolve();
+            };
+            chrome.runtime.onMessage.addListener(onMessage);
+            setTimeout(resolve, 5000);
+        });
+        windows.create = async (o) => {
+            windows.create = original;
+            await noticeSent;
+            return original.call(chrome.windows, o);
+        };
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    // Cycle right after the click: the pop-out's URL has the old preset
+    const cycled = await cycleButterchurnOnce(sandbox);
+    expect(cycled).not.toBe(before);
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    await expect
+        .soft(datGuiRow(popup, 'Preset').locator('select'), 'pop-out shows the playing preset')
+        .toHaveValue(cycled);
+
+    // A change in the pop-out sends its settings to the scene: the scene stays on that preset
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a late answer with the playing preset does not undo a preset picked in the pop-out; cycles still show there', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
+    const before = await guiValue(sandbox, 'Preset');
+    // Hold the sandbox's preset messages in the visualizer page, as a busy visualizer delays them.
+    // Capture phase: runs before the page's own listener, which forwards them to the pop-out.
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__held = [];
+        w.__hold = true;
+        window.addEventListener(
+            'message',
+            (e) => {
+                const action = (e.data as { action?: string } | null)?.action;
+                if (!w.__hold || !['butterchurn-preset-playing', 'butterchurn-preset-cycled'].includes(action ?? ''))
+                    return;
+                e.stopImmediatePropagation();
+                w.__held.push(e.data);
+            },
+            true,
+        );
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    const presetSelect = datGuiRow(popup, 'Preset').locator('select');
+    await expect(presetSelect).toHaveValue(before as string);
+    // The sandbox has answered the pop-out's question with the preset playing now
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length)).toBe(1);
+
+    // The user picks another preset with the keyboard, then leaves the dropdown
+    await presetSelect.focus();
+    await popup.keyboard.press('ArrowDown');
+    const picked = await presetSelect.inputValue();
+    expect(picked).not.toBe(before);
+    await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
+    await page.waitForTimeout(500);
+
+    // Only now the answer arrives: the pop-out keeps the pick
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__hold = false;
+        for (const data of w.__held) window.dispatchEvent(new MessageEvent('message', { data }));
+    });
+    await page.waitForTimeout(1000);
+    await expect(presetSelect, 'pop-out keeps the pick').toHaveValue(picked);
+
+    // A real cycle still shows in the pop-out, and a change there keeps the scene on it
+    const cycled = await cycleButterchurnOnce(sandbox);
+    expect(cycled).not.toBe(picked);
+    await expect(presetSelect, 'pop-out follows a cycle').toHaveValue(cycled);
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('rapid scene switching does not exhaust WebGL context limit', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -3098,7 +3427,7 @@ test('cycle scenes waits for a half-typed scene name and a hidden page, not for 
     await page.close();
 });
 
-test('cycle scenes: a second settings UI in the same page does not double the rate', async () => {
+test('cycle scenes: a close-settings-window without a pop-out replaces the embedded UI and does not double the rate', async () => {
     await seedLocalStorage({
         selectedScene: JSON.stringify(sceneNames.SeventiesScene),
         cycleScenes: 'true',
@@ -3106,17 +3435,21 @@ test('cycle scenes: a second settings UI in the same page does not double the ra
     });
     const { page, frame, errors } = await openAnimationPage();
     await countSceneBuilds(page);
-    // close-settings-window without a pop-out builds a second embedded UI next to the first (base bug)
+    // close-settings-window without a pop-out (as after a visualizer reload) rebuilds the embedded UI in place.
+    // The one-countdown-per-page guard in settingsUserInterface.ts (cycleTimerOwner) is now untested
+    // defence-in-depth: no path builds a second settings UI in one page any more, and the class is bundled
+    // into the sandbox chunk, out of a test's reach.
     await postToSandbox(page, { target: 'animation', action: 'close-settings-window' });
-    await expect(frame.locator('.dg.main')).toHaveCount(2);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
 
     const windowMs = CYCLE_TEST_MS * 4;
     const before = await scenesBuilt(page);
     await page.waitForTimeout(windowMs);
     const builds = (await scenesBuilt(page)) - before;
     // One countdown: at most one build per interval (+1 in flight); two would build about twice as many
-    expect(builds, 'scene builds with two settings UIs').toBeGreaterThanOrEqual(2);
-    expect(builds, 'scene builds with two settings UIs').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
+    expect(builds, 'scene builds after the rebuild').toBeGreaterThanOrEqual(2);
+    expect(builds, 'scene builds after the rebuild').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
 
     expectNoUnexpectedErrors(errors);
     await page.close();

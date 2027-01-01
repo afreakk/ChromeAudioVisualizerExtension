@@ -134,10 +134,23 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             settingsUserInterface.destroy();
             break;
 
+        case messageAction.getButterchurnPreset: {
+            // From the pop-out settings window once it listens: a preset cycled while it loaded never reached it
+            const { preset } = sceneManager.currentSettings as { preset?: unknown };
+            if (typeof preset !== 'string') break;
+            window.sandboxEventMessageHolder?.source?.postMessage(
+                { target: messageTarget.settings, action: messageAction.butterchurnPresetPlaying, preset },
+                { targetOrigin: window.sandboxEventMessageHolder.origin },
+            );
+            break;
+        }
+
         case messageAction.closeSettingsWindow: {
             const closeMessage = message.data as { source?: unknown };
             const initialSource =
                 closeMessage.source === captureSource.microphone ? captureSource.microphone : captureSource.tab;
+            // A reload of this window while the pop-out was open built a panel already: replace it
+            settingsUserInterface.destroy();
             settingsUserInterface = new SettingsUserInterface(false, initialSource);
             settingsUserInterface.buildScene(
                 currentSceneName
