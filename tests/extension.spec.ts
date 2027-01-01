@@ -3630,12 +3630,15 @@ test('cycle scenes runs in one settings UI only: the pop-out window while open, 
     const withPopup = await buildsDuringWindow();
     expect(withPopup, 'scene builds while the pop-out is open').toBeGreaterThanOrEqual(2);
     expect(withPopup, 'scene builds while the pop-out is open').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 2);
-    const shownInPopup = await popup
-        .locator('.dg li.cr')
-        .filter({ hasText: 'Select Scene' })
-        .locator('select')
-        .inputValue();
-    expect(await storedSetting(page, 'selectedScene')).toBe(JSON.stringify(shownInPopup));
+    // The window ends within ~15 ms of a cycle tick, so read the pop-out's dropdown and the saved scene
+    // in one task: two reads could straddle the tick that saves the next scene
+    const { shownInPopup, stored } = await popup.evaluate(() => ({
+        shownInPopup: Array.from(document.querySelectorAll('.dg li.cr'))
+            .find((r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene')
+            ?.querySelector('select')?.value,
+        stored: localStorage.getItem('audio-visualizer-settings-selectedScene'),
+    }));
+    expect(stored).toBe(JSON.stringify(shownInPopup));
 
     // Closing the pop-out brings the embedded UI back, which takes over cycling alone
     await popup.close();
@@ -4096,6 +4099,10 @@ test.describe('capture source live switching', () => {
         await seed.evaluate((k) => localStorage.setItem(k, JSON.stringify('Butterchurn')), key);
         try {
             const { seedPage, page, frame, errors } = await openViaAction();
+            // Only N may change the preset: Butterchurn's own 20 s preset cycle can land on the preset
+            // this test expects N to leave (1 in 99 per cycle), or stand in for an N that did nothing.
+            // A checkbox click() in the page, not a mouse click, which would keep the keys on the panel.
+            await setGuiValue(getSandboxFrame(page), 'Cycle Presets', false);
             const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
             const focusSelect = (label: string) =>
                 frame.locator('body').evaluate((_body, l) => {
