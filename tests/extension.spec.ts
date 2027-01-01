@@ -3237,7 +3237,11 @@ test.describe('capture source live switching', () => {
     test.afterEach(async () => {
         // The worker may have been restarted by an earlier test, which destroys its context
         await restoreTabCapture().catch(() => {});
-        await restoreOffscreenCapture?.();
+        // Its CDP session lives on the test's seed page: if the test closed that, no answer comes
+        await Promise.race([
+            restoreOffscreenCapture?.().catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 5000)),
+        ]);
         restoreOffscreenCapture = undefined;
         await closeExtraPages(captureContext);
     });
