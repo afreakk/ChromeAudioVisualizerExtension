@@ -129,6 +129,15 @@ function scheduleRecovery(): void {
     }, delay);
 }
 
+// Background's capture state (CaptureState in background.ts). This document outlives a stopped
+// service worker, so the next one reads it back; both go away with the browser.
+let backgroundState: unknown = null;
+chrome.runtime.onMessage.addListener((message: { target?: string; action?: string; state?: unknown }, _, reply) => {
+    if (message.target !== messageTarget.offscreen) return;
+    if (message.action === messageAction.saveCaptureState) backgroundState = message.state ?? null;
+    if (message.action === messageAction.getCaptureState) reply(backgroundState);
+});
+
 chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent | InitiateStreamEvent | SetFpsEvent) => {
     // Only process messages targeted at offscreen
     if (message.target !== messageTarget.offscreen) {

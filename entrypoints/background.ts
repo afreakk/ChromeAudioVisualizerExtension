@@ -14,6 +14,14 @@ import {
 
 type BackgroundMessage = SettingsWindowEvent | GenericEvent | RestartCaptureEvent;
 
+/** What a restarted service worker needs to know; the offscreen document keeps it (saveState). */
+type CaptureState = {
+    animationWindowId: number | null;
+    tabId: number | null;
+    activeCaptureSource: captureSource;
+    streaming: boolean;
+};
+
 function toCaptureSource(value: unknown): captureSource {
     return value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
 }
@@ -45,6 +53,22 @@ export default defineBackground(() => {
     // Counts stopStream() calls: a tab capture that was still waiting for its stream id when the
     // capture was stopped (window closed, source switched) must not start afterwards.
     let stopCount = 0;
+
+    /** Chrome stops an idle service worker, and this state lives in memory. Keep a copy in the
+     *  offscreen document, which outlives the worker (read back in adoptOpenWindows). */
+    function saveState(): void {
+        const state: CaptureState = { animationWindowId, tabId, activeCaptureSource, streaming };
+        chrome.runtime
+            .sendMessage({ target: messageTarget.offscreen, action: messageAction.saveCaptureState, state })
+            .catch(() => {});
+    }
+
+    async function savedState(): Promise<CaptureState | undefined> {
+        const state = await chrome.runtime
+            .sendMessage({ target: messageTarget.offscreen, action: messageAction.getCaptureState })
+            .catch(() => undefined);
+        return typeof state?.animationWindowId === 'number' ? state : undefined;
+    }
 
     function reportAudioProblem(problem: audioProblem): void {
         currentAudioProblem = problem;
@@ -100,6 +124,7 @@ export default defineBackground(() => {
         // MV3 sendMessage returns a promise; a missing receiver rejects it rather than throwing.
         chrome.runtime.sendMessage(startStreamMessage.toMessage()).catch(() => {});
         streaming = true;
+        saveState();
     }
 
     function initiateMicrophoneStream() {
@@ -111,6 +136,7 @@ export default defineBackground(() => {
         );
         chrome.runtime.sendMessage(initiate.toMessage());
         streaming = true;
+        saveState();
     }
 
     // Re-initiate stream after hot-reload, using the source the offscreen document reports.
@@ -135,6 +161,7 @@ export default defineBackground(() => {
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
         chrome.runtime.sendMessage(stopStreamMessage.toMessage()).catch(() => {});
         streaming = false;
+        saveState();
     }
 
     /** Bring the visualizer window to the front, restoring it first if it is minimized. */
@@ -190,9 +217,10 @@ export default defineBackground(() => {
     /**
      * After the service worker was stopped and restarted, its in-memory state is gone while the
      * visualizer window, its settings pop-out and the capture in the offscreen document may still
-     * be running. Adopt the windows, and the tab this extension is capturing, so a click focuses
-     * the visualizer instead of opening a second one. If no tab capture is found, the source may be
-     * the microphone or a failed capture: sourceUnknown is set and clicks only focus.
+     * be running. Adopt the windows, and the state saved for the visualizer (saveState), so a click
+     * focuses the visualizer instead of opening a second one. Without saved state, adopt the tab
+     * this extension is capturing; if none is found, the source may be the microphone or a failed
+     * capture: sourceUnknown is set and clicks only focus.
      */
     async function adoptOpenWindows(): Promise<void> {
         try {
@@ -204,6 +232,11 @@ export default defineBackground(() => {
             if (visualizerWindowId === undefined) return;
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
+            const saved = await savedState();
+            if (saved?.animationWindowId === visualizerWindowId) {
+                ({ tabId, activeCaptureSource, streaming } = saved);
+                return;
+            }
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(
                 (c) => c.status === 'active' || c.status === 'pending',
             );
@@ -290,6 +323,7 @@ export default defineBackground(() => {
             }
             animationWindowId = win.id as number;
             windowOpened = true;
+            saveState();
 
             await initiateTabStream(tabId);
         } catch (error) {
@@ -484,6 +518,7 @@ export default defineBackground(() => {
             }
         }
         reportAudioProblem(problem);
+        saveState();
     }
 
     // Listen for windows being closed and handle both settings and animation windows

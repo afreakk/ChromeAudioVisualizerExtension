@@ -29,6 +29,9 @@ export enum messageAction {
     getAudioProblem = 'get-audio-problem',
     captureEnded = 'capture-ended',
     captureSourceChanged = 'capture-source-changed',
+    // Background's capture state, kept by the offscreen document for a restarted service worker
+    saveCaptureState = 'save-capture-state',
+    getCaptureState = 'get-capture-state',
 }
 /** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
 export enum audioProblem {

@@ -4502,6 +4502,51 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    // The notices say "click the extension icon on the tab that plays sound"; that must still work
+    // once the worker has restarted (the window hidden, nothing flowing).
+    test('after a service-worker restart, a click on another tab captures it when the first capture failed', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { page } = await b.openVisualizer();
+            await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'tab-capture-failed');
+            const music = await b.ctx.newPage();
+            await music.goto('about:blank');
+            const musicTabId = await b.tabIdOf(music);
+            await b.restartWorker();
+            await b.recordStreamIdRequests();
+
+            await b.clickAction(musicTabId);
+
+            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+        } finally {
+            await b.close();
+        }
+    });
+
+    test('after a service-worker restart, a click on another tab captures it after the captured tab was closed', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            // A tab capture that starts (the fake stream id cannot really capture) and then ends
+            await b.inWorker(`(() => {
+                chrome.tabCapture.getMediaStreamId = async (o) => 'fake-stream-' + o.targetTabId;
+            })()`);
+            const { page } = await b.openVisualizer();
+            await b.probe.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'tab-closed');
+            const music = await b.ctx.newPage();
+            await music.goto('about:blank');
+            const musicTabId = await b.tabIdOf(music);
+            await b.restartWorker();
+            await b.recordStreamIdRequests();
+
+            await b.clickAction(musicTabId);
+
+            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+        } finally {
+            await b.close();
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();
