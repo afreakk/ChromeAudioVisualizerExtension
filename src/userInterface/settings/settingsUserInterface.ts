@@ -153,7 +153,8 @@ export class SettingsUserInterface {
     /** `running`: the scene already running, when the UI is rebuilt for it (settings pop-out opened or
      *  closed). If it is the selected scene, the UI shows its settings and leaves it running. */
     public buildScene(running?: RunningScene) {
-        this.gui = new dat.GUI();
+        // dat.gui defaults to 245 px, which cuts off many labels
+        this.gui = new dat.GUI({ width: 300 });
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
             this.generalSettingsFolder
