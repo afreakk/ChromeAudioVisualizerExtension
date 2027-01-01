@@ -1062,6 +1062,156 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
     await page.close();
 });
 
+test('no no-audio notice while audio flows normally', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    // ~6 s of quiet but non-silent audio through the real relay, as offscreen sends it
+    await sw.evaluate(async () => {
+        const quiet = Array.from({ length: 256 }, (_, i) => (i < 40 ? 3 : 0));
+        const end = Date.now() + 6000;
+        while (Date.now() < end) {
+            await chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: quiet, timestamp: Date.now() },
+            });
+            await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+    });
+    await expect(page.locator('#no-audio-notice')).toHaveCount(0);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+type RuntimeFrame = { timeByteArray: number[]; timeByteArrayLeft?: number[]; timeByteArrayRight?: number[] };
+
+/** Send the same frame through the real relay (service worker → animation window) for `ms`, at ~60 fps,
+ *  as offscreen does; `ms` 0 sends one frame. */
+async function sendFrameViaRuntime(sw: Worker, frame: RuntimeFrame, ms: number) {
+    await sw.evaluate(
+        async ({ frame, ms }) => {
+            const end = Date.now() + ms;
+            do {
+                await chrome.runtime.sendMessage({
+                    target: 'animation',
+                    action: 'update-audio-data',
+                    audioData: { ...frame, timestamp: Date.now() },
+                });
+                await new Promise((resolve) => setTimeout(resolve, 16));
+            } while (Date.now() < end);
+        },
+        { frame, ms },
+    );
+}
+
+test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first sound, and never returns', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+    const quiet = { timeByteArray: Array.from({ length: 256 }, (_, i) => (i === 10 ? 1 : 0)) };
+
+    // No frames yet (a slow scene build delays start-stream): no hint
+    await page.waitForTimeout(5500);
+    await expect(notice).toHaveCount(0);
+
+    // Decided when a frame arrives, not by a timer: >5 s after the first silent frame but no frame since
+    await sendFrameViaRuntime(sw, silence, 1000);
+    await page.waitForTimeout(4500);
+    await expect(notice).toHaveCount(0);
+
+    // The next silent frame is >5 s after the first: a silent tab
+    await sendFrameViaRuntime(sw, silence, 0);
+    await expect(notice).toBeVisible();
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toContainText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.',
+    );
+
+    // The quietest possible sound removes it
+    await sendFrameViaRuntime(sw, quiet, 0);
+    await expect(notice).toHaveCount(0);
+
+    // A later pause does not bring it back
+    await sendFrameViaRuntime(sw, silence, 6000);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('the "no sound yet" hint reads Butterchurn frames: 128 is silence, one sample off it is sound', async () => {
+    // Butterchurn (the default scene) gets time-domain frames, where silence is the 128 midline
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const midline = new Array(1024).fill(128);
+    const silence = { timeByteArray: midline, timeByteArrayLeft: midline, timeByteArrayRight: midline };
+    const wiggle = midline.map((v, i) => (i === 500 ? 129 : v));
+    const quiet = { timeByteArray: wiggle, timeByteArrayLeft: wiggle, timeByteArrayRight: wiggle };
+
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await sendFrameViaRuntime(sw, quiet, 0);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+/** What background sends after each capture-source dropdown change; the animation window mirrors
+ *  `activeSource` from it. The nonce matches no pending restart, so the settings UI ignores it. */
+async function sendRestartAck(sw: Worker, activeSource: 'tab' | 'microphone') {
+    await sw.evaluate(
+        (activeSource) =>
+            chrome.runtime.sendMessage({
+                target: 'settings',
+                action: 'restart-capture-ack',
+                nonce: 'test-ack',
+                success: true,
+                activeSource,
+            }),
+        activeSource,
+    );
+}
+
+test('the "no sound yet" hint names the capture source; switching source hides it and checks again', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+
+    // Microphone source (e.g. a "Monitor of" input with nothing playing): the mic text, not the tab one
+    const beforeSwitch = await sw.evaluate(() => Date.now());
+    await sendRestartAck(sw, 'microphone');
+    // A frame with sound captured before the switch (still in flight from the old source) doesn't count
+    await sw.evaluate(
+        (timestamp) =>
+            chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
+            }),
+        beforeSwitch - 50,
+    );
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toHaveText(
+        'No sound yet from Microphone / system audio. Play something, or check which input is selected.×',
+    );
+
+    // Back to Tab: the mic hint goes at once, and the new source gets its own 5 s check
+    await sendRestartAck(sw, 'tab');
+    await expect(notice).toHaveCount(0);
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
+    );
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -2469,6 +2619,190 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    test('a failed tab capture is explained in the window; the notice goes when audio starts', async () => {
+        // Fresh offscreen document, as after a browser start. An earlier test's offscreen remembers the
+        // mic source and restarts it on the next start-stream, which (correctly) hides the notice.
+        const sw0 = await getServiceWorker(captureContext);
+        await sw0.evaluate(() => chrome.offscreen.closeDocument().catch(() => {}));
+        const { seedPage, page, frame, errors } = await openViaAction();
+        // Tab capture fails here (see the Tab→Mic test): what a user sees on a chrome:// page.
+        const notice = page.locator('#no-audio-notice');
+        await expect(notice).toBeVisible({ timeout: 10_000 });
+        await expect(notice).toHaveAttribute('data-problem', 'tab-capture-failed');
+        await expect(notice).toContainText("Couldn't capture this tab's audio");
+        await expect(notice).toContainText('Click the extension icon on the tab that plays sound.');
+        // Small and at the top, not over the middle of the visuals
+        const box = await notice.boundingBox();
+        expect(box?.y).toBeLessThan(100);
+        expect(box?.width).toBeLessThanOrEqual(560);
+        if (process.env.NO_AUDIO_NOTICE_SHOT) await page.screenshot({ path: process.env.NO_AUDIO_NOTICE_SHOT });
+
+        // Capture starting (here: switching to the fake mic) removes the notice
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect(notice).toHaveCount(0, { timeout: 15_000 });
+
+        // A later problem shows again, and the close button dismisses it
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+        );
+        await expect(notice).toHaveAttribute('data-problem', 'recovery-failed');
+        await notice.getByRole('button', { name: 'Dismiss' }).click();
+        await expect(notice).toHaveCount(0);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('capture stops and the window says so when offscreen reports the captured track ended', async () => {
+        const sw = await getServiceWorker(captureContext);
+        // Let background believe tab capture started (it cannot here, see the Tab→Mic test)
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async () => 'fake-stream-id';
+        });
+        try {
+            const { seedPage, page, errors } = await openViaAction();
+            const notice = page.locator('#no-audio-notice');
+            await expect(notice).toHaveCount(0);
+            // Background stopping the dead capture (streaming=false) shows as a stop-stream message
+            await page.evaluate(() => {
+                const w = window as unknown as { __stopStreams: number };
+                w.__stopStreams = 0;
+                chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+                    if (m?.action === 'stop-stream') w.__stopStreams++;
+                });
+            });
+            // What offscreen sends when the track ends (tab closed or crashed); the offscreen side
+            // is tested in 'offscreen tells background when the captured track ends…'
+            await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(notice).toBeVisible({ timeout: 10_000 });
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed');
+            await expect(notice).toContainText('The captured tab was closed or stopped');
+            await expect
+                .poll(() => page.evaluate(() => (window as unknown as { __stopStreams: number }).__stopStreams))
+                .toBe(1);
+            expectNoUnexpectedErrors(errors);
+            await page.close();
+            await seedPage.close();
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
+    });
+
+    test('the window says Microphone / system audio stopped when the mic track ends', async () => {
+        const { seedPage, page, frame, errors } = await openViaAction();
+        await recordAcks(page);
+        await frame.locator('canvas').first().waitFor({ state: 'attached' });
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect
+            .poll(async () => (await readAcks(page)).at(-1)?.activeSource, { timeout: 15_000 })
+            .toBe('microphone');
+        // Fake-mic frames flow, so offscreen's audio-started (which hides notices) has arrived
+        await expect
+            .poll(() => page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount), {
+                timeout: 15_000,
+            })
+            .toBeGreaterThan(0);
+
+        // What offscreen sends when the mic track ends (unplugged, input removed)
+        await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+        const notice = page.locator('#no-audio-notice');
+        await expect(notice).toHaveAttribute('data-problem', 'mic-ended', { timeout: 10_000 });
+        await expect(notice).toHaveText(
+            "Microphone / system audio stopped. Check that it's connected, then select it again under Capture source.×",
+        );
+        // The dropdown shows Current tab, so picking Microphone again is a change that restarts it
+        await expect.poll(async () => (await captureSelect(frame))?.value, { timeout: 15_000 }).toBe('tab');
+
+        // Nothing is captured on its own: not the mic (offscreen's local retry) and not a tab (background's
+        // recovery), even when a scene build sends start-stream, which kicks off offscreen's retries
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as { __tabLookups: number; __origQuery?: unknown };
+            g.__tabLookups = 0;
+            g.__origQuery = chrome.tabs.query;
+            const orig = chrome.tabs.query.bind(chrome.tabs);
+            (chrome.tabs as unknown as { query: unknown }).query = (...args: Parameters<typeof orig>) => {
+                g.__tabLookups++;
+                return orig(...args);
+            };
+        });
+        try {
+            const framesAfterEnd = await page.evaluate(
+                () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+            );
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'offscreen',
+                    action: 'start-stream',
+                    streamType: 'singleChannel',
+                }),
+            );
+            await page.waitForTimeout(2000);
+            expect(await sw.evaluate(() => (globalThis as unknown as { __tabLookups: number }).__tabLookups)).toBe(0);
+            const framesNow = await page.evaluate(
+                () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+            );
+            expect(framesNow - framesAfterEnd).toBeLessThanOrEqual(2);
+        } finally {
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __origQuery?: unknown };
+                if (g.__origQuery) (chrome.tabs as unknown as { query: unknown }).query = g.__origQuery;
+            });
+        }
+
+        // Picking Microphone starts it again
+        const acksBefore = (await readAcks(page)).length;
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 15_000 }).toBe(acksBefore + 1);
+        expect((await readAcks(page)).at(-1)).toMatchObject({ success: true, activeSource: 'microphone' });
+        const framesBeforeRestart = await page.evaluate(
+            () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+        );
+        await expect
+            .poll(
+                async () =>
+                    (await page.evaluate(
+                        () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+                    )) - framesBeforeRestart,
+                { timeout: 15_000 },
+            )
+            .toBeGreaterThanOrEqual(10);
+        // Capture starting removes the notice
+        await expect(notice).toHaveCount(0);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
         const { seedPage, page, errors } = await openViaAction();
         await recordAcks(page);
@@ -2495,6 +2829,8 @@ test.describe('capture source live switching', () => {
         const acks = await readAcks(page);
         expect(acks.map((a) => a.nonce)).toEqual(['nonce-B', 'nonce-A']);
         expect(acks[0].success).toBe(false);
+        // The rejection waits for A, so it carries the source that really runs
+        expect(acks[0].activeSource).toBe('microphone');
         expect(acks[1]).toEqual({ nonce: 'nonce-A', success: true, activeSource: 'microphone' });
 
         expectNoUnexpectedErrors(errors);
@@ -2581,6 +2917,44 @@ test.describe('capture source live switching', () => {
         await second.page.close();
         await second.seedPage.close();
         await first.seedPage.close();
+    });
+
+    test('a restart rejected while a Tab→Mic switch is in flight carries Tab when the mic is denied', async () => {
+        const page = await captureContext.newPage();
+        const errors = collectErrors(page);
+        await page.addInitScript(() => {
+            (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = () =>
+                Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+        });
+        await page.goto(`chrome-extension://${captureExtensionId}/animationWindow.html`);
+        await page.frameLocator('#theFrame').locator('.dg.main').first().waitFor({ state: 'attached' });
+        await recordAcks(page);
+
+        await page.evaluate(() => {
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'nonce-A',
+                source: 'microphone',
+            });
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'nonce-B',
+                source: 'tab',
+            });
+        });
+
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        // Background set Microphone early for A; B's rejection used to carry it although A fell back to Tab
+        expect(await readAcks(page)).toEqual([
+            { nonce: 'nonce-B', success: false, activeSource: 'tab' },
+            { nonce: 'nonce-A', success: false, activeSource: 'tab' },
+        ]);
+
+        const denial = /Microphone permission denied/;
+        expectNoUnexpectedErrors(errors, [denial]);
+        await page.close();
     });
 
     test('microphone permission failure emits failure ack and re-enables the dropdown', async () => {
@@ -2989,6 +3363,105 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    test('a restart sent while a click-to-move capture is in flight gets an ack', async () => {
+        const { seedPage, page, errors } = await openViaAction();
+        await recordAcks(page);
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async (o: { targetTabId: number }) => {
+                await new Promise((r) => setTimeout(r, 1500));
+                return `fake-stream-${o.targetTabId}`;
+            };
+        });
+        try {
+            await clickAction(otherTabId);
+            await page.waitForTimeout(300);
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'restart-capture',
+                    nonce: 'nonce-X',
+                    source: 'microphone',
+                }),
+            );
+            await expect
+                .poll(async () => (await readAcks(page)).map((a) => a.nonce), { timeout: 10_000 })
+                .toContain('nonce-X');
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+            expectNoUnexpectedErrors(errors, [/./]);
+            await otherPage.close();
+            await page.close();
+            await seedPage.close();
+        }
+    });
+
+    test('after a track end, a click-to-move capture re-enables offscreen recovery', async () => {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async (o: { targetTabId?: number }) => `fake-stream-${o.targetTabId}`;
+        });
+        try {
+            const { seedPage, page } = await openViaAction();
+            const notice = page.locator('#no-audio-notice');
+            await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed', { timeout: 10_000 });
+            const otherPage = await captureContext.newPage();
+            await otherPage.goto('about:blank');
+            const otherTabId = await tabIdOf(otherPage);
+            await recordStreamMessages(page);
+            await clickAction(otherTabId);
+            // Click-to-move started a capture of the other tab
+            await expect
+                .poll(async () => (await readStreamMessages(page)).filter((m) => m.action === 'initiate-stream').length)
+                .toBeGreaterThan(0);
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __tabLookups: number; __origQuery?: unknown };
+                g.__tabLookups = 0;
+                g.__origQuery = chrome.tabs.query;
+                const orig = chrome.tabs.query.bind(chrome.tabs);
+                (chrome.tabs as unknown as { query: unknown }).query = (...args: Parameters<typeof orig>) => {
+                    g.__tabLookups++;
+                    return orig(...args);
+                };
+            });
+            // What offscreen sends when that capture fails and it asks background for a new one
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'initiate-stream',
+                    streamId: '',
+                    source: 'tab',
+                }),
+            );
+            await page.waitForTimeout(1500);
+            const lookups = await sw.evaluate(() => (globalThis as unknown as { __tabLookups: number }).__tabLookups);
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __origQuery?: unknown };
+                if (g.__origQuery) (chrome.tabs as unknown as { query: unknown }).query = g.__origQuery;
+            });
+            await otherPage.close();
+            await page.close();
+            await seedPage.close();
+            expect(lookups).toBeGreaterThan(0);
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();
@@ -3199,6 +3672,62 @@ test('after a service worker restart, an action click focuses the open visualize
     } finally {
         await ctx.close();
     }
+});
+
+test('offscreen tells background when the captured track ends, but not when it stops the track itself', async () => {
+    const page = await context.newPage();
+    // A real audio track without devices; kept on window so the test can end it
+    await page.addInitScript(() => {
+        (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = async () => {
+            const stream = new AudioContext().createMediaStreamDestination().stream;
+            (window as unknown as { __stream: MediaStream }).__stream = stream;
+            return stream;
+        };
+    });
+    await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+    const sw = await getServiceWorker();
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as { __captureEnded: number };
+        g.__captureEnded = 0;
+        chrome.runtime.onMessage.addListener((m: { target?: string; action?: string }) => {
+            if (m?.target === 'background' && m?.action === 'capture-ended') g.__captureEnded++;
+        });
+    });
+    const endedCount = () => sw.evaluate(() => (globalThis as unknown as { __captureEnded: number }).__captureEnded);
+    const startMic = async () => {
+        await page.evaluate(() => {
+            (window as unknown as { __stream?: MediaStream }).__stream = undefined;
+        });
+        await sw.evaluate(() =>
+            chrome.runtime.sendMessage({
+                target: 'offscreen',
+                action: 'initiate-stream',
+                streamId: '',
+                source: 'microphone',
+            }),
+        );
+        await expect
+            .poll(() => page.evaluate(() => !!(window as unknown as { __stream?: MediaStream }).__stream))
+            .toBe(true);
+        await expect
+            .poll(() => page.evaluate(() => (window as unknown as { captureIsActive?: boolean }).captureIsActive))
+            .toBe(true);
+    };
+
+    // Our own stop (stop-stream) is not an end of the source
+    await startMic();
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'offscreen', action: 'stop-stream' }));
+    await page.waitForTimeout(500);
+    expect(await endedCount()).toBe(0);
+
+    // The source going away (tab closed, mic unplugged) fires 'ended' on the track
+    await startMic();
+    await page.evaluate(() => {
+        const track = (window as unknown as { __stream: MediaStream }).__stream.getAudioTracks()[0];
+        track.dispatchEvent(new Event('ended'));
+    });
+    await expect.poll(endedCount).toBe(1);
+    await page.close();
 });
 
 // Regression coverage for #19: initiateStream() must release MediaStream tracks and close

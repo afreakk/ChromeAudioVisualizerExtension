@@ -1,5 +1,8 @@
 import { SettingsWindowEvent } from '@/src/userInterface/settings/events/SettingsWindowEvent';
 import {
+    AudioProblemEvent,
+    audioProblem,
+    CaptureSourceChangedEvent,
     captureSource,
     GenericEvent,
     InitiateStreamEvent,
@@ -8,6 +11,8 @@ import {
     RestartCaptureAckEvent,
     type RestartCaptureEvent,
 } from '@/src/utils/eventMessage';
+
+type BackgroundMessage = SettingsWindowEvent | GenericEvent | RestartCaptureEvent;
 
 function toCaptureSource(value: unknown): captureSource {
     return value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
@@ -22,14 +27,45 @@ export default defineBackground(() => {
     let priorCaptureSource: captureSource = captureSource.tab;
     let restartInFlight = false;
     let pendingRestartNonce: string | null = null;
+    // Restarts that arrived while another was in flight. Their failure acks wait for its outcome,
+    // so they carry the source that really runs (set early to the restart's target).
+    let rejectedRestartNonces: string[] = [];
     let awaitingMicPrime = false;
     // Set after a service-worker restart adopted an open visualizer without finding a tab capture:
     // the offscreen document may be capturing the microphone. Until a restart ack, offscreen
     // recovery or closing the window tells us the real source, clicks only focus.
     let sourceUnknown = false;
+    // Why the current animation window has no audio. Kept for the window to ask for on load,
+    // because a capture failure at startup happens before the window can receive messages.
+    let currentAudioProblem: audioProblem | null = null;
+    // The captured track ended and capture was stopped on purpose: offscreen's retry requests
+    // (sent on every scene build) must not start a capture the user didn't pick. Cleared when the
+    // user starts one (icon click, dropdown) or the window closes.
+    let stoppedAfterTrackEnded = false;
+
+    function reportAudioProblem(problem: audioProblem): void {
+        currentAudioProblem = problem;
+        try {
+            chrome.runtime.sendMessage(new AudioProblemEvent(problem).toMessage()).catch(() => {
+                // The window may not be listening yet; it asks for currentAudioProblem on load.
+            });
+        } catch (_e) {
+            // Receiving end may not exist
+        }
+    }
+
+    function flushRejectedRestarts(): void {
+        for (const nonce of rejectedRestartNonces) {
+            chrome.runtime
+                .sendMessage(new RestartCaptureAckEvent(nonce, false, activeCaptureSource).toMessage())
+                .catch(() => {});
+        }
+        rejectedRestartNonces = [];
+    }
 
     function sendRestartAck(success: boolean): void {
         if (pendingRestartNonce === null) return;
+        flushRejectedRestarts();
         const ack = new RestartCaptureAckEvent(pendingRestartNonce, success, activeCaptureSource);
         try {
             chrome.runtime.sendMessage(ack.toMessage());
@@ -134,12 +170,14 @@ export default defineBackground(() => {
             // false while the offscreen document still runs a capture (e.g. the microphone).
             stopStream();
             tabId = targetTabId;
+            stoppedAfterTrackEnded = false;
             sendTabStream(streamId);
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: capture failures should be visible in extension logs
             console.warn('Could not capture the clicked tab:', error);
         } finally {
             restartInFlight = false;
+            flushRejectedRestarts();
         }
     }
 
@@ -217,6 +255,9 @@ export default defineBackground(() => {
         // captureSource is session-only and always starts on Tab. The sandbox dropdown
         // drives later switches via restart-capture messages that carry the new source.
         activeCaptureSource = captureSource.tab;
+        currentAudioProblem = null;
+        stoppedAfterTrackEnded = false;
+        let windowOpened = false;
 
         try {
             const existingContexts = await chrome.runtime.getContexts({});
@@ -239,26 +280,47 @@ export default defineBackground(() => {
                 throw new Error('Failed to create animation window');
             }
             animationWindowId = win.id as number;
+            windowOpened = true;
 
             await initiateTabStream(tabId);
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: startup failures should be visible in extension logs
             console.error('Failed to start visualization:', error);
             streaming = false;
+            if (windowOpened) {
+                reportAudioProblem(audioProblem.tabCaptureFailed);
+            }
         }
     }
 
-    chrome.runtime.onMessage.addListener((message: SettingsWindowEvent | GenericEvent | RestartCaptureEvent) => {
+    chrome.runtime.onMessage.addListener((message: BackgroundMessage, _sender, sendResponse) => {
+        // Offscreen tells the animation window that capture started; the problem is over.
+        if (message.action === messageAction.audioStarted) {
+            currentAudioProblem = null;
+            return;
+        }
         // Only handle messages targeted at background
         if (message.target !== messageTarget.background) {
             return;
         }
 
+        // Offscreen: the captured track ended.
+        if (message.action === messageAction.captureEnded) {
+            captureEnded();
+            return;
+        }
+
+        // The animation window asks once on load whether capture already failed.
+        if (message.action === messageAction.getAudioProblem) {
+            sendResponse({ problem: currentAudioProblem });
+            return;
+        }
+
         // Handle offscreen stream-recovery request (hot-reload / retry path).
         if (message.action === messageAction.initiateStream) {
-            if (animationWindowId === null) {
-                // No animation window exists; drop silently. Restart ack flags
-                // are owned by the mic-prime-succeeded path.
+            if (animationWindowId === null || stoppedAfterTrackEnded) {
+                // No animation window exists, or its capture ended and was stopped; drop silently.
+                // Restart ack flags are owned by the mic-prime-succeeded path.
                 return;
             }
             const recoverySource = toCaptureSource((message as InitiateStreamEvent).source);
@@ -316,17 +378,14 @@ export default defineBackground(() => {
             const restartMessage = message as RestartCaptureEvent;
             const nonce = restartMessage.nonce;
             if (restartInFlight) {
-                // Already processing a restart; reject this one so the UI re-enables.
-                try {
-                    const rejectAck = new RestartCaptureAckEvent(nonce, false, activeCaptureSource);
-                    chrome.runtime.sendMessage(rejectAck.toMessage());
-                } catch (_e) {
-                    // Receiving end may not exist
-                }
+                // Already processing a restart; reject this one once that one is done (sendRestartAck),
+                // so the UI re-enables on the source that really runs.
+                rejectedRestartNonces.push(nonce);
                 return;
             }
             restartInFlight = true;
             pendingRestartNonce = nonce;
+            stoppedAfterTrackEnded = false;
             priorCaptureSource = activeCaptureSource;
             (async () => {
                 try {
@@ -384,6 +443,28 @@ export default defineBackground(() => {
             return;
         }
     });
+    // The capture is dead (captured tab closed or crashed, mic unplugged): stop it so a later
+    // icon click can start a new one, and tell the window.
+    function captureEnded(): void {
+        if (!streaming || restartInFlight || animationWindowId === null) return;
+        const problem = activeCaptureSource === captureSource.tab ? audioProblem.tabClosed : audioProblem.micEnded;
+        stopStream();
+        stoppedAfterTrackEnded = true;
+        if (activeCaptureSource === captureSource.microphone) {
+            // Re-picking the selected dropdown option fires no change, so the UIs show Current tab
+            // with nothing captured; picking Microphone again restarts it.
+            activeCaptureSource = captureSource.tab;
+            try {
+                chrome.runtime
+                    .sendMessage(new CaptureSourceChangedEvent(captureSource.tab).toMessage())
+                    .catch(() => {});
+            } catch (_e) {
+                // Receiving end may not exist
+            }
+        }
+        reportAudioProblem(problem);
+    }
+
     // Listen for windows being closed and handle both settings and animation windows
     chrome.windows.onRemoved.addListener((windowId) => {
         if (windowId === settingsWindowId) {
@@ -401,6 +482,8 @@ export default defineBackground(() => {
             animationWindowId = null;
             tabId = null;
             sourceUnknown = false;
+            currentAudioProblem = null;
+            stoppedAfterTrackEnded = false;
             if (settingsWindowId) {
                 chrome.windows.remove(settingsWindowId);
             }

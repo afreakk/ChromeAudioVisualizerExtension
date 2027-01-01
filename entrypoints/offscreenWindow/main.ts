@@ -1,5 +1,7 @@
 import {
     AudioDataEvent,
+    AudioProblemEvent,
+    audioProblem,
     ButterChurnAudioDataDto,
     captureSource,
     GenericEvent,
@@ -66,6 +68,27 @@ let streamRetryCount = 0;
 let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let recoveryState: 'idle' | 'pending' = 'idle';
 
+/** Tell the animation window about capture state (it shows or hides the no-audio notice). */
+function notifyAnimation(event: GenericEvent): void {
+    try {
+        chrome.runtime.sendMessage(event.toMessage()).catch(() => {
+            // Receiving end may not exist if the animation window is closed
+        });
+    } catch (_e) {
+        // Extension context may be invalidated
+    }
+}
+
+function notifyBackgroundCaptureEnded(): void {
+    try {
+        chrome.runtime
+            .sendMessage(new GenericEvent(messageTarget.background, messageAction.captureEnded).toMessage())
+            .catch(() => {});
+    } catch (_e) {
+        // Extension context may be invalidated
+    }
+}
+
 function scheduleRecovery(): void {
     if (recoveryState === 'pending') {
         return;
@@ -78,6 +101,7 @@ function scheduleRecovery(): void {
         recoveryState = 'idle';
         // biome-ignore lint/suspicious/noConsole: permanent capture loss must be visible in the offscreen console
         console.error(`Stream recovery failed after ${MAX_STREAM_RETRIES} attempts, giving up`);
+        notifyAnimation(new AudioProblemEvent(audioProblem.recoveryFailed));
         return;
     }
 
@@ -213,6 +237,17 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
         // keep playing to the speakers.
         const oldStream = stream;
         const oldContext = audioContext;
+
+        // A track ends when its source goes away (captured tab closed or crashed, mic unplugged),
+        // not on our own track.stop(). Background then stops the capture and tells the window.
+        const capturedStream = nextStream;
+        for (const track of capturedStream.getAudioTracks()) {
+            track.addEventListener('ended', () => {
+                if (stream !== capturedStream) return;
+                notifyBackgroundCaptureEnded();
+            });
+        }
+
         stream = nextStream;
         audioContext = nextAudioContext;
         analyserNormal = nextAnalyserNormal;
@@ -252,6 +287,7 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
         scheduleRecovery();
         throw error; // Re-throw so caller knows it failed
     }
+    notifyAnimation(new GenericEvent(messageTarget.animation, messageAction.audioStarted));
 }
 
 async function startStream() {
