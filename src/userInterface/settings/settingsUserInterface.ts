@@ -4,6 +4,7 @@ import { isSceneUnusable, unusableScenesList } from '@/src/scene/sceneHealth';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
+import { type ButterchurnSetting, getRandomPreset } from '@/src/scene/scenes/butterchurn/setting';
 import { AUTO_HIDE_CONTROLS_KEY, autoHideControlsEnabled } from '@/src/userInterface/idleHide';
 import {
     captureSource,
@@ -328,7 +329,7 @@ export class SettingsUserInterface {
 
         this.setScene(selection.selectedSceneName, running);
     }
-    private toggleFullScreen() {
+    public toggleFullScreen() {
         const fullScreenEventMessage = new GenericEvent(messageTarget.animation, messageAction.toggleFullScreen);
         if (!this.isExternalUI) {
             const fullScreenEvent = new CustomEvent(messageAction.toggleFullScreen, {
@@ -339,6 +340,24 @@ export class SettingsUserInterface {
             chrome.runtime.sendMessage(fullScreenEventMessage.toMessage());
         }
     }
+    /** ← / → keys: the previous / next entry of the scene dropdown, picked through the dropdown so
+     *  selectedScene persists as with a user's pick. */
+    public stepScene(delta: number): void {
+        if (!this.gui || !this.sceneSelectorController) return;
+        const keys = Object.values(this.buildSceneOptions());
+        const index = keys.indexOf(this.currentSceneKey);
+        this.sceneSelectorController.setValue(keys[(index + delta + keys.length) % keys.length]);
+    }
+
+    /** N key: another random preset, when Butterchurn runs. The preset dropdown follows (listen()). */
+    public nextButterchurnPreset(): void {
+        if (!this.gui || this.currentBaseScene !== sceneNames.Butterchurn) return;
+        const settings = this.currentSettings as ButterchurnSetting;
+        // Never the current preset; from the favourites when Only Favourites is on (#55)
+        settings.preset = getRandomPreset(settings.preset);
+        setSceneSettings(settings, sceneNames.Butterchurn, this.isExternalUI);
+    }
+
     private buildSceneOptions(): Record<string, string> {
         const options: Record<string, string> = {};
         for (const scene in sceneNames) {

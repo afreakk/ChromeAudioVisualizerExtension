@@ -155,6 +155,55 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
     }
 });
 
+// Keyboard shortcuts (dat.gui's own H hides the panel). Not while typing in a panel field, not with
+// modifier keys (Ctrl+Q is the extension's own shortcut), not on key repeat (scene builds are heavy).
+// event.code, so they work on any keyboard layout.
+// A focused dropdown (it stays focused after a pick) keeps its own navigation keys. F and N still work
+// there, and their preventDefault() stops its type-ahead from jumping to a scene or preset.
+const SELECT_KEYS = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Space',
+    'Enter',
+    'NumpadEnter',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+]);
+window.addEventListener('keydown', (event) => {
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== 'checkbox')) {
+        return;
+    }
+    if (target instanceof HTMLSelectElement && SELECT_KEYS.has(event.code)) return;
+    switch (event.code) {
+        case 'KeyF':
+            settingsUserInterface.toggleFullScreen();
+            break;
+        case 'ArrowRight':
+            settingsUserInterface.stepScene(1);
+            break;
+        case 'ArrowLeft':
+            settingsUserInterface.stepScene(-1);
+            break;
+        case 'KeyN':
+            settingsUserInterface.nextButterchurnPreset();
+            break;
+        default:
+            return;
+    }
+    event.preventDefault();
+});
+// Double-click on the visuals (not on the settings panel) toggles fullscreen
+window.addEventListener('dblclick', (event) => {
+    if (event.target instanceof Element && event.target.closest('.dg')) return;
+    settingsUserInterface.toggleFullScreen();
+});
+
 // Custom event listeners (for events dispatched via CustomEvent, not postMessage)
 window.addEventListener(messageAction.toggleFullScreen, (_event) => {
     if (!window.sandboxEventMessageHolder?.source) return;
