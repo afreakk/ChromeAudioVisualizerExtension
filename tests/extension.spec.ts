@@ -996,22 +996,27 @@ test('the Show FPS checkbox shows and hides the FPS overlay, and the choice pers
     await page.close();
 });
 
-test('audio data flows through chrome.runtime relay to sandbox', async () => {
-    // The real relay in animationWindow/main.js: chrome.runtime.onMessage → iframe.postMessage.
-    // Messages come from the service worker, as the offscreen document sends them.
+test('audio flows through the BroadcastChannel relay to the sandbox; control messages through chrome.runtime', async () => {
+    // The real relays in animationWindow/main.js: audio on the 'cave-audio' BroadcastChannel (Uint8Arrays,
+    // converted to number[]) → iframe.postMessage; control messages chrome.runtime.onMessage →
+    // iframe.postMessage. Both come from the service worker here, as the offscreen document sends them.
     const { page, frame, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
 
-    async function sendFramesViaRuntime(frames: AudioData[]) {
+    async function sendFramesViaChannel(frames: AudioData[]) {
         await sw.evaluate(async (batch: AudioData[]) => {
-            for (const audioData of batch) {
-                await chrome.runtime.sendMessage({
+            const channel = new BroadcastChannel('cave-audio');
+            for (const frame of batch) {
+                const audioData: Record<string, unknown> = {};
+                for (const [key, value] of Object.entries(frame)) audioData[key] = Uint8Array.from(value as number[]);
+                channel.postMessage({
                     target: 'animation',
                     action: 'update-audio-data',
                     audioData: { ...audioData, timestamp: Date.now() },
                 });
                 await new Promise((resolve) => setTimeout(resolve, 16));
             }
+            channel.close();
         }, frames);
     }
 
@@ -1029,12 +1034,12 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
     );
     await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
 
-    await sendFramesViaRuntime(Array.from({ length: 30 }, () => audioFrame('normal', silenceSignal('normal'))));
+    await sendFramesViaChannel(Array.from({ length: 30 }, () => audioFrame('normal', silenceSignal('normal'))));
     const afterSilence = await readCanvas(frame);
-    await sendFramesViaRuntime(Array.from({ length: 30 }, (_, f) => audioFrame('normal', loudSignal(f))));
+    await sendFramesViaChannel(Array.from({ length: 30 }, (_, f) => audioFrame('normal', loudSignal(f))));
     const afterLoud = await readCanvas(frame);
 
-    // The scene received audio through the relay: it draws more with loud audio than silence
+    // The scene received audio through the channel relay: it draws more with loud audio than silence
     expect(afterLoud.nonBlack).toBeGreaterThan(afterSilence.nonBlack);
 
     // Reverse relay: sandbox → window.postMessage → animationWindow/main.js → chrome.runtime.

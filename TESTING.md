@@ -50,7 +50,7 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 | scene settings from the external settings window reach the running scene | full settings sent over `chrome.runtime` from the service worker (the pop-out window's message route, not its UI code) do not reach the scene (`intensity: 0` must go black) |
 | pop-out settings round trip | clicking Open settings in Window does not open the pop-out or remove the embedded UI, a scene picked in the pop-out does not reach the animation window, or closing the pop-out does not bring back exactly one embedded UI showing that scene and the Tab source |
 | the Show FPS checkbox | the checkbox does not show or hide the FPS overlay, or the choice is not restored when the window reopens |
-| audio data flows through chrome.runtime relay to sandbox | the animationWindow relay drops audio, or the reverse relay drops `start-stream` |
+| audio flows through the BroadcastChannel relay to the sandbox | the animationWindow channel relay drops audio, the runtime relay drops `set-scene`, or the reverse relay drops `start-stream` |
 | butterchurn stereo audio path / survives mono audio | Butterchurn does not draw, logs errors, or dies on normal-format DTOs (issue #15) |
 | a scene that throws in render() does not kill the render loop | the loop stops, or the error is logged more than once per 5 s |
 | FPS tests (4) | reported FPS differs from the measured rAF rate (also under load), reports stop after scene switches, or do not resume when a message re-sets the reply source |
