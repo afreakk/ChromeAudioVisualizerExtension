@@ -2353,6 +2353,8 @@ test.describe('capture source live switching', () => {
     });
 
     test.afterEach(async () => {
+        // The worker may have been restarted by an earlier test, which destroys its context
+        await restoreTabCapture().catch(() => {});
         await closeExtraPages(captureContext);
     });
 
@@ -2627,6 +2629,345 @@ test.describe('capture source live switching', () => {
         await page.close();
     });
 
+    // ---- A second action click (toolbar icon or Ctrl+Q) while the visualizer is open ----
+
+    type StreamMessage = { action: string; streamId?: string; source?: string };
+
+    /** The tab id of `page`, which is brought to the front of the (single) normal window. */
+    async function tabIdOf(page: Page): Promise<number> {
+        await page.bringToFront();
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(async () => {
+            const [tab] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+            if (tab?.id === undefined) throw new Error('no active tab in the normal window');
+            return tab.id;
+        });
+    }
+
+    /** Dispatch the action click for tab `id` `times` times without waiting in between, as a toolbar
+     *  click or Ctrl+Q on that tab does. `audible` overrides the tab's audible flag: test pages play
+     *  no sound (and CI has no audio device), so a tab "playing music" is simulated this way. */
+    async function clickAction(id: number, { times = 1, audible }: { times?: number; audible?: boolean } = {}) {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(
+            async ({ id, times, audible }) => {
+                const tab = await chrome.tabs.get(id);
+                if (audible !== undefined) tab.audible = audible;
+                const clicked = chrome.action.onClicked as unknown as { dispatch: (t: chrome.tabs.Tab) => unknown };
+                for (let i = 0; i < times; i++) clicked.dispatch(tab);
+            },
+            { id, times, audible },
+        );
+    }
+
+    async function popupWindows(): Promise<{ id: number; focused: boolean }[]> {
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(async () =>
+            (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({
+                id: w.id as number,
+                focused: w.focused,
+            })),
+        );
+    }
+
+    async function focusNormalWindow() {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(async () => {
+            const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            await chrome.windows.update(normal.id as number, { focused: true });
+        });
+    }
+
+    /** The real getMediaStreamId always rejects here (the dispatched click has no activeTab grant).
+     *  Replace it in the service worker with one that returns `fake-stream-<tabId>`, except for
+     *  `realTabIds`, which still get the real call. Every requested tab id is recorded. */
+    async function stubTabCapture(realTabIds: number[] = []) {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate((real) => {
+            type Opts = chrome.tabCapture.GetMediaStreamOptions;
+            const g = globalThis as unknown as {
+                __realGetMediaStreamId?: (o: Opts) => Promise<string>;
+                __streamIdRequests: number[];
+            };
+            const tabCapture = chrome.tabCapture as unknown as { getMediaStreamId: (o: Opts) => Promise<string> };
+            g.__realGetMediaStreamId ??= tabCapture.getMediaStreamId;
+            const realCall = g.__realGetMediaStreamId;
+            g.__streamIdRequests = [];
+            tabCapture.getMediaStreamId = async (opts: Opts) => {
+                g.__streamIdRequests.push(opts.targetTabId as number);
+                if (real.includes(opts.targetTabId as number)) return realCall.call(chrome.tabCapture, opts);
+                return `fake-stream-${opts.targetTabId}`;
+            };
+        }, realTabIds);
+    }
+
+    async function restoreTabCapture() {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as { __realGetMediaStreamId?: unknown };
+            if (g.__realGetMediaStreamId) {
+                (chrome.tabCapture as unknown as { getMediaStreamId: unknown }).getMediaStreamId =
+                    g.__realGetMediaStreamId;
+            }
+        });
+    }
+
+    async function streamIdRequests(): Promise<number[]> {
+        const sw = await getServiceWorker(captureContext);
+        return sw.evaluate(() => (globalThis as unknown as { __streamIdRequests?: number[] }).__streamIdRequests ?? []);
+    }
+
+    /** Record the stream messages background sends the offscreen document (the animation window
+     *  hears every runtime message). Calling it again starts a fresh record. */
+    async function recordStreamMessages(page: Page) {
+        await page.evaluate(() => {
+            const w = window as unknown as { __streamMessages: StreamMessage[]; __recordingStreams?: boolean };
+            w.__streamMessages = [];
+            if (w.__recordingStreams) return;
+            w.__recordingStreams = true;
+            chrome.runtime.onMessage.addListener((m: StreamMessage & { target?: string }) => {
+                if (m?.target === 'offscreen' && (m.action === 'initiate-stream' || m.action === 'stop-stream')) {
+                    w.__streamMessages.push({ action: m.action, streamId: m.streamId, source: m.source });
+                }
+            });
+        });
+    }
+
+    const readStreamMessages = (page: Page) =>
+        page.evaluate(() => (window as unknown as { __streamMessages: StreamMessage[] }).__streamMessages);
+
+    test('a second action click while the visualizer is open focuses it instead of opening another window', async () => {
+        // The first capture fails here (no activeTab grant), as it does for a click on a chrome:// page
+        const { seedPage, page, errors } = await openViaAction();
+        const seedTabId = await tabIdOf(seedPage);
+        await focusNormalWindow();
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([false]);
+
+        await clickAction(seedTabId);
+
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        // A second window would come up within this time; none may
+        await page.waitForTimeout(1500);
+        expect(await popupWindows()).toHaveLength(1);
+        expect(captureContext.pages().filter((p) => p.url().includes('/animationWindow.html'))).toHaveLength(1);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('a double action click opens one visualizer window', async () => {
+        const seedPage = await captureContext.newPage();
+        await seedPage.goto('about:blank');
+        const seedTabId = await tabIdOf(seedPage);
+        // As on any click after the first window of a session: the offscreen document already exists
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(async () => {
+            const contexts = await chrome.runtime.getContexts({
+                contextTypes: ['OFFSCREEN_DOCUMENT' as chrome.runtime.ContextType],
+            });
+            if (contexts.length === 0) {
+                await chrome.offscreen.createDocument({
+                    url: 'offscreenWindow.html',
+                    reasons: ['USER_MEDIA' as chrome.offscreen.Reason],
+                    justification: 'test',
+                });
+            }
+        });
+        const animationPagePromise = captureContext.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/animationWindow.html'),
+            timeout: 10_000,
+        });
+
+        await clickAction(seedTabId, { times: 2 });
+
+        const page = await animationPagePromise;
+        await page.waitForTimeout(2000);
+        expect(await popupWindows()).toHaveLength(1);
+    });
+
+    test('when the first capture failed, an action click on another tab captures it in the open window', async () => {
+        const { page, errors } = await openViaAction();
+        await recordStreamMessages(page);
+        await stubTabCapture();
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+
+        await clickAction(otherTabId);
+
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${otherTabId}`, source: 'tab' },
+            ]);
+        expect(await streamIdRequests()).toEqual([otherTabId]);
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('an action click on another tab moves capture there, even if it plays no sound; a click on the captured tab only focuses', async () => {
+        await stubTabCapture();
+        const { seedPage, page, errors } = await openViaAction();
+        await recordStreamMessages(page);
+        const seedTabId = await tabIdOf(seedPage);
+        const silentPage = await captureContext.newPage();
+        await silentPage.goto('about:blank');
+        const silentTabId = await tabIdOf(silentPage);
+        await stubTabCapture();
+        await focusNormalWindow();
+
+        // Capturing the seed tab: a click on a silent tab moves the capture there
+        await clickAction(silentTabId, { audible: false });
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${silentTabId}`, source: 'tab' },
+            ]);
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        expect(await streamIdRequests()).toEqual([silentTabId]);
+
+        // A click on the tab already captured asks for no new stream
+        await recordStreamMessages(page);
+        await focusNormalWindow();
+        await clickAction(silentTabId, { audible: false });
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([silentTabId]);
+        expect(await readStreamMessages(page)).toEqual([]);
+
+        // A tab playing sound is moved to the same way
+        await clickAction(seedTabId, { audible: true });
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${seedTabId}`, source: 'tab' },
+            ]);
+        expect(await popupWindows()).toHaveLength(1);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('an action click on a page that cannot be captured keeps the running capture and leaves nothing stuck', async () => {
+        await stubTabCapture();
+        const { seedPage, page, errors } = await openViaAction();
+        await recordAcks(page);
+        await recordStreamMessages(page);
+        const seedTabId = await tabIdOf(seedPage);
+
+        // A chrome:// tab gets the real getMediaStreamId, which rejects: nothing may be stopped
+        const chromePage = await captureContext.newPage();
+        await chromePage.goto('chrome://version');
+        const chromeTabId = await tabIdOf(chromePage);
+        await stubTabCapture([chromeTabId]);
+        await focusNormalWindow();
+        await clickAction(chromeTabId);
+        await expect.poll(() => streamIdRequests()).toEqual([chromeTabId]);
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        await page.waitForTimeout(1000);
+        expect(await readStreamMessages(page)).toEqual([]);
+
+        // Background still knows the seed tab is captured (tabId and `streaming` kept): clicking it
+        // asks for no new stream
+        await clickAction(seedTabId);
+        await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([chromeTabId]);
+        expect(await readStreamMessages(page)).toEqual([]);
+
+        // restartInFlight was released: a dropdown restart is accepted and re-captures the seed tab
+        await page.evaluate(() =>
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'after',
+                source: 'tab',
+            }),
+        );
+        await expect.poll(() => readAcks(page)).toEqual([{ nonce: 'after', success: true, activeSource: 'tab' }]);
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${seedTabId}`, source: 'tab' },
+            ]);
+
+        // And a later click on a capturable tab still moves the capture
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+        await recordStreamMessages(page);
+        await clickAction(otherTabId);
+        await expect
+            .poll(() => readStreamMessages(page))
+            .toEqual([
+                { action: 'stop-stream' },
+                { action: 'initiate-stream', streamId: `fake-stream-${otherTabId}`, source: 'tab' },
+            ]);
+        expect(await popupWindows()).toHaveLength(1);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('in microphone mode an action click on another tab only focuses the window', async () => {
+        const { page, errors } = await openViaAction();
+        await recordAcks(page);
+        await page.evaluate(() =>
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'to-mic',
+                source: 'microphone',
+            }),
+        );
+        await expect
+            .poll(() => readAcks(page))
+            .toEqual([{ nonce: 'to-mic', success: true, activeSource: 'microphone' }]);
+        await stubTabCapture();
+        await recordStreamMessages(page);
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+        await focusNormalWindow();
+
+        await clickAction(otherTabId, { audible: true });
+
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([]);
+        expect(await readStreamMessages(page)).toEqual([]);
+        expectNoUnexpectedErrors(errors);
+    });
+
+    test('an action click while a capture-source restart is in flight does not switch capture', async () => {
+        await stubTabCapture();
+        const { page, errors } = await openViaAction();
+        await recordAcks(page);
+        // Keep a Tab→Mic restart in flight: the mic permission prime never answers
+        await page.evaluate(() => {
+            (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = () => new Promise(() => {});
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'pending',
+                source: 'microphone',
+            });
+        });
+        // Let the restart's own stop-stream go by before recording
+        await page.waitForTimeout(500);
+        await recordStreamMessages(page);
+        await stubTabCapture();
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+
+        await clickAction(otherTabId, { audible: true });
+
+        await expect.poll(async () => (await popupWindows()).map((w) => w.focused)).toEqual([true]);
+        await page.waitForTimeout(1000);
+        expect(await streamIdRequests()).toEqual([]);
+        expect(await readStreamMessages(page)).toEqual([]);
+        expect(await readAcks(page)).toEqual([]);
+        expectNoUnexpectedErrors(errors);
+    });
+
     // In this describe because it needs the offscreen document, which only the extension action creates
     test('Toggle Fullscreen goes through the offscreen document and toggles the animation window', async () => {
         // sandbox → animation window relay → chrome.runtime → offscreen document → chrome.runtime →
@@ -2699,6 +3040,165 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
         await probe.close();
     });
+});
+
+// The service worker keeps its state in memory. If Chrome stops it (idle for 30 s, e.g. a failed
+// capture in a minimized window), the visualizer window stays open; a click must still find it.
+test('after a service worker restart, an action click focuses the open visualizer instead of opening another, and closing it still cleans up', async () => {
+    // Own browser: Playwright cannot evaluate in a restarted worker, which would break later tests
+    const ctx = await chromium.launchPersistentContext('', {
+        headless: false,
+        args: [
+            `--disable-extensions-except=${EXTENSION_PATH}`,
+            `--load-extension=${EXTENSION_PATH}`,
+            '--no-first-run',
+            '--disable-default-apps',
+            '--use-fake-device-for-media-stream',
+            '--use-fake-ui-for-media-stream',
+        ],
+    });
+    try {
+        await ctx.addInitScript(startOnScene, LIGHT_SCENE);
+        const sw = await getServiceWorker(ctx);
+        const id = sw.url().split('/')[2];
+        const seedPage = await ctx.newPage();
+        await seedPage.goto('about:blank');
+        await seedPage.bringToFront();
+
+        const clickActiveTab = `(async () => {
+            const [tab] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+            chrome.action.onClicked.dispatch(tab);
+        })()`;
+        const animationPage = ctx.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/animationWindow.html'),
+            timeout: 10_000,
+        });
+        await sw.evaluate(clickActiveTab);
+        const visualizer = await animationPage;
+        await visualizer.frameLocator('#theFrame').locator('.dg.main').first().waitFor({ state: 'attached' });
+        const visualizerWindowId = await visualizer.evaluate(async () => (await chrome.windows.getCurrent()).id);
+        // Open the settings pop-out too
+        const settingsPage = ctx.waitForEvent('page', { predicate: (p) => p.url().includes('/settingsWindow.html') });
+        await visualizer.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }),
+        );
+        await settingsPage;
+        // Switch to the microphone: a running mic capture leaves no trace the new worker can find
+        await visualizer.evaluate(
+            () =>
+                new Promise<void>((resolve, reject) => {
+                    chrome.runtime.onMessage.addListener(
+                        (m: { action?: string; nonce?: string; success?: boolean; activeSource?: string }) => {
+                            if (m?.action !== 'restart-capture-ack' || m.nonce !== 'to-mic') return;
+                            if (m.success && m.activeSource === 'microphone') resolve();
+                            else reject(new Error(`mic switch failed: ${JSON.stringify(m)}`));
+                        },
+                    );
+                    chrome.runtime.sendMessage({
+                        target: 'background',
+                        action: 'restart-capture',
+                        nonce: 'to-mic',
+                        source: 'microphone',
+                    });
+                }),
+        );
+        // Let the offscreen mic capture settle first: a retry it sends after the restart would tell the
+        // new worker the source
+        await visualizer.waitForTimeout(3000);
+
+        // Stop the worker, then wake it with a message from an extension page
+        const cdp = await ctx.newCDPSession(seedPage);
+        await cdp.send('ServiceWorker.enable');
+        await cdp.send('ServiceWorker.stopAllWorkers');
+        const options = await ctx.newPage();
+        await options.goto(`chrome-extension://${id}/options.html`);
+        await options.evaluate(() => {
+            // Also record stop-stream messages from the new worker
+            const w = window as unknown as { __stops: number };
+            w.__stops = 0;
+            chrome.runtime.onMessage.addListener((m: { target?: string; action?: string }) => {
+                if (m?.target === 'offscreen' && m.action === 'stop-stream') w.__stops++;
+            });
+            return chrome.runtime.sendMessage({ target: 'wake-up' }).catch(() => {});
+        });
+        await seedPage.bringToFront();
+
+        // Evaluate in the new worker through the browser's CDP target messaging
+        const browserCdp = await (ctx.browser() as NonNullable<ReturnType<typeof ctx.browser>>).newBrowserCDPSession();
+        const evalInWorker = async (expression: string) => {
+            const { targetInfos } = await browserCdp.send('Target.getTargets');
+            const target = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(id));
+            if (!target) throw new Error('service worker target not found');
+            const { sessionId } = await browserCdp.send('Target.attachToTarget', {
+                targetId: target.targetId,
+                flatten: false,
+            });
+            const reply = new Promise<string>((resolve) => {
+                browserCdp.on('Target.receivedMessageFromTarget', (e) => {
+                    // Only the reply: Chrome 159 also sends events (Inspector.workerScriptLoaded) on attach
+                    if (e.sessionId === sessionId && JSON.parse(e.message).id === 1) resolve(e.message);
+                });
+            });
+            await browserCdp.send('Target.sendMessageToTarget', {
+                sessionId,
+                message: JSON.stringify({
+                    id: 1,
+                    method: 'Runtime.evaluate',
+                    params: { expression, awaitPromise: true, returnByValue: true },
+                }),
+            });
+            const message = JSON.parse(await reply);
+            if (message.error || message.result?.exceptionDetails) throw new Error(JSON.stringify(message));
+            return message.result?.result?.value;
+        };
+        const popups = async () =>
+            JSON.parse(
+                await evalInWorker(`(async () => JSON.stringify(
+                    (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({ id: w.id, focused: w.focused }))))()`),
+            ) as { id: number; focused: boolean }[];
+        const visualizerFocused = async () => (await popups()).find((w) => w.id === visualizerWindowId)?.focused;
+        // The new worker has lost animationWindowId; record any capture attempt it makes
+        await evalInWorker(`(async () => {
+            globalThis.__streamIdRequests = [];
+            chrome.tabCapture.getMediaStreamId = async (o) => {
+                globalThis.__streamIdRequests.push(o.targetTabId);
+                return 'fake-stream';
+            };
+            const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            await chrome.windows.update(normal.id, { focused: true });
+        })()`);
+        await expect.poll(visualizerFocused).toBe(false);
+
+        await evalInWorker(clickActiveTab);
+
+        await expect.poll(visualizerFocused).toBe(true);
+        await seedPage.waitForTimeout(1500);
+        expect(await popups()).toHaveLength(2); // visualizer + settings, no new window
+        // No tab capture is found (it is the microphone), so this click must not start one
+        expect(await evalInWorker('JSON.stringify(globalThis.__streamIdRequests)')).toBe('[]');
+
+        // Nor may a later click: the window is adopted now, but the source is still unknown. It
+        // would stop the microphone and capture the tab while the dropdown still says Microphone
+        await evalInWorker(`(async () => {
+            const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            await chrome.windows.update(normal.id, { focused: true });
+        })()`);
+        await expect.poll(visualizerFocused).toBe(false);
+        await evalInWorker(clickActiveTab);
+        await expect.poll(visualizerFocused).toBe(true);
+        await seedPage.waitForTimeout(1500);
+        expect(await evalInWorker('JSON.stringify(globalThis.__streamIdRequests)')).toBe('[]');
+        expect(await options.evaluate(() => (window as unknown as { __stops: number }).__stops)).toBe(0);
+
+        // Closing the adopted visualizer closes the adopted pop-out and stops the capture
+        await evalInWorker(`chrome.windows.remove(${visualizerWindowId})`);
+        await expect.poll(async () => (await popups()).length).toBe(0);
+        await expect
+            .poll(() => options.evaluate(() => (window as unknown as { __stops: number }).__stops))
+            .toBeGreaterThan(0);
+    } finally {
+        await ctx.close();
+    }
 });
 
 // Regression coverage for #19: initiateStream() must release MediaStream tracks and close
