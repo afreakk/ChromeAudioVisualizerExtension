@@ -252,6 +252,8 @@ async function watchBackgroundErrors(
         const where = sessions.get(sessionId) ?? 'background target';
         if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
             record(where, `console.error: ${(msg.params.args as RemoteObject[]).map(formatRemoteObject).join(' ')}`);
+        } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
+            record(where, `log(${msg.params.entry.source}): ${msg.params.entry.text}`);
         } else if (msg.method === 'Runtime.exceptionThrown') {
             const details = msg.params.exceptionDetails;
             record(where, `${details.text} ${details.exception ? formatRemoteObject(details.exception) : ''}`.trim());
@@ -275,6 +277,7 @@ async function watchBackgroundErrors(
         sessions.set(sessionId, info.url.split('/').pop() ?? info.url);
         // Runtime.enable also reports console messages logged before the attach
         await sendTo(sessionId, 'Runtime.enable');
+        await sendTo(sessionId, 'Log.enable');
     };
     const onTarget = ({ targetInfo }: { targetInfo: { targetId: string; type: string; url: string } }) => {
         attach(targetInfo).catch(() => {
@@ -954,6 +957,8 @@ test('pop-out settings round trip: the settings window drives the scene, closing
     expect(afterClose.canvases).toBe(1);
     expect(afterClose.nonBlack).toBeGreaterThan(0);
     expect(afterClose.contextLost).toBe(false);
+    // Still exactly one embedded UI after the frames above: catches a delayed duplicate rebuild
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
 
     expectNoUnexpectedErrors(errors);
     expectNoUnexpectedErrors(popupErrors);
