@@ -3201,6 +3201,8 @@ test.describe('capture source live switching', () => {
     let captureContext: BrowserContext;
     let captureExtensionId: string;
     let captureWatcher: BackgroundWatcher | undefined;
+    // Set by openFakeStreamsInOffscreen: the offscreen document outlives the test
+    let restoreOffscreenCapture: (() => Promise<unknown>) | undefined;
 
     test.beforeAll(async () => {
         captureContext = await chromium.launchPersistentContext('', {
@@ -3235,6 +3237,8 @@ test.describe('capture source live switching', () => {
     test.afterEach(async () => {
         // The worker may have been restarted by an earlier test, which destroys its context
         await restoreTabCapture().catch(() => {});
+        await restoreOffscreenCapture?.();
+        restoreOffscreenCapture = undefined;
         await closeExtraPages(captureContext);
     });
 
@@ -3733,6 +3737,19 @@ test.describe('capture source live switching', () => {
             });
     }
 
+    /** Let the offscreen document open the fake stream ids, as it opens real ones, and wait until
+     *  it captures. Otherwise each failed start makes offscreen ask background to recover, which
+     *  captures the picked tab again in the middle of the test. Undone in afterEach. */
+    async function openFakeStreamsInOffscreen(page: Page) {
+        const offscreen = await offscreenEvaluator(page);
+        await offscreen(`(() => {
+            window.__realGetUserMedia ??= navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = () => window.__realGetUserMedia({ audio: true });
+        })()`);
+        restoreOffscreenCapture = () => offscreen('navigator.mediaDevices.getUserMedia = window.__realGetUserMedia');
+        await expect.poll(() => offscreen('window.captureIsActive')).toBe(true);
+    }
+
     // Microphone is opt-in per window. A new window must not reopen the mic the previous window
     // used, even when its tab capture fails (chrome:// pages, New Tab, Web Store).
     test('a new window does not inherit Microphone from the previous window', async () => {
@@ -4046,6 +4063,7 @@ test.describe('capture source live switching', () => {
     test('an action click on another tab moves capture there, even if it plays no sound; a click on the captured tab only focuses', async () => {
         await stubTabCapture();
         const { seedPage, page, errors } = await openViaAction();
+        await openFakeStreamsInOffscreen(seedPage);
         await recordStreamMessages(page);
         const seedTabId = await tabIdOf(seedPage);
         const silentPage = await captureContext.newPage();
@@ -4089,6 +4107,7 @@ test.describe('capture source live switching', () => {
     test('an action click on a page that cannot be captured keeps the running capture and leaves nothing stuck', async () => {
         await stubTabCapture();
         const { seedPage, page, errors } = await openViaAction();
+        await openFakeStreamsInOffscreen(seedPage);
         await recordAcks(page);
         await recordStreamMessages(page);
         const seedTabId = await tabIdOf(seedPage);
