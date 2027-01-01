@@ -1235,7 +1235,8 @@ test('a new capture checks for sound again: capture moved to a silent tab gets t
             }),
         beforeStart - 50,
     );
-    await sendFrameViaRuntime(sw, silence, 5500);
+    // The 5 s count starts at the first frame captured after the window got audio-started: 2 s margin
+    await sendFrameViaRuntime(sw, silence, 7000);
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
     await expect(notice).toHaveText(
         'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
