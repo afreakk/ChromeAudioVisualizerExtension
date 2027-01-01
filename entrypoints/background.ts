@@ -14,6 +14,15 @@ import {
 
 type BackgroundMessage = SettingsWindowEvent | GenericEvent | RestartCaptureEvent;
 
+/** What a restarted service worker needs to know; the offscreen document keeps it (saveState). */
+type CaptureState = {
+    animationWindowId: number | null;
+    tabId: number | null;
+    activeCaptureSource: captureSource;
+    streaming: boolean;
+    stoppedAfterTrackEnded: boolean;
+};
+
 function toCaptureSource(value: unknown): captureSource {
     return value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
 }
@@ -43,6 +52,31 @@ export default defineBackground(() => {
     // (sent on every scene build) must not start a capture the user didn't pick. Cleared when the
     // user starts one (icon click, dropdown) or the window closes.
     let stoppedAfterTrackEnded = false;
+    // Counts stopStream() calls: a tab capture that was still waiting for its stream id when the
+    // capture was stopped (window closed, source switched) must not start afterwards.
+    let stopCount = 0;
+
+    /** Chrome stops an idle service worker, and this state lives in memory. Keep a copy in the
+     *  offscreen document, which outlives the worker (read back in adoptOpenWindows). */
+    function saveState(): void {
+        const state: CaptureState = {
+            animationWindowId,
+            tabId,
+            activeCaptureSource,
+            streaming,
+            stoppedAfterTrackEnded,
+        };
+        chrome.runtime
+            .sendMessage({ target: messageTarget.offscreen, action: messageAction.saveCaptureState, state })
+            .catch(() => {});
+    }
+
+    async function savedState(): Promise<CaptureState | undefined> {
+        const state = await chrome.runtime
+            .sendMessage({ target: messageTarget.offscreen, action: messageAction.getCaptureState })
+            .catch(() => undefined);
+        return typeof state?.animationWindowId === 'number' ? state : undefined;
+    }
 
     function reportAudioProblem(problem: audioProblem): void {
         currentAudioProblem = problem;
@@ -77,12 +111,16 @@ export default defineBackground(() => {
         restartInFlight = false;
         awaitingMicPrime = false;
         sourceUnknown = false; // the ack above told the UI the authoritative source
+        // The source the restart settled on, also when it failed after its stop-stream saved
+        saveState();
     }
 
     async function initiateTabStream(targetTabId: number) {
+        const stopsBefore = stopCount;
         const streamId = await chrome.tabCapture.getMediaStreamId({
             targetTabId: targetTabId,
         });
+        if (stopCount !== stopsBefore) return; // stopped while we waited
         sendTabStream(streamId);
     }
 
@@ -96,6 +134,7 @@ export default defineBackground(() => {
         // MV3 sendMessage returns a promise; a missing receiver rejects it rather than throwing.
         chrome.runtime.sendMessage(startStreamMessage.toMessage()).catch(() => {});
         streaming = true;
+        saveState();
     }
 
     function initiateMicrophoneStream() {
@@ -107,6 +146,7 @@ export default defineBackground(() => {
         );
         chrome.runtime.sendMessage(initiate.toMessage());
         streaming = true;
+        saveState();
     }
 
     // Re-initiate stream after hot-reload, using the source the offscreen document reports.
@@ -117,9 +157,10 @@ export default defineBackground(() => {
             initiateMicrophoneStream();
             return;
         }
-        const [audibleTab] = await chrome.tabs.query({ audible: true });
-        if (audibleTab?.id) {
-            await initiateTabStream(audibleTab.id);
+        // The tab the user picked; the first audible tab only when that is unknown (hot reload)
+        const targetTabId = tabId ?? (await chrome.tabs.query({ audible: true }))[0]?.id;
+        if (targetTabId !== undefined) {
+            await initiateTabStream(targetTabId);
         } else {
             // biome-ignore lint/suspicious/noConsole: surface missing audible tab during hot-reload recovery
             console.warn('reinitiateStream: no audible tab found');
@@ -127,9 +168,11 @@ export default defineBackground(() => {
     }
 
     function stopStream() {
+        stopCount++;
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
         chrome.runtime.sendMessage(stopStreamMessage.toMessage()).catch(() => {});
         streaming = false;
+        saveState();
     }
 
     /** Bring the visualizer window to the front, restoring it first if it is minimized. */
@@ -185,20 +228,28 @@ export default defineBackground(() => {
     /**
      * After the service worker was stopped and restarted, its in-memory state is gone while the
      * visualizer window, its settings pop-out and the capture in the offscreen document may still
-     * be running. Adopt the windows, and the tab this extension is capturing, so a click focuses
-     * the visualizer instead of opening a second one. If no tab capture is found, the source may be
-     * the microphone or a failed capture: sourceUnknown is set and clicks only focus.
+     * be running. Adopt the windows, and the state saved for the visualizer (saveState), so a click
+     * focuses the visualizer instead of opening a second one. Without saved state, adopt the tab
+     * this extension is capturing; if none is found, the source may be the microphone or a failed
+     * capture: sourceUnknown is set and clicks only focus.
      */
-    async function adoptOpenWindows(): Promise<void> {
+    async function adoptOpenWindows(savedOnly = false): Promise<void> {
         try {
+            // Before getContexts: no wait between finding the window and adopting it, or it may close
+            const saved = await savedState();
             const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
             const windowOf = (page: string) =>
                 contexts.find((c) => c.windowId >= 0 && c.documentUrl?.startsWith(chrome.runtime.getURL(page)))
                     ?.windowId;
             const visualizerWindowId = windowOf('animationWindow.html');
             if (visualizerWindowId === undefined) return;
+            if (savedOnly && saved?.animationWindowId !== visualizerWindowId) return;
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
+            if (saved?.animationWindowId === visualizerWindowId) {
+                ({ tabId, activeCaptureSource, streaming, stoppedAfterTrackEnded } = saved);
+                return;
+            }
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(
                 (c) => c.status === 'active' || c.status === 'pending',
             );
@@ -215,10 +266,17 @@ export default defineBackground(() => {
         }
     }
 
+    // A restarted worker first takes back the visualizer and its saved state; events wait for that.
+    let stateRestored = false;
+    const stateReady = adoptOpenWindows(true).finally(() => {
+        stateRestored = true;
+    });
+
     // Set while a click is being handled, so a double click cannot open two windows.
     let actionInFlight = false;
 
     chrome.action.onClicked.addListener(async (tab) => {
+        await stateReady;
         if (actionInFlight) {
             await focusAnimationWindow();
             return;
@@ -258,6 +316,9 @@ export default defineBackground(() => {
         activeCaptureSource = captureSource.tab;
         currentAudioProblem = null;
         stoppedAfterTrackEnded = false;
+        // A restart with no visualizer left to answer it (e.g. from a pop-out orphaned by a worker
+        // restart) would block every later one
+        if (restartInFlight) sendRestartAck(false);
         let windowOpened = false;
 
         try {
@@ -282,6 +343,7 @@ export default defineBackground(() => {
             }
             animationWindowId = win.id as number;
             windowOpened = true;
+            saveState();
 
             await initiateTabStream(tabId);
         } catch (error) {
@@ -294,15 +356,33 @@ export default defineBackground(() => {
         }
     }
 
-    chrome.runtime.onMessage.addListener((message: BackgroundMessage, _sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener(function onMessage(message: BackgroundMessage, sender, sendResponse) {
         // Offscreen tells the animation window that capture started; the problem is over.
         if (message.action === messageAction.audioStarted) {
             currentAudioProblem = null;
             return;
         }
+        // Offscreen gave up recovering its capture, so nothing is captured: the notice's "click the
+        // extension icon on the tab that plays sound" must start a capture, also on the same tab.
+        if (
+            message.action === messageAction.audioProblem &&
+            (message as AudioProblemEvent).problem === audioProblem.recoveryFailed
+        ) {
+            stateReady.then(() => {
+                streaming = false;
+                saveState();
+            });
+            return;
+        }
         // Only handle messages targeted at background
         if (message.target !== messageTarget.background) {
             return;
+        }
+        // A restarted worker handles it once its state is back (stateReady). Offscreen's recovery
+        // request waits for its answer, so keep the reply channel open for it.
+        if (!stateRestored && message.action !== messageAction.getAudioProblem) {
+            stateReady.then(() => onMessage(message, sender, sendResponse));
+            return message.action === messageAction.initiateStream;
         }
 
         // Offscreen: the captured track ended.
@@ -319,6 +399,8 @@ export default defineBackground(() => {
 
         // Handle offscreen stream-recovery request (hot-reload / retry path).
         if (message.action === messageAction.initiateStream) {
+            // After a track end, offscreen stops asking (it would retry until it gives up)
+            sendResponse({ stopped: stoppedAfterTrackEnded });
             if (animationWindowId === null || stoppedAfterTrackEnded) {
                 // No animation window exists, or its capture ended and was stopped; drop silently.
                 // Restart ack flags are owned by the mic-prime-succeeded path.
@@ -510,10 +592,12 @@ export default defineBackground(() => {
             }
         }
         reportAudioProblem(problem);
+        saveState();
     }
 
     // Listen for windows being closed and handle both settings and animation windows
-    chrome.windows.onRemoved.addListener((windowId) => {
+    chrome.windows.onRemoved.addListener(async (windowId) => {
+        await stateReady;
         if (windowId === settingsWindowId) {
             settingsWindowId = null;
             const sourceForSandbox = restartInFlight ? priorCaptureSource : activeCaptureSource;
@@ -561,5 +645,12 @@ export default defineBackground(() => {
         // A click may have opened a new visualizer while getContexts was pending.
         if (animationWindowId !== null) return;
         stopStream();
+        // A settings pop-out whose visualizer closed while its window id was lost with the worker
+        const settingsUrl = chrome.runtime.getURL('settingsWindow.html');
+        for (const c of contexts) {
+            if (c.contextType === 'TAB' && c.windowId >= 0 && c.documentUrl?.startsWith(settingsUrl)) {
+                chrome.windows.remove(c.windowId).catch(() => {});
+            }
+        }
     }
 });

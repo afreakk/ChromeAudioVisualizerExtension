@@ -55,6 +55,19 @@ input is an OS-mixer concern (e.g., pavucontrol "Monitor of <output>" on Linux).
 support silent hot-reload recovery (the offscreen document echoes the current source back via
 `initiate-stream`).
 
+Chrome stops an idle service worker (~30 s without events), which loses background's in-memory
+state. Background mirrors its capture state (window id, tab id, source, `streaming`,
+`stoppedAfterTrackEnded`) into the offscreen document (`save-capture-state`), which outlives the
+worker; a new worker reads it back (`get-capture-state`) before handling events. No `storage`
+permission is needed, and nothing survives a browser restart.
+
+Offscreen recovery (`initiate-stream` sent to background) re-captures the picked tab (`tabId`); the
+first audible tab only when that is unknown (hot reload). A window opened on a page that cannot be
+captured waits for an icon click on the music tab, by design. Background always answers
+`{ stopped }`: `true` after a track end, and offscreen then asks no more until the next start or
+stop. When offscreen gives up (`recovery-failed` notice), background marks nothing captured, so an
+icon click starts a new capture.
+
 ## Scene System
 
 **Location**: `src/scene/scene.ts`

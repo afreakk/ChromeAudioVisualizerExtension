@@ -67,6 +67,13 @@ const BASE_RETRY_DELAY_MS = 500;
 let streamRetryCount = 0;
 let retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let recoveryState: 'idle' | 'pending' = 'idle';
+// Background answered a recovery request with "stopped": the capture ended on purpose (captured tab
+// closed, mic unplugged). Scene builds must not keep asking until background starts or stops a
+// capture, or the retries run out into the recovery-failed error.
+let recoveryStopped = false;
+// Counts stop-stream messages: a capture still waiting for getUserMedia when background stopped it
+// (window closed, source switched) is released instead of kept.
+let stopCount = 0;
 
 /** Tell the animation window about capture state (it shows or hides the no-audio notice). */
 function notifyAnimation(event: GenericEvent): void {
@@ -90,7 +97,7 @@ function notifyBackgroundCaptureEnded(): void {
 }
 
 function scheduleRecovery(): void {
-    if (recoveryState === 'pending') {
+    if (recoveryState === 'pending' || recoveryStopped) {
         return;
     }
 
@@ -119,12 +126,26 @@ function scheduleRecovery(): void {
             lastCaptureSource,
         );
         try {
-            chrome.runtime.sendMessage(requestNewStream.toMessage());
+            chrome.runtime.sendMessage(requestNewStream.toMessage()).then(
+                (reply?: { stopped?: boolean }) => {
+                    if (reply?.stopped) recoveryStopped = true;
+                },
+                () => {},
+            );
         } catch (_e) {
             // Receiving end may not exist
         }
     }, delay);
 }
+
+// Background's capture state (CaptureState in background.ts). This document outlives a stopped
+// service worker, so the next one reads it back; both go away with the browser.
+let backgroundState: unknown = null;
+chrome.runtime.onMessage.addListener((message: { target?: string; action?: string; state?: unknown }, _, reply) => {
+    if (message.target !== messageTarget.offscreen) return;
+    if (message.action === messageAction.saveCaptureState) backgroundState = message.state ?? null;
+    if (message.action === messageAction.getCaptureState) reply(backgroundState);
+});
 
 chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent | InitiateStreamEvent | SetFpsEvent) => {
     // Only process messages targeted at offscreen
@@ -150,12 +171,13 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
         }
         case messageAction.initiateStream: {
             const initiateStreamMessage = message as InitiateStreamEvent;
+            recoveryStopped = false;
             initiateStreamId = initiateStreamMessage.streamId;
             lastCaptureSource = initiateStreamMessage.source ?? captureSource.tab;
             initiateStream(initiateStreamId, lastCaptureSource)
-                .then(() => {
+                .then((started) => {
                     // After successfully initiating stream, start the capture loop if we have a stream type
-                    if (currentStreamType !== null) {
+                    if (started && currentStreamType !== null) {
                         startStream();
                     }
                 })
@@ -169,6 +191,8 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // initiate-stream next). Forget the source so the next window's startStream can't
             // reopen the mic through the retry and recovery paths: each window starts on Tab.
             lastCaptureSource = captureSource.tab;
+            recoveryStopped = false;
+            stopCount++;
             stopStream();
             break;
         }
@@ -183,7 +207,9 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
         }
     }
 });
-async function initiateStream(streamId: string, streamSource: captureSource) {
+/** Resolves false when a stop-stream arrived while starting: the new capture was released. */
+async function initiateStream(streamId: string, streamSource: captureSource): Promise<boolean> {
+    const stopsBefore = stopCount;
     let nextStream: MediaStream | null = null;
     let nextAudioContext: AudioContext | null = null;
     try {
@@ -198,6 +224,12 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
                     },
                 } as MediaTrackConstraints,
             });
+        }
+        if (stopCount !== stopsBefore) {
+            for (const track of nextStream.getTracks()) {
+                track.stop();
+            }
+            return false;
         }
         nextAudioContext = new AudioContext();
 
@@ -288,6 +320,7 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
         throw error; // Re-throw so caller knows it failed
     }
     notifyAnimation(new GenericEvent(messageTarget.animation, messageAction.audioStarted));
+    return true;
 }
 
 async function startStream() {
@@ -305,7 +338,7 @@ async function startStream() {
             if (canRetryLocally) {
                 try {
                     await stopStream();
-                    await initiateStream(savedStreamId ?? '', savedSource);
+                    if (!(await initiateStream(savedStreamId ?? '', savedSource))) return;
                 } catch {
                     // initiateStream's error handler schedules recovery
                     return;
