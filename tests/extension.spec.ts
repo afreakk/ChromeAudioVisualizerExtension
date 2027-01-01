@@ -5034,8 +5034,9 @@ test.describe('audio send rate follows rendering', () => {
     let rateContext: BrowserContext;
 
     test.beforeAll(async () => {
-        // New headless mode: minimizing a window through CDP stops its rendering there, but not
-        // under xvfb without a window manager (headed CI)
+        // Headless: the tests stop rendering by holding back rAF (pauseRendering). Minimizing through
+        // CDP stopped rAF in Chrome 143's headless mode but not in 159's, nor under xvfb without a
+        // window manager (headed CI)
         rateContext = await chromium.launchPersistentContext('', {
             headless: true,
             channel: 'chromium',
@@ -5125,6 +5126,28 @@ test.describe('audio send rate follows rendering', () => {
 
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+    /** Hold back the sandbox's requestAnimationFrame callbacks, as a minimized window does. Chrome 159's
+     *  headless mode keeps rendering a window minimized through CDP (Browser.setWindowBounds), so the
+     *  test stops rAF itself; a real minimized window is not exercised. */
+    const pauseRendering = (sandbox: Frame) =>
+        sandbox.evaluate(() => {
+            const w = window as unknown as { __raf?: typeof requestAnimationFrame; __held: FrameRequestCallback[] };
+            w.__raf = window.requestAnimationFrame;
+            w.__held = [];
+            window.requestAnimationFrame = (cb) => {
+                w.__held.push(cb);
+                return 0;
+            };
+        });
+    const resumeRendering = (sandbox: Frame) =>
+        sandbox.evaluate(() => {
+            const w = window as unknown as { __raf?: typeof requestAnimationFrame; __held: FrameRequestCallback[] };
+            if (!w.__raf) return;
+            window.requestAnimationFrame = w.__raf;
+            w.__raf = undefined;
+            for (const cb of w.__held.splice(0)) requestAnimationFrame(cb);
+        });
+
     test('under 10 fps the sandbox still reports its frame rate, and capture drops to 30/s', async () => {
         // Frames slower than 100 ms used to be left out of the measurement, so a machine rendering
         // under 10 fps kept the old rate (or never reported one) and capture stayed at ~60/s.
@@ -5166,10 +5189,6 @@ test.describe('audio send rate follows rendering', () => {
         // the real rate, and offscreen applies it at once instead of finishing its 1 s wait.
         const { seedPage, page, errors, sandbox } = await openCapturingWindow();
         await recordAudioArrivals(sandbox, 'postMessage');
-        const cdp = await rateContext.newCDPSession(page);
-        const { windowId } = await cdp.send('Browser.getWindowForTarget');
-        const setWindowState = (windowState: 'minimized' | 'normal') =>
-            cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState } });
 
         let from = Date.now();
         await sleep(2000);
@@ -5177,7 +5196,7 @@ test.describe('audio send rate follows rendering', () => {
             25,
         );
 
-        await setWindowState('minimized');
+        await pauseRendering(sandbox);
         await sleep(3000); // ~1 s to notice that no frame rendered, then the 1 Hz rate applies
         from = Date.now();
         await sleep(4000);
@@ -5196,7 +5215,7 @@ test.describe('audio send rate follows rendering', () => {
                     });
                 }),
         );
-        await setWindowState('normal');
+        await resumeRendering(sandbox);
         const restoredAt = Date.now();
         await sleep(1500);
         const firstHalfSecond = await audioRate(sandbox, restoredAt, restoredAt + 500);
@@ -5205,7 +5224,6 @@ test.describe('audio send rate follows rendering', () => {
         expect(restoredRate, 'audio/s at the scene 0.5-1.5 s after restore').toBeGreaterThanOrEqual(25);
 
         expectNoUnexpectedErrors(errors);
-        await cdp.detach();
         await page.close();
         await seedPage.close();
     });
@@ -5214,9 +5232,7 @@ test.describe('audio send rate follows rendering', () => {
         // The offscreen document outlives the window. Closing a minimized window (offscreen at 1 Hz)
         // must not leave the next window on 1 Hz until its first frame-rate report (~2 s).
         const first = await openCapturingWindow();
-        const cdp = await rateContext.newCDPSession(first.page);
-        const { windowId } = await cdp.send('Browser.getWindowForTarget');
-        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+        await pauseRendering(first.sandbox);
         await recordAudioArrivals(first.sandbox, 'postMessage');
         // Wait until the 1 Hz rate is on: two messages ~1 s apart
         await expect
@@ -5229,7 +5245,6 @@ test.describe('audio send rate follows rendering', () => {
                 { timeout: 10_000 },
             )
             .toBeGreaterThan(500);
-        await cdp.detach();
         await first.page.close();
         await first.seedPage.close();
 
