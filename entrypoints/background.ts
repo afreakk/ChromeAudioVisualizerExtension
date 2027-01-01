@@ -234,13 +234,14 @@ export default defineBackground(() => {
      */
     async function adoptOpenWindows(savedOnly = false): Promise<void> {
         try {
+            // Before getContexts: no wait between finding the window and adopting it, or it may close
+            const saved = await savedState();
             const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
             const windowOf = (page: string) =>
                 contexts.find((c) => c.windowId >= 0 && c.documentUrl?.startsWith(chrome.runtime.getURL(page)))
                     ?.windowId;
             const visualizerWindowId = windowOf('animationWindow.html');
             if (visualizerWindowId === undefined) return;
-            const saved = await savedState();
             if (savedOnly && saved?.animationWindowId !== visualizerWindowId) return;
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
