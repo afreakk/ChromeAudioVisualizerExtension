@@ -197,8 +197,9 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // Calculate capture interval from FPS (with small buffer to ensure fresh data)
             captureInterval = Math.round(1000 / targetFps);
             // Clamp to reasonable range (8ms = 120fps max, 33ms = 30fps min). The sandbox asks for 1 fps
-            // while its window renders nothing (minimized, hidden): then send once a second, which
-            // still wakes the service worker well within its 30 s idle timeout.
+            // while its window renders nothing (minimized, hidden): then send once a second. The keep-alive
+            // rides on this loop and skips ticks under 1000 ms apart, so it reaches the service worker
+            // every 1-2 s at this rate, well within its 30 s idle timeout.
             captureInterval = targetFps <= 1 ? 1000 : Math.max(8, Math.min(33, captureInterval));
             rescheduleCapture();
             break;

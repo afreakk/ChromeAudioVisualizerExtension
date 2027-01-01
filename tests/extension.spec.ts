@@ -5243,16 +5243,16 @@ test.describe('audio send rate follows rendering', () => {
         return { seedPage, page, frame, errors, sw, sandbox: getSandboxFrame(page) };
     }
 
-    /** Record the arrival time of every audio message in `target` (the animation window's runtime
-     *  listener sees what offscreen sends; the sandbox's message listener what reaches the scene). */
-    async function recordAudioArrivals(target: Page | Frame, via: 'runtime' | 'postMessage') {
+    /** Record the arrival time of every audio message in `target` (a listener on the audio
+     *  BroadcastChannel sees what offscreen sends; the sandbox's message listener what reaches the scene). */
+    async function recordAudioArrivals(target: Page | Frame, via: 'channel' | 'postMessage') {
         await target.evaluate((via) => {
             const w = window as unknown as { __audioAt: number[] };
             w.__audioAt = [];
             const record = (m: { action?: string } | undefined) => {
                 if (m?.action === 'update-audio-data') w.__audioAt.push(Date.now());
             };
-            if (via === 'runtime') chrome.runtime.onMessage.addListener(record);
+            if (via === 'channel') new BroadcastChannel('cave-audio').onmessage = (e) => record(e.data);
             else window.addEventListener('message', (e) => record(e.data));
         }, via);
     }
@@ -5295,7 +5295,7 @@ test.describe('audio send rate follows rendering', () => {
         // Frames slower than 100 ms used to be left out of the measurement, so a machine rendering
         // under 10 fps kept the old rate (or never reported one) and capture stayed at ~60/s.
         const { seedPage, page, frame, errors, sw, sandbox } = await openCapturingWindow();
-        await recordAudioArrivals(page, 'runtime');
+        await recordAudioArrivals(page, 'channel');
         await postToSandbox(page, { target: 'animation', action: 'show-fps-overlay', value: true });
 
         // Fill the sandbox's 120-frame measurement with normal-speed frames first
@@ -5328,9 +5328,9 @@ test.describe('audio send rate follows rendering', () => {
 
     test('while the window is minimized audio comes once a second, and at full rate right after restore', async () => {
         // rAF stops in a minimized window; the sandbox notices and asks offscreen for 1 Hz audio
-        // (still enough to keep the service worker awake). The first frame after restore asks for
+        // (the capture loop's keep-alive still reaches the service worker). The first frame after restore asks for
         // the real rate, and offscreen applies it at once instead of finishing its 1 s wait.
-        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        const { seedPage, page, errors, sandbox, sw } = await openCapturingWindow();
         await recordAudioArrivals(sandbox, 'postMessage');
 
         let from = Date.now();
@@ -5342,7 +5342,18 @@ test.describe('audio send rate follows rendering', () => {
         await pauseRendering(sandbox);
         await sleep(3000); // ~1 s to notice that no frame rendered, then the 1 Hz rate applies
         from = Date.now();
-        await sleep(4000);
+        // The keep-alive (#59) rides on the capture loop: at 1 Hz it must still reach the service worker
+        const keepAlives = await sw.evaluate(async () => {
+            let n = 0;
+            const count = (m: { action?: string }) => {
+                if (m?.action === 'keep-alive') n++;
+            };
+            chrome.runtime.onMessage.addListener(count);
+            await new Promise((r) => setTimeout(r, 4000));
+            chrome.runtime.onMessage.removeListener(count);
+            return n;
+        });
+        expect(keepAlives, 'keep-alives at the service worker in 4 s while minimized').toBeGreaterThanOrEqual(2);
         const hiddenRate = await audioRate(sandbox, from, Date.now());
         expect(hiddenRate, 'audio/s at the scene while minimized').toBeLessThanOrEqual(2);
         expect(hiddenRate).toBeGreaterThanOrEqual(0.5);
