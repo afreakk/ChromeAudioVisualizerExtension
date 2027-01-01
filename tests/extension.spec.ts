@@ -862,6 +862,199 @@ test('a slider in the embedded settings UI changes the running scene', async () 
     await page.close();
 });
 
+/** Count some 2D-context calls in the sandbox per rendered frame (median over `frames` frames). A scene
+ *  draws each star, cube, splash, hexagon or ribbon with a fixed set of calls, so this counts what it
+ *  draws. Keys: arc, closePath, moveTo, strokeRect, drawImage per source width (`drawImage:64`, to
+ *  tell sprites apart), and moveToRadius: the frame's farthest moveTo point from the origin. */
+async function drawCallsPerFrame(sandbox: Frame, frames = 15): Promise<Record<string, number>> {
+    return sandbox.evaluate(async (frameCount) => {
+        const w = window as unknown as { __drawCalls?: Record<string, number> };
+        if (!w.__drawCalls) {
+            const calls: Record<string, number> = {};
+            w.__drawCalls = calls;
+            const proto = CanvasRenderingContext2D.prototype as unknown as Record<
+                string,
+                (...args: unknown[]) => unknown
+            >;
+            for (const name of ['arc', 'closePath', 'drawImage', 'moveTo', 'strokeRect']) {
+                const original = proto[name];
+                proto[name] = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+                    const key = name === 'drawImage' ? `drawImage:${(args[0] as { width: number }).width}` : name;
+                    calls[key] = (calls[key] ?? 0) + 1;
+                    if (name === 'moveTo') {
+                        const radius = Math.hypot(args[0] as number, args[1] as number);
+                        calls.moveToRadius = Math.max(calls.moveToRadius ?? 0, radius);
+                    }
+                    return original.apply(this, args);
+                };
+            }
+        }
+        const calls = w.__drawCalls;
+        // The render loop and this callback each run once per frame, so between two callbacks the scene
+        // rendered exactly once. The first callback only starts the count.
+        const perFrame: Record<string, number>[] = [];
+        await new Promise<void>((resolve) => {
+            let started = false;
+            const tick = () => {
+                if (started) perFrame.push({ ...calls });
+                started = true;
+                for (const key of Object.keys(calls)) calls[key] = 0;
+                if (perFrame.length >= frameCount) resolve();
+                else requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+        });
+        const median: Record<string, number> = {};
+        for (const key of new Set(perFrame.flatMap((f) => Object.keys(f)))) {
+            const values = perFrame.map((f) => f[key] ?? 0).sort((a, b) => a - b);
+            median[key] = values[Math.floor(values.length / 2)];
+        }
+        return median;
+    }, frames);
+}
+
+/** Open the animation window on `scene` with one steady audio frame (every bin 128, kept until the next
+ *  one): the count scenes below all draw with it, and draw the same calls every frame. */
+async function openWithSteadyAudio(scene: string) {
+    const opened = await openAnimationPage(context, extensionId, scene);
+    await postAudioFrames(opened.page, [audioFrame('normal', () => 128)]);
+    return { ...opened, sandbox: getSandboxFrame(opened.page) };
+}
+
+/** Type `value` into a slider's number box in `ui` (the embedded panel or the pop-out), as a user does,
+ *  then count the scene's draw calls per frame. */
+async function drawCallsAfterSetting(ui: Page | Frame, sandbox: Frame, label: string, value: number) {
+    await setGuiValue(ui, label, value);
+    expect(await guiValue(ui, label), label).toBe(String(value));
+    return drawCallsPerFrame(sandbox);
+}
+
+// Sliders that set how many objects a scene builds. The embedded panel changes the settings object the
+// scene holds in place and then sends that same object, so a scene that compared the new count with
+// its stored settings saw no change and never rebuilt; the pop-out sends a copy over chrome.runtime.
+// `drawn` reads the count from the calls each object makes per frame.
+const COUNT_SLIDERS: {
+    scene: string;
+    sliders: { label: string; value: number; drawn: (calls: Record<string, number>) => number; counts: number[] }[];
+    /** A slider that must not re-create the scene's random objects (PaintSplash's are not random) */
+    unrelated?: { label: string; value: number };
+}[] = [
+    {
+        scene: sceneNames.FloatingCubes,
+        // One border (strokeRect) per cube
+        sliders: [{ label: 'Cube Count', value: 20, drawn: (c) => c.strokeRect, counts: [100, 20] }],
+        unrelated: { label: 'Cube Size', value: 30 },
+    },
+    {
+        scene: sceneNames.PaintSplash,
+        // A glow and a splash (two arcs) per splash
+        sliders: [{ label: 'Number of Splashes', value: 6, drawn: (c) => c.arc / 2, counts: [24, 6] }],
+    },
+    {
+        scene: sceneNames.HexagonPulse,
+        sliders: [
+            // One closed path per hexagon: 1 + 3n(n+1) for n layers
+            { label: 'Number of Layers', value: 3, drawn: (c) => c.closePath, counts: [127, 37] },
+            // A hexagon starts one path (moveTo + closePath), a star one open line (moveTo)
+            { label: 'Star Count', value: 20, drawn: (c) => c.moveTo - c.closePath, counts: [100, 20] },
+        ],
+        unrelated: { label: 'Star Speed', value: 2 },
+    },
+    {
+        scene: sceneNames.CosmicAurora,
+        sliders: [
+            // One 64 px star sprite per star (aurora particles use the 32 px one)
+            { label: 'Star Count', value: 50, drawn: (c) => c['drawImage:64'], counts: [150, 50] },
+            // One closed (filled) path per aurora ribbon
+            { label: 'Wave Count', value: 2, drawn: (c) => c.closePath, counts: [5, 2] },
+        ],
+        unrelated: { label: 'Twinkle Speed', value: 2 },
+    },
+];
+
+/** Math.random calls while the sandbox handles a change in a number box. The change is handled
+ *  synchronously (dat.gui → CustomEvent → scene.updateSettings), so this tells whether the scene
+ *  re-created its randomly placed stars or cubes for it. */
+async function randomCallsWhileSetting(sandbox: Frame, label: string, value: number): Promise<number> {
+    return datGuiRow(sandbox, label).evaluate((row, v) => {
+        const random = Math.random;
+        let calls = 0;
+        Math.random = () => {
+            calls++;
+            return random();
+        };
+        try {
+            const input = row.querySelector('input') as HTMLInputElement;
+            input.value = String(v);
+            input.dispatchEvent(new Event('change'));
+        } finally {
+            Math.random = random;
+        }
+        return calls;
+    }, value);
+}
+
+for (const { scene, sliders, unrelated } of COUNT_SLIDERS) {
+    test(`embedded panel: ${sliders.map((s) => s.label).join(', ')} rebuild ${scene}`, async () => {
+        const { page, sandbox, errors } = await openWithSteadyAudio(scene);
+        for (const { label, value, drawn, counts } of sliders) {
+            const before = drawn(await drawCallsPerFrame(sandbox));
+            const after = drawn(await drawCallsAfterSetting(sandbox, sandbox, label, value));
+            expect.soft([before, after], `${label}: drawn before and after setting ${value}`).toEqual(counts);
+        }
+        if (unrelated) {
+            // Other sliders keep the stars/cubes where they are; a count change does re-create them
+            const { label, value } = unrelated;
+            expect.soft(await randomCallsWhileSetting(sandbox, label, value), `${label} re-created objects`).toBe(0);
+            const { label: countLabel, counts } = sliders[0];
+            expect
+                .soft(await randomCallsWhileSetting(sandbox, countLabel, counts[0]), `${countLabel} back did not`)
+                .toBeGreaterThan(0);
+        }
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+    });
+}
+
+test('embedded panel: Tile Size rebuilds HexagonPulse', async () => {
+    const { page, sandbox, errors } = await openWithSteadyAudio(sceneNames.HexagonPulse);
+    // Stars off, so every moveTo is a hexagon corner: the farthest is the grid's radius
+    await setGuiValue(sandbox, 'Show Stars', false);
+    const before = (await drawCallsPerFrame(sandbox)).moveToRadius;
+    const after = (await drawCallsAfterSetting(sandbox, sandbox, 'Tile Size', 80)).moveToRadius;
+    // Tile size 40 -> 80 doubles the grid (measured radius ~450 -> ~900)
+    expect(
+        after,
+        `grid radius at tile size 40: ${before.toFixed(0)} px, at 80: ${after.toFixed(0)} px`,
+    ).toBeGreaterThan(before * 1.6);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('pop-out: a count slider rebuilds the scene, and so does the embedded panel rebuilt when it closes', async () => {
+    const { page, sandbox, errors } = await openWithSteadyAudio(sceneNames.FloatingCubes);
+    expect((await drawCallsPerFrame(sandbox)).strokeRect, 'cubes at start').toBe(100);
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    await expect(datGuiRow(popup, 'Cube Count')).toHaveCount(1);
+    const fromPopup = await drawCallsAfterSetting(popup, sandbox, 'Cube Count', 20);
+    expect.soft(fromPopup.strokeRect, 'cubes after Cube Count 20 in the pop-out').toBe(20);
+
+    // Closing it rebuilds the embedded panel on the settings object the scene runs with
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Cube Count')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Cube Count')).toBe('20');
+    const fromEmbedded = await drawCallsAfterSetting(sandbox, sandbox, 'Cube Count', 50);
+    expect.soft(fromEmbedded.strokeRect, 'cubes after Cube Count 50 in the embedded panel').toBe(50);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('scene settings from the external settings window reach the running scene', async () => {
     // The pop-out settings window sends set-scene-settings over chrome.runtime with the scene's full
     // settings object; animationWindow/main.js relays it into the sandbox. Sent from the service
@@ -2250,6 +2443,93 @@ test('keys: ←/→ step through the scene dropdown and persist, N picks another
     await bc.page.close();
 });
 
+/** Helpers for the tests on which panel clicks keep ←/→ from switching scene. */
+function panelKeys({ page, frame }: AnimationPage) {
+    const order = Object.values(sceneNames);
+    const next = order[order.indexOf(LIGHT_SCENE) + 1];
+    return {
+        next,
+        // Open a folder without a pointer event on the panel
+        openFolder: (title: string) =>
+            frame.locator('.dg li.title', { hasText: title }).evaluate((el: HTMLElement) => el.click()),
+        control: (label: string) => frame.locator('.dg li.cr', { hasText: label }),
+        clickVisuals: () => page.mouse.click(400, 600),
+        keysIgnored: async () => {
+            await page.keyboard.press('ArrowRight');
+            await page.keyboard.press('ArrowLeft');
+            await page.keyboard.press('ArrowRight');
+            await page.waitForTimeout(500);
+            expect(await selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+        arrowsSwitchScene: async () => {
+            await page.keyboard.press('ArrowRight');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(next);
+            await page.keyboard.press('ArrowLeft');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+    };
+}
+
+test('keys: after a click on a panel slider or checkbox, ←/→ leave the scene alone until a click on the visuals', async () => {
+    // Such a click leaves focus on <body>. A user who drags a slider, then presses → to fine-tune it,
+    // must not get the next scene (and lose the tweak).
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { openFolder, control, clickVisuals, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('BODY');
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    // The switch back rebuilt the scene's folders
+    await openFolder('Visual Effects');
+    await control('Enable Rotation').locator('input[type=checkbox]').click();
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('keys: ←/→ work right after a click on a panel button or the Close Controls bar, and once the clicked slider is gone', async () => {
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { next, openFolder, control, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+    const closeBar = frame.locator('.dg.main > .close-button').first();
+
+    // Close Controls, then Open Controls: the user is done with the panel
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await closeBar.click();
+    await arrowsSwitchScene();
+    await closeBar.click();
+    await arrowsSwitchScene();
+
+    // A button (with no name typed it does nothing, and stays in the panel)
+    await openFolder('Color Settings');
+    await openFolder('Custom Scenes');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await control('Save as New Scene').click();
+    await arrowsSwitchScene();
+
+    // A scene switch without a click (as the scene-cycle timer does) removes the clicked slider
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await switchScene(page, frame, next);
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
@@ -3437,20 +3717,37 @@ test.describe('capture source live switching', () => {
     // In this describe because fullscreen goes through the offscreen document, which only the action creates
     test('F and double-click toggle fullscreen through the same path as the panel button', async () => {
         const { seedPage, page, errors } = await openViaAction();
-        const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
-        expect(await isFullscreen()).toBe(false);
+        // document.fullscreenElement flips as soon as fullscreen is granted; the switch ends on the next
+        // frame, where fullscreenchange fires. Mouse input sent in between can be dropped before it reaches
+        // the page (a double-click there did nothing in ~4% of runs). So wait for that fullscreenchange.
+        await page.evaluate(() => {
+            const w = window as unknown as { __fullscreenSettled: boolean };
+            w.__fullscreenSettled = false;
+            document.addEventListener('fullscreenchange', () => {
+                w.__fullscreenSettled = document.fullscreenElement !== null;
+            });
+        });
+        /** true/false once the switch has finished, 'switching' before its fullscreenchange */
+        const fullscreenState = () =>
+            page.evaluate(() => {
+                const now = document.fullscreenElement !== null;
+                return (window as unknown as { __fullscreenSettled: boolean }).__fullscreenSettled === now
+                    ? now
+                    : 'switching';
+            });
+        expect(await fullscreenState()).toBe(false);
 
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         // The first mouse input to this action-opened window can get lost in the test browser: move first
         await page.mouse.move(790, 440);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         expectNoUnexpectedErrors(errors);
         await page.close();
