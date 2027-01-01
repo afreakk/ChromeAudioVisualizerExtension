@@ -128,12 +128,16 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             const initiateStreamMessage = message as InitiateStreamEvent;
             initiateStreamId = initiateStreamMessage.streamId;
             lastCaptureSource = initiateStreamMessage.source ?? captureSource.tab;
-            initiateStream(initiateStreamId, lastCaptureSource).then(() => {
-                // After successfully initiating stream, start the capture loop if we have a stream type
-                if (currentStreamType !== null) {
-                    startStream();
-                }
-            });
+            initiateStream(initiateStreamId, lastCaptureSource)
+                .then(() => {
+                    // After successfully initiating stream, start the capture loop if we have a stream type
+                    if (currentStreamType !== null) {
+                        startStream();
+                    }
+                })
+                .catch(() => {
+                    // initiateStream already released this attempt and scheduled recovery
+                });
             break;
         }
         case messageAction.stopStream: {
@@ -205,12 +209,22 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
         splitter.connect(nextAnalyserButterChurnL, 0);
         splitter.connect(nextAnalyserButterChurnR, 1);
 
+        // Release a capture this one replaces: its tab would stay captured and its context would
+        // keep playing to the speakers.
+        const oldStream = stream;
+        const oldContext = audioContext;
         stream = nextStream;
         audioContext = nextAudioContext;
         analyserNormal = nextAnalyserNormal;
         analyserButterChurn = nextAnalyserButterChurn;
         analyserButterChurnL = nextAnalyserButterChurnL;
         analyserButterChurnR = nextAnalyserButterChurnR;
+        if (oldStream) {
+            for (const track of oldStream.getTracks()) {
+                track.stop();
+            }
+        }
+        oldContext?.close().catch(() => {});
 
         window.captureIsActive = true;
         streamRetryCount = 0; // Reset on success
