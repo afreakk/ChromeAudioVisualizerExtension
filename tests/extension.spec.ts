@@ -4787,6 +4787,39 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('after the captured tab closed, offscreen retry that wakes a stopped worker still hears "stopped"', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            // A tab capture that starts (the fake stream id cannot really capture) and then ends
+            await b.inWorker(`(() => {
+                chrome.tabCapture.getMediaStreamId = async (o) => 'fake-stream-' + o.targetTabId;
+            })()`);
+            const { page } = await b.openVisualizer();
+            await b.probe.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'tab-closed');
+            // As in a hidden window: its FPS reports would wake the worker first
+            await page.evaluate(() => {
+                chrome.runtime.sendMessage = (() => Promise.resolve()) as unknown as typeof chrome.runtime.sendMessage;
+            });
+            await b.restartWorker({ wake: false });
+
+            // What offscreen sends on a scene build while nothing is captured; it wakes the worker
+            const reply = await b.probe.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'initiate-stream',
+                    streamId: '',
+                    source: 'tab',
+                }),
+            );
+
+            // Without the answer offscreen asks again on the next scene build
+            expect(reply).toEqual({ stopped: true });
+        } finally {
+            await b.close();
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();

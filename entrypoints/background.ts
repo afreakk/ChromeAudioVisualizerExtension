@@ -365,10 +365,11 @@ export default defineBackground(() => {
         if (message.target !== messageTarget.background) {
             return;
         }
-        // A restarted worker handles it once its state is back (stateReady)
+        // A restarted worker handles it once its state is back (stateReady). Offscreen's recovery
+        // request waits for its answer, so keep the reply channel open for it.
         if (!stateRestored && message.action !== messageAction.getAudioProblem) {
             stateReady.then(() => onMessage(message, sender, sendResponse));
-            return;
+            return message.action === messageAction.initiateStream;
         }
 
         // Offscreen: the captured track ended.
@@ -385,11 +386,11 @@ export default defineBackground(() => {
 
         // Handle offscreen stream-recovery request (hot-reload / retry path).
         if (message.action === messageAction.initiateStream) {
+            // After a track end, offscreen stops asking (it would retry until it gives up)
+            sendResponse({ stopped: stoppedAfterTrackEnded });
             if (animationWindowId === null || stoppedAfterTrackEnded) {
                 // No animation window exists, or its capture ended and was stopped; drop silently.
                 // Restart ack flags are owned by the mic-prime-succeeded path.
-                // After a track end, offscreen stops asking (it would retry until it gives up).
-                if (stoppedAfterTrackEnded) sendResponse({ stopped: true });
                 return;
             }
             const recoverySource = toCaptureSource((message as InitiateStreamEvent).source);
