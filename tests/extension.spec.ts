@@ -185,6 +185,139 @@ function expectNoUnexpectedErrors(errors: string[], allowed: RegExp[] = []) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Background errors: the service worker and the offscreen document. Neither is a Playwright page
+// (the offscreen document is a 'background_page' CDP target Playwright does not attach to), so a
+// browser-level CDP session attaches to both and records console.error and uncaught exceptions,
+// including unhandled promise rejections ("Uncaught (in promise)"). The global afterEach fails the
+// test on any of them. Attached for the whole run, so a service worker restart or an offscreen
+// document created mid-test is attached when its target appears.
+// ---------------------------------------------------------------------------------------------
+
+type KnownBackgroundError = { pattern: RegExp; why: string };
+
+/** Background errors recorded since the last afterEach check, from every watched context. */
+let backgroundErrors: string[] = [];
+
+type BackgroundWatcher = { flush: () => Promise<void>; dispose: () => Promise<void> };
+const backgroundWatchers = new Set<BackgroundWatcher>();
+
+type RemoteObject = { type: string; value?: unknown; description?: string };
+const formatRemoteObject = (o: RemoteObject) =>
+    o.type === 'string' ? String(o.value) : (o.description ?? JSON.stringify(o.value));
+
+async function watchBackgroundErrors(
+    ctx: BrowserContext,
+    id: string,
+    known: KnownBackgroundError[] = [],
+): Promise<BackgroundWatcher> {
+    const browser = ctx.browser();
+    if (!browser) throw new Error('no Browser for this context; cannot watch background targets');
+    const cdp = await browser.newBrowserCDPSession();
+    // Non-flat sessions: Playwright's CDPSession can only talk to child targets through
+    // Target.sendMessageToTarget / receivedMessageFromTarget.
+    const sessions = new Map<string, string>(); // sessionId -> file name, e.g. background.js
+    const attached = new Set<string>(); // targetIds
+    const replies = new Map<string, () => void>();
+    let nextId = 1;
+    let disposed = false;
+
+    const sendTo = (sessionId: string, method: string, params: object = {}) =>
+        new Promise<void>((resolve) => {
+            const msgId = nextId++;
+            const key = `${sessionId}:${msgId}`;
+            replies.set(key, resolve);
+            cdp.send('Target.sendMessageToTarget', {
+                sessionId,
+                message: JSON.stringify({ id: msgId, method, params }),
+            }).catch(() => {
+                replies.delete(key);
+                resolve();
+            });
+        });
+
+    const record = (where: string, error: string) => {
+        if (disposed || known.some((k) => k.pattern.test(error))) return;
+        backgroundErrors.push(`${where}: ${error}`);
+        errorsThisTest.push(`${where}: ${error}`);
+    };
+
+    cdp.on('Target.receivedMessageFromTarget', ({ sessionId, message }) => {
+        const msg = JSON.parse(message);
+        if (msg.id !== undefined) {
+            const key = `${sessionId}:${msg.id}`;
+            replies.get(key)?.();
+            replies.delete(key);
+            return;
+        }
+        const where = sessions.get(sessionId) ?? 'background target';
+        if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+            record(where, `console.error: ${(msg.params.args as RemoteObject[]).map(formatRemoteObject).join(' ')}`);
+        } else if (msg.method === 'Log.entryAdded' && msg.params.entry.level === 'error') {
+            record(where, `log(${msg.params.entry.source}): ${msg.params.entry.text}`);
+        } else if (msg.method === 'Runtime.exceptionThrown') {
+            const details = msg.params.exceptionDetails;
+            record(where, `${details.text} ${details.exception ? formatRemoteObject(details.exception) : ''}`.trim());
+        }
+    });
+    cdp.on('Target.detachedFromTarget', ({ sessionId }) => {
+        sessions.delete(sessionId);
+        for (const [key, resolve] of replies) {
+            if (key.startsWith(`${sessionId}:`)) {
+                replies.delete(key);
+                resolve();
+            }
+        }
+    });
+
+    const attach = async (info: { targetId: string; type: string; url: string }) => {
+        if (info.type !== 'service_worker' && info.type !== 'background_page') return;
+        if (!info.url.startsWith(`chrome-extension://${id}/`) || attached.has(info.targetId)) return;
+        attached.add(info.targetId);
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: info.targetId, flatten: false });
+        sessions.set(sessionId, info.url.split('/').pop() ?? info.url);
+        // Runtime.enable also reports console messages logged before the attach
+        await sendTo(sessionId, 'Runtime.enable');
+        await sendTo(sessionId, 'Log.enable');
+    };
+    const onTarget = ({ targetInfo }: { targetInfo: { targetId: string; type: string; url: string } }) => {
+        attach(targetInfo).catch(() => {
+            // The target went away before the attach finished
+        });
+    };
+    cdp.on('Target.targetCreated', onTarget);
+    // A target can start on an empty URL and get its real one later
+    cdp.on('Target.targetInfoChanged', onTarget);
+    await cdp.send('Target.setDiscoverTargets', { discover: true });
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    await Promise.all(targetInfos.map((targetInfo) => attach(targetInfo).catch(() => {})));
+
+    const watcher: BackgroundWatcher = {
+        // A round trip to every target: CDP delivers a target's events in order, so every error
+        // logged before this call has been recorded when it resolves.
+        flush: async () => {
+            await Promise.all([...sessions.keys()].map((s) => sendTo(s, 'Runtime.evaluate', { expression: '0' })));
+        },
+        dispose: async () => {
+            disposed = true;
+            backgroundWatchers.delete(watcher);
+            await cdp.detach().catch(() => {});
+        },
+    };
+    backgroundWatchers.add(watcher);
+    return watcher;
+}
+
+/** Fail the current test on background errors recorded since the last check, then reset. */
+async function expectNoBackgroundErrors() {
+    await Promise.all([...backgroundWatchers].map((w) => w.flush()));
+    const unexpected = backgroundErrors;
+    backgroundErrors = [];
+    expect(unexpected, `unexpected service worker / offscreen document errors: ${summarizeErrors(unexpected)}`).toEqual(
+        [],
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
 // Pages and scenes
 // ---------------------------------------------------------------------------------------------
 
@@ -449,6 +582,9 @@ test.beforeAll(async () => {
 
     const serviceWorker = await getServiceWorker();
     extensionId = serviceWorker.url().split('/')[2];
+    // No offscreen document runs in this context (only the extension action creates one, which the
+    // capture-source tests use), so this watches the service worker
+    await watchBackgroundErrors(context, extensionId);
 });
 
 test.afterAll(async () => {
@@ -474,6 +610,8 @@ test.afterEach(async () => {
     await closeExtraPages(context);
     // Picking a scene in the settings UI persists selectedScene; start every test from defaults.
     await clearExtensionStorage();
+    // Last, so errors caused by closing the test's windows count for this test
+    await expectNoBackgroundErrors();
 });
 
 /** Remove every extension setting from localStorage (shared by all extension pages). */
@@ -757,6 +895,101 @@ test('scene settings from the external settings window reach the running scene',
     const lit = await readCanvas(frame);
     expect(lit.nonBlack).toBeGreaterThan(0);
     expect(lit.contextLost).toBe(false);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+/** The dat.gui row whose label is exactly `label`, in the embedded UI (sandbox frame) or the pop-out page. */
+function guiRow(target: Page | FrameLocator, label: string) {
+    return target
+        .locator('.dg li.cr')
+        .filter({ has: target.locator('.property-name', { hasText: new RegExp(`^${label}$`) }) });
+}
+
+test('pop-out settings round trip: the settings window drives the scene, closing it restores the embedded UI', async () => {
+    // Open settings in Window: sandbox → animation window relay → background windows.create, and
+    // background tells the sandbox to destroy its embedded UI. A scene picked in the pop-out goes
+    // over chrome.runtime → relay → sandbox. Closing the pop-out: background windows.onRemoved →
+    // close-settings-window → the sandbox rebuilds its UI from the settings the pop-out stored.
+    const { page, frame, errors } = await openAnimationPage();
+    expect((await readCanvas(frame)).type).toBe('2d'); // LIGHT_SCENE (RoundSpectrum)
+
+    let popupErrors: string[] = [];
+    const popupOpened = context.waitForEvent('page', {
+        predicate: (p) => {
+            if (!p.url().includes('/settingsWindow.html')) return false;
+            popupErrors = collectErrors(p);
+            return true;
+        },
+        timeout: 10_000,
+    });
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    const popup = await popupOpened;
+    expect(new URL(popup.url()).searchParams.get('source')).toBe('tab');
+
+    // The embedded UI is gone while the pop-out is open; the pop-out shows the running scene
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    await expect(guiRow(popup, 'Select Scene').locator('select')).toHaveValue(LIGHT_SCENE);
+    await expect(guiRow(popup, 'Capture source').locator('select')).toHaveValue('tab');
+
+    // Pick a WebGL scene in the pop-out: the animation window builds it
+    await frame.locator('body').evaluate((body) => {
+        for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+    });
+    await guiRow(popup, 'Select Scene').locator('select').selectOption(sceneNames.ChromaWave);
+    await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
+    await pumpAudioFrames(page, 30);
+    const fromPopup = await readCanvas(frame);
+    expect(fromPopup.type).toBe('webgl');
+    expect(fromPopup.canvases).toBe(1);
+    expect(fromPopup.nonBlack).toBeGreaterThan(0);
+
+    // Close the pop-out: the embedded UI comes back, once, showing the scene picked in the pop-out
+    await popup.close();
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(sceneNames.ChromaWave);
+    await expect(guiRow(frame, 'Capture source').locator('select')).toHaveValue('tab');
+    // ...and the running scene is still that scene, drawing
+    await pumpAudioFrames(page, 30, 'normal', 30);
+    const afterClose = await readCanvas(frame);
+    expect(afterClose.type).toBe('webgl');
+    expect(afterClose.canvases).toBe(1);
+    expect(afterClose.nonBlack).toBeGreaterThan(0);
+    expect(afterClose.contextLost).toBe(false);
+    // Still exactly one embedded UI after the frames above: catches a delayed duplicate rebuild
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('the Show FPS checkbox shows and hides the FPS overlay, and the choice persists', async () => {
+    // The checkbox (embedded UI) dispatches a show-fps-overlay CustomEvent in the sandbox and stores
+    // showFps; the sandbox reads it back when the window opens.
+    const { page, frame, errors } = await openAnimationPage();
+    const checkbox = guiRow(frame, 'Show FPS').locator('input[type="checkbox"]');
+    const overlay = frame.locator('#fps-overlay');
+    await expect(checkbox).not.toBeChecked();
+    await expect(overlay).toHaveCount(0);
+
+    await checkbox.click();
+    await expect(checkbox).toBeChecked();
+    // A measured rate (updated every 2 s), not the initial 0
+    await expect(overlay).toHaveText(/^[1-9]\d* FPS$/);
+
+    await checkbox.click();
+    await expect(checkbox).not.toBeChecked();
+    await expect(overlay).toHaveCount(0);
+
+    // On again, then reopen the window: it starts with the overlay
+    await checkbox.click();
+    await expect(overlay).toBeVisible();
+    await page.reload();
+    await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+    await expect(checkbox).toBeChecked();
+    await expect(overlay).toHaveText(/^\d+ FPS$/);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
@@ -1420,6 +1653,64 @@ test('stale custom preset falls back to default scene', async () => {
     await page.close();
 });
 
+/** Record the sceneSettings of every set-scene-settings CustomEvent the embedded settings UI
+ *  dispatches in the sandbox (the route its controls use to reach the running scene). */
+async function recordSettingsEvents(frame: FrameLocator) {
+    await frame.locator('body').evaluate(() => {
+        const w = window as unknown as { __settingsSent: Record<string, unknown>[] };
+        w.__settingsSent = [];
+        window.addEventListener('set-scene-settings', (e) => {
+            const detail = (e as CustomEvent<{ event: { sceneSettings: Record<string, unknown> } }>).detail;
+            w.__settingsSent.push(JSON.parse(JSON.stringify(detail.event.sceneSettings)));
+        });
+    });
+}
+
+const settingsEventsSent = (frame: FrameLocator) =>
+    frame
+        .locator('body')
+        .evaluate(() => (window as unknown as { __settingsSent: Record<string, unknown>[] }).__settingsSent);
+
+test('switching scene in the settings UI does not send the next scene settings to the old scene', async () => {
+    // set-scene carries the new scene's settings; a set-scene-settings sent first reaches the scene
+    // that is about to be replaced. OrbitalRing throws on another scene's settings (its glow sprites
+    // are built from them), so leave from there.
+    const { page, frame, errors } = await openAnimationPage();
+    for (const target of [sceneNames.SunFlower, sceneNames.RoundSpectrum]) {
+        await switchScene(page, frame, sceneNames.OrbitalRing);
+        await recordSettingsEvents(frame);
+        await switchScene(page, frame, target);
+        await pumpAudioFrames(page, 10);
+        expect(await settingsEventsSent(frame), `OrbitalRing -> ${target}`).toEqual([]);
+    }
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('Reset Settings on a custom scene leaves the scene on the settings the panel shows', async () => {
+    await seedLocalStorage({
+        customPresets: JSON.stringify({
+            ResetCheck: { baseScene: 'RoundSpectrum', settings: { ...new RoundSpectrumSetting(), maxBars: 200 } },
+        }),
+        selectedScene: JSON.stringify('custom:ResetCheck'),
+    });
+    const { page, frame, errors } = await openAnimationPage();
+    const maxBarsInput = frame.locator('.dg li.cr').filter({ hasText: 'Max Bars' }).locator('input');
+    await expect(maxBarsInput).toHaveValue('200');
+
+    await recordSettingsEvents(frame);
+    // dat.gui listens on the <li>; dispatch directly because the tall panel can overlap its rows
+    await frame.locator('.dg li.cr.function').filter({ hasText: 'Reset Settings' }).dispatchEvent('click');
+
+    const sent = await settingsEventsSent(frame);
+    expect(sent.length).toBeGreaterThan(0);
+    const shown = Number(await maxBarsInput.inputValue());
+    expect(shown).toBe(200); // Reset on a custom scene reverts to its saved values
+    expect(sent[sent.length - 1].maxBars).toBe(shown);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('sandbox settings writes reach localStorage via proxy', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -2018,9 +2309,18 @@ test('switching scene while a context-loss rebuild is pending does not rebuild t
 });
 
 // Capture-source dropdown coverage — fake mic via Chromium flags (no real audio hardware)
+/** Background errors the action-opened window always causes in tests, so they are not app bugs. */
+const CAPTURE_CONTEXT_BACKGROUND_ERRORS: KnownBackgroundError[] = [
+    {
+        pattern: /Failed to start visualization: Error: Extension has not been invoked for the current page/,
+        why: 'onClicked dispatched by the test does not grant activeTab, so tab capture always fails here (see TESTING.md, Real tab capture)',
+    },
+];
+
 test.describe('capture source live switching', () => {
     let captureContext: BrowserContext;
     let captureExtensionId: string;
+    let captureWatcher: BackgroundWatcher | undefined;
 
     test.beforeAll(async () => {
         captureContext = await chromium.launchPersistentContext('', {
@@ -2040,9 +2340,15 @@ test.describe('capture source live switching', () => {
         initialPages.set(captureContext, new Set(captureContext.pages()));
         const sw = await getServiceWorker(captureContext);
         captureExtensionId = sw.url().split('/')[2];
+        captureWatcher = await watchBackgroundErrors(
+            captureContext,
+            captureExtensionId,
+            CAPTURE_CONTEXT_BACKGROUND_ERRORS,
+        );
     });
 
     test.afterAll(async () => {
+        await captureWatcher?.dispose();
         await captureContext?.close();
     });
 
@@ -2194,6 +2500,87 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    /** Evaluate in the offscreen document. Playwright does not expose it as a page, so go through
+     *  CDP: it is a 'background_page' target. */
+    async function offscreenEvaluator(page: Page) {
+        const cdp = await captureContext.newCDPSession(page);
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        const offscreen = targetInfos.find((t) => t.url.endsWith('/offscreenWindow.html'));
+        if (!offscreen) throw new Error('offscreen document not found');
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: offscreen.targetId, flatten: false });
+        let lastId = 0;
+        return (expression: string) =>
+            new Promise<unknown>((resolve) => {
+                const id = ++lastId;
+                const onMessage = (e: { sessionId?: string; message: string }) => {
+                    const m = JSON.parse(e.message);
+                    if (e.sessionId !== sessionId || m.id !== id) return;
+                    cdp.off('Target.receivedMessageFromTarget', onMessage);
+                    resolve(m.result?.result?.value);
+                };
+                cdp.on('Target.receivedMessageFromTarget', onMessage);
+                cdp.send('Target.sendMessageToTarget', {
+                    sessionId,
+                    message: JSON.stringify({
+                        id,
+                        method: 'Runtime.evaluate',
+                        params: { expression, returnByValue: true },
+                    }),
+                });
+            });
+    }
+
+    // Microphone is opt-in per window. A new window must not reopen the mic the previous window
+    // used, even when its tab capture fails (chrome:// pages, New Tab, Web Store).
+    test('a new window does not inherit Microphone from the previous window', async () => {
+        const first = await openViaAction();
+        await recordAcks(first.page);
+        await first.frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(first.page))[0]?.success, { timeout: 15_000 }).toBe(true);
+        const firstFrames = () =>
+            first.page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
+        await expect.poll(firstFrames, { timeout: 15_000 }).toBeGreaterThanOrEqual(10);
+
+        // Record the offscreen document's getUserMedia calls from here on
+        const offscreen = await offscreenEvaluator(first.seedPage);
+        await offscreen(`(() => {
+            window.__gumCalls = [];
+            const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = (c) => {
+                window.__gumCalls.push(JSON.stringify(c));
+                return original(c);
+            };
+        })()`);
+
+        await first.page.close();
+        // Keep seedPage open until the end: the CDP session above lives on it
+
+        // Second click. Tab capture fails here (see the Tab→Mic test), as it does on chrome:// pages.
+        const second = await openViaAction();
+        await recordAcks(second.page);
+        await second.frame.locator('canvas').first().waitFor({ state: 'attached' });
+        // Long enough for offscreen's local retry and its first recovery round trip (500 ms backoff)
+        await second.page.waitForTimeout(4000);
+
+        const calls = (await offscreen('window.__gumCalls')) as string[];
+        expect(calls.filter((c) => c === JSON.stringify({ audio: true }))).toEqual([]);
+        expect(
+            await second.page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount),
+        ).toBe(0);
+        expect((await captureSelect(second.frame))?.value).toBe('tab');
+
+        await second.page.close();
+        await second.seedPage.close();
+        await first.seedPage.close();
+    });
+
     test('microphone permission failure emits failure ack and re-enables the dropdown', async () => {
         const page = await captureContext.newPage();
         const errors = collectErrors(page);
@@ -2238,6 +2625,27 @@ test.describe('capture source live switching', () => {
         expectNoUnexpectedErrors(errors, [denial]);
 
         await page.close();
+    });
+
+    // In this describe because it needs the offscreen document, which only the extension action creates
+    test('Toggle Fullscreen goes through the offscreen document and toggles the animation window', async () => {
+        // sandbox → animation window relay → chrome.runtime → offscreen document → chrome.runtime →
+        // animation window requestFullscreen(). A real click: fullscreen needs the user activation,
+        // which the click in the sandbox iframe gives the animation window too.
+        const { seedPage, page, frame, errors } = await openViaAction();
+        const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
+        const button = guiRow(frame, 'Toggle Fullscreen').locator('.property-name');
+        expect(await isFullscreen()).toBe(false);
+
+        await button.click();
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+
+        await button.click();
+        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
     });
 
     // Last in this block: it restarts the shared context's service worker.

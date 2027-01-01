@@ -76,11 +76,13 @@ function scheduleRecovery(): void {
 
     if (streamRetryCount > MAX_STREAM_RETRIES) {
         recoveryState = 'idle';
+        // biome-ignore lint/suspicious/noConsole: permanent capture loss must be visible in the offscreen console
         console.error(`Stream recovery failed after ${MAX_STREAM_RETRIES} attempts, giving up`);
         return;
     }
 
     const delay = BASE_RETRY_DELAY_MS * 2 ** (streamRetryCount - 1);
+    // biome-ignore lint/suspicious/noConsole: recovery attempts should be traceable when debugging capture drops
     console.warn(`Stream recovery attempt ${streamRetryCount}/${MAX_STREAM_RETRIES}, retrying in ${delay}ms`);
 
     retryTimeoutId = setTimeout(() => {
@@ -139,6 +141,10 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             break;
         }
         case messageAction.stopStream: {
+            // Background stopped this capture (window closed, or a source switch that sends its own
+            // initiate-stream next). Forget the source so the next window's startStream can't
+            // reopen the mic through the retry and recovery paths: each window starts on Tab.
+            lastCaptureSource = captureSource.tab;
             stopStream();
             break;
         }

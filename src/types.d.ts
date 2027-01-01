@@ -1,4 +1,18 @@
 declare module 'butterchurn' {
+    export interface ButterchurnVisualizer {
+        loadPreset(preset: unknown, blendTime: number): void;
+        setRendererSize(width: number, height: number): void;
+        render(opts: {
+            elapsedTime: number;
+            audioLevels: {
+                timeByteArray: Uint8Array;
+                timeByteArrayL: Uint8Array;
+                timeByteArrayR: Uint8Array;
+            };
+            width: number;
+        }): void;
+    }
+
     const butterchurn: {
         createVisualizer(
             audioContext: AudioContext | null,
@@ -11,19 +25,7 @@ declare module 'butterchurn' {
                 pixelRatio?: number;
                 textureRatio?: number;
             },
-        ): {
-            loadPreset(preset: unknown, blendTime: number): void;
-            setRendererSize(width: number, height: number): void;
-            render(opts: {
-                elapsedTime: number;
-                audioLevels: {
-                    timeByteArray: Uint8Array;
-                    timeByteArrayL: Uint8Array;
-                    timeByteArrayR: Uint8Array;
-                };
-                width: number;
-            }): void;
-        };
+        ): ButterchurnVisualizer;
     };
     export default butterchurn;
 }
@@ -57,8 +59,8 @@ declare module 'dat.gui' {
     export type GUIFolder = GUI;
 
     export class GUIController {
-        onChange(fn: (value: unknown) => void): GUIController;
-        onFinishChange(fn: (value: unknown) => void): GUIController;
+        onChange<T = unknown>(fn: (value: T) => void): GUIController;
+        onFinishChange<T = unknown>(fn: (value: T) => void): GUIController;
         setValue(value: unknown): GUIController;
         getValue(): unknown;
         name(name: string): GUIController;
