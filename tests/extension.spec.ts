@@ -1406,6 +1406,141 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     await page.close();
 });
 
+test('a new capture checks for sound again: capture moved to a silent tab gets the "no sound yet" hint', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+    const loud = { timeByteArray: new Array(256).fill(200) };
+
+    // The first tab plays sound: the check stops
+    await sendFrameViaRuntime(sw, loud, 0);
+    // Capture moves to another tab (icon click, Ctrl+Q) or restarts: offscreen says audio started
+    const beforeStart = await sw.evaluate(() => Date.now());
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'animation', action: 'audio-started' }));
+    // A frame with sound from the old capture (still in flight) doesn't count
+    await sw.evaluate(
+        (timestamp) =>
+            chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
+            }),
+        beforeStart - 50,
+    );
+    // The 5 s count starts at the first frame captured after the window got audio-started: 2 s margin
+    await sendFrameViaRuntime(sw, silence, 7000);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toHaveText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
+    );
+    // Sound from the new tab removes it
+    await sendFrameViaRuntime(sw, loud, 0);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('clicking the audio notice, or dismissing it by mouse or keyboard, leaves the keyboard shortcuts working', async () => {
+    // The notice lives in the animation window, the shortcuts in the sandbox iframe: keyboard focus must
+    // end up back in the iframe.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const order = Object.values(sceneNames);
+    const start = order.indexOf(LIGHT_SCENE);
+    const stepRight = async (expected: string) => {
+        await frame.locator('body').evaluate((body) => {
+            for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+        });
+        await page.keyboard.press('ArrowRight');
+        await expect.soft.poll(() => selectedSceneInUi(frame)).toBe(expected);
+        // Soft, so the later cases are checked too when an earlier one fails
+        if ((await selectedSceneInUi(frame)) !== expected) return;
+        await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
+    };
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+    );
+    await expect(notice).toBeVisible();
+
+    // A click on the notice's text
+    await notice.locator('span').click();
+    await stepRight(order[start + 1]);
+
+    // Dismissing it with ×
+    await notice.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(notice).toHaveCount(0);
+    await stepRight(order[start + 2]);
+
+    // Dismissing it from the keyboard: Tab to × (focus moves to the top page), then Enter
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+    );
+    await notice.getByRole('button', { name: 'Dismiss' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(notice).toHaveCount(0);
+    await stepRight(order[start + 3]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('the audio notice does not cover the settings panel, also in narrow windows', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    // The longest notice text
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'tab-capture-failed' }),
+    );
+    await expect(notice).toBeVisible();
+    for (const width of [1600, 1100, 800, 600]) {
+        await page.setViewportSize({ width, height: 700 });
+        // The panel is in the iframe, which fills the window, so both boxes are in window coordinates
+        await expect.soft
+            .poll(
+                async () => {
+                    const n = await notice.boundingBox();
+                    const p = await frame.locator('.dg.main').first().boundingBox();
+                    return n && p ? { clearOfPanel: n.x + n.width <= p.x, readable: n.width >= 200 } : null;
+                },
+                { message: `${width} px wide window` },
+            )
+            .toEqual({ clearOfPanel: true, readable: true });
+    }
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('in a tiny window (or at high zoom) the audio notice stays on screen and its × dismisses it', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const close = notice.getByRole('button', { name: 'Dismiss' });
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'tab-capture-failed' }),
+    );
+    await expect(notice).toBeVisible();
+    // 220 CSS px: a small window, or a 1100 px one at 500 % zoom
+    const width = 220;
+    await page.setViewportSize({ width, height: 700 });
+    const onScreen = (box: { x: number; width: number } | null) => !!box && box.x >= 0 && box.x + box.width <= width;
+    await expect
+        .poll(async () => ({
+            notice: onScreen(await notice.boundingBox()),
+            close: onScreen(await close.boundingBox()),
+        }))
+        .toEqual({ notice: true, close: true });
+    await close.click();
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
