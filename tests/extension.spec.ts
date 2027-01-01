@@ -4547,6 +4547,41 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('after a service-worker restart, switching the capture source before any click keeps audio', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { seedTabId, page, frame } = await b.openVisualizer();
+            await recordAcks(page);
+            await b.restartWorker();
+
+            // Tab → Microphone: the mic starts and its audio reaches the window
+            await pickCaptureSource(frame, 'microphone');
+            await expect
+                .poll(async () => (await readAcks(page)).at(-1), { timeout: 15_000 })
+                .toMatchObject({ success: true, activeSource: 'microphone' });
+            const frames = () =>
+                page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
+            await expect.poll(frames, { timeout: 15_000 }).toBeGreaterThanOrEqual(10);
+
+            // Microphone → Tab: back to the tab the window was opened for
+            await expect.poll(async () => (await captureSelect(frame))?.disabled, { timeout: 15_000 }).toBe(false);
+            await b.inWorker(`(() => {
+                globalThis.__streamIdRequests = [];
+                chrome.tabCapture.getMediaStreamId = async (o) => {
+                    globalThis.__streamIdRequests.push(o.targetTabId);
+                    return 'fake-stream-' + o.targetTabId;
+                };
+            })()`);
+            await pickCaptureSource(frame, 'tab');
+            await expect
+                .poll(async () => (await readAcks(page)).at(-1), { timeout: 15_000 })
+                .toMatchObject({ success: true, activeSource: 'tab' });
+            expect((await b.streamIdRequests())[0]).toBe(seedTabId);
+        } finally {
+            await b.close();
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();

@@ -222,7 +222,7 @@ export default defineBackground(() => {
      * this extension is capturing; if none is found, the source may be the microphone or a failed
      * capture: sourceUnknown is set and clicks only focus.
      */
-    async function adoptOpenWindows(): Promise<void> {
+    async function adoptOpenWindows(savedOnly = false): Promise<void> {
         try {
             const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
             const windowOf = (page: string) =>
@@ -230,9 +230,10 @@ export default defineBackground(() => {
                     ?.windowId;
             const visualizerWindowId = windowOf('animationWindow.html');
             if (visualizerWindowId === undefined) return;
+            const saved = await savedState();
+            if (savedOnly && saved?.animationWindowId !== visualizerWindowId) return;
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
-            const saved = await savedState();
             if (saved?.animationWindowId === visualizerWindowId) {
                 ({ tabId, activeCaptureSource, streaming } = saved);
                 return;
@@ -253,10 +254,17 @@ export default defineBackground(() => {
         }
     }
 
+    // A restarted worker first takes back the visualizer and its saved state; events wait for that.
+    let stateRestored = false;
+    const stateReady = adoptOpenWindows(true).finally(() => {
+        stateRestored = true;
+    });
+
     // Set while a click is being handled, so a double click cannot open two windows.
     let actionInFlight = false;
 
     chrome.action.onClicked.addListener(async (tab) => {
+        await stateReady;
         if (actionInFlight) {
             await focusAnimationWindow();
             return;
@@ -336,7 +344,7 @@ export default defineBackground(() => {
         }
     }
 
-    chrome.runtime.onMessage.addListener((message: BackgroundMessage, _sender, sendResponse) => {
+    chrome.runtime.onMessage.addListener(function onMessage(message: BackgroundMessage, sender, sendResponse) {
         // Offscreen tells the animation window that capture started; the problem is over.
         if (message.action === messageAction.audioStarted) {
             currentAudioProblem = null;
@@ -344,6 +352,11 @@ export default defineBackground(() => {
         }
         // Only handle messages targeted at background
         if (message.target !== messageTarget.background) {
+            return;
+        }
+        // A restarted worker handles it once its state is back (stateReady)
+        if (!stateRestored && message.action !== messageAction.getAudioProblem) {
+            stateReady.then(() => onMessage(message, sender, sendResponse));
             return;
         }
 
@@ -522,7 +535,8 @@ export default defineBackground(() => {
     }
 
     // Listen for windows being closed and handle both settings and animation windows
-    chrome.windows.onRemoved.addListener((windowId) => {
+    chrome.windows.onRemoved.addListener(async (windowId) => {
+        await stateReady;
         if (windowId === settingsWindowId) {
             settingsWindowId = null;
             const sourceForSandbox = restartInFlight ? priorCaptureSource : activeCaptureSource;
