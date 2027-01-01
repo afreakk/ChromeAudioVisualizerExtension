@@ -29,6 +29,8 @@ export enum messageAction {
     getAudioProblem = 'get-audio-problem',
     captureEnded = 'capture-ended',
     captureSourceChanged = 'capture-source-changed',
+    getButterchurnPreset = 'get-butterchurn-preset',
+    butterchurnPresetPlaying = 'butterchurn-preset-playing',
     // Background's capture state, kept by the offscreen document for a restarted service worker
     saveCaptureState = 'save-capture-state',
     getCaptureState = 'get-capture-state',

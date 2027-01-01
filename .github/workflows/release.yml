@@ -110,11 +110,18 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           cp -r .output/chrome-mv3 "$RUNNER_TEMP/tested"
+          # Zip entry dates = commit time (wxt.config.ts reads it): reproducible, and set
+          # explicitly so a Nix devShell's SOURCE_DATE_EPOCH (1980-01-01) can't leak in.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           pnpm run zip
           zip=".output/audiovisualizer-$VERSION-chrome.zip"
           mkdir "$RUNNER_TEMP/zipped"
           unzip -q "$zip" -d "$RUNNER_TEMP/zipped"
           diff -r "$RUNNER_TEMP/tested" "$RUNNER_TEMP/zipped"
+          # Every entry needs a valid MS-DOS date; wxt.config.ts fixes zero-zip's "1980-00-00".
+          python3 -c 'import datetime, sys, zipfile
+          for i in zipfile.ZipFile(sys.argv[1]).infolist(): datetime.datetime(*i.date_time)' "$zip"
           mkdir dist
           cp "$zip" dist/
           name=$(basename "$zip")
