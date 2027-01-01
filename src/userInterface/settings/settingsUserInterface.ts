@@ -23,6 +23,9 @@ import { loadSettings, saveSettings } from '@/src/utils/settings';
 import { SettingsWindowEvent } from './events/SettingsWindowEvent';
 import { setSceneSettings } from './settingsManager';
 
+/** The scene running in the animation window, and the settings it runs with. */
+export type RunningScene = { sceneName: string; sceneSettings: ISceneSetting };
+
 // Scene cycling: the settings UI moves to the next built-in scene every N seconds. Custom (saved)
 // scenes are not part of the cycle; from a custom scene it moves on from that scene's base scene.
 // The timer lives here because only one SettingsUserInterface is active at a time: the embedded one
@@ -103,7 +106,22 @@ export class SettingsUserInterface {
         }
         this.pendingRestartNonce = null;
         this.setCaptureSourceDisabled(false);
+        this.mirrorCaptureSource(activeSource);
 
+        if (success === false) {
+            // biome-ignore lint/suspicious/noConsole: restart failures should be visible without opening background logs
+            console.warn('Capture source restart failed; dropdown mirrors background state');
+        }
+    }
+
+    /** Background changed the source on its own (the mic track ended). A pending restart's ack
+     *  comes later and wins. */
+    private handleCaptureSourceChanged(activeSource: unknown): void {
+        if (this.pendingRestartNonce !== null) return;
+        this.mirrorCaptureSource(activeSource);
+    }
+
+    private mirrorCaptureSource(activeSource: unknown): void {
         const next: captureSource =
             activeSource === captureSource.microphone ? captureSource.microphone : captureSource.tab;
         // Mirror background state without firing onChange (which would start a new restart).
@@ -116,11 +134,6 @@ export class SettingsUserInterface {
                 const select = this.captureSourceController.domElement.querySelector('select');
                 if (select) (select as HTMLSelectElement).value = next;
             }
-        }
-
-        if (success === false) {
-            // biome-ignore lint/suspicious/noConsole: restart failures should be visible without opening background logs
-            console.warn('Capture source restart failed; dropdown mirrors background state');
         }
     }
 
@@ -135,6 +148,8 @@ export class SettingsUserInterface {
                 } | null;
                 if (m?.action === messageAction.restartCaptureAck) {
                     this.handleRestartCaptureAck(m.nonce, m.success, m.activeSource);
+                } else if (m?.action === messageAction.captureSourceChanged) {
+                    this.handleCaptureSourceChanged(m.activeSource);
                 }
             };
             chrome.runtime.onMessage.addListener(this.runtimeAckListener);
@@ -146,16 +161,27 @@ export class SettingsUserInterface {
                     success?: unknown;
                     activeSource?: unknown;
                 } | null;
-                if (data?.action !== messageAction.restartCaptureAck) return;
+                if (
+                    data?.action !== messageAction.restartCaptureAck &&
+                    data?.action !== messageAction.captureSourceChanged
+                )
+                    return;
                 const trustedOrigin = window.sandboxEventMessageHolder?.origin;
                 if (!trustedOrigin || event.origin !== trustedOrigin) return;
-                this.handleRestartCaptureAck(data.nonce, data.success, data.activeSource);
+                if (data.action === messageAction.captureSourceChanged) {
+                    this.handleCaptureSourceChanged(data.activeSource);
+                } else {
+                    this.handleRestartCaptureAck(data.nonce, data.success, data.activeSource);
+                }
             };
             window.addEventListener('message', this.windowAckListener);
         }
     }
-    public buildScene() {
-        this.gui = new dat.GUI();
+    /** `running`: the scene already running, when the UI is rebuilt for it (settings pop-out opened or
+     *  closed). If it is the selected scene, the UI shows its settings and leaves it running. */
+    public buildScene(running?: RunningScene) {
+        // dat.gui defaults to 245 px, which cuts off many labels
+        this.gui = new dat.GUI({ width: 300 });
         // Using the panel (dragging a slider, typing a name, scrolling) restarts the countdown, so a
         // scene switch never rebuilds the Scene Settings folder under the user's hands. Only while this
         // UI owns the countdown: a stale second panel (base bug) must not take it over
@@ -179,9 +205,14 @@ export class SettingsUserInterface {
                                 messageAction.openSettingsWindow,
                             );
 
-                            window.sandboxEventMessageHolder?.source?.postMessage(openSettingsWindowEvent.toMessage(), {
-                                targetOrigin: window.sandboxEventMessageHolder.origin,
-                            });
+                            // The pop-out shows the running scene's settings (background passes them on)
+                            const running = this.currentBaseScene
+                                ? { sceneName: this.currentBaseScene, sceneSettings: this.currentSettings }
+                                : {};
+                            window.sandboxEventMessageHolder?.source?.postMessage(
+                                { ...openSettingsWindowEvent.toMessage(), ...running },
+                                { targetOrigin: window.sandboxEventMessageHolder.origin },
+                            );
                         },
                     },
                     'openInWindow',
@@ -284,7 +315,7 @@ export class SettingsUserInterface {
 
         this.sceneFolder.open();
 
-        this.setScene(selection.selectedSceneName);
+        this.setScene(selection.selectedSceneName, running);
     }
     private toggleFullScreen() {
         const fullScreenEventMessage = new GenericEvent(messageTarget.animation, messageAction.toggleFullScreen);
@@ -395,8 +426,14 @@ export class SettingsUserInterface {
         if (select instanceof HTMLSelectElement) select.value = next;
     }
 
-    private setScene(sceneKey: string) {
-        const settings = this.buildSettings(sceneKey);
+    private setScene(sceneKey: string, running?: RunningScene) {
+        const settings = this.buildSettings(sceneKey, running);
+        // Already running with these settings: rebuilding it would lose them (and Butterchurn's preset).
+        // The pop-out opened or closed: this UI is new, so start its scene-cycle countdown here too
+        if (settings === running?.sceneSettings) {
+            this.restartCycleTimer();
+            return;
+        }
         const baseScene = this.currentBaseScene ?? sceneKey;
         const sceneEventMessage = new SetSceneEvent(
             messageTarget.animation,
@@ -417,7 +454,7 @@ export class SettingsUserInterface {
         this.restartCycleTimer();
     }
 
-    private buildSettings(sceneKey: string): ISceneSetting {
+    private buildSettings(sceneKey: string, running?: RunningScene): ISceneSetting {
         for (const cleanup of this.sceneCleanups) cleanup();
         this.sceneCleanups = [];
 
@@ -452,6 +489,9 @@ export class SettingsUserInterface {
                 return {};
             }
             settings = entry.createDefaultSettings();
+        }
+        if (running?.sceneName === baseSceneName && Object.keys(running.sceneSettings).length > 0) {
+            settings = running.sceneSettings;
         }
 
         this.currentBaseScene = baseSceneName;

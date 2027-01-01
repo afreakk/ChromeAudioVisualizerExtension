@@ -137,7 +137,11 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             const initialSource =
                 closeMessage.source === captureSource.microphone ? captureSource.microphone : captureSource.tab;
             settingsUserInterface = new SettingsUserInterface(false, initialSource);
-            settingsUserInterface.buildScene();
+            settingsUserInterface.buildScene(
+                currentSceneName
+                    ? { sceneName: currentSceneName, sceneSettings: sceneManager.currentSettings }
+                    : undefined,
+            );
             break;
         }
 
