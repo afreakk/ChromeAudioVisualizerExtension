@@ -4814,6 +4814,17 @@ function backToBackRepeats(sequence: string[]): string[] {
     return sequence.filter((name, i) => i > 0 && name === sequence[i - 1]);
 }
 
+/** Stop the running scene's own preset timer (every 20 s by default), so only the test's faked cycles
+ *  change the current preset. A real cycle between a faked one and a button click makes the button
+ *  act on that random preset instead (seen on slow CI). */
+async function stopPresetCycling(page: Page) {
+    await postToSandbox(page, {
+        target: 'animation',
+        action: 'set-scene-settings',
+        sceneSettings: { preset: FAV_A, blendLength: 0, cycleSeconds: 20, cyclePresets: false },
+    });
+}
+
 /** The read-only favourites count in `target`'s Butterchurn settings. */
 function favouritesCount(target: Page | Frame | FrameLocator) {
     return target
@@ -4912,6 +4923,7 @@ test('butterchurn favourites: add/remove buttons in the embedded UI update the s
     const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
     const sandbox = getSandboxFrame(page);
     await expect(favouritesCount(sandbox)).toHaveValue('0');
+    await stopPresetCycling(page);
 
     // Make each preset current the way auto-cycling does, then press the buttons as a user does
     await expectDropdownFollowsCycle(sandbox, FAV_A);
@@ -4958,6 +4970,7 @@ test('butterchurn favourites set in the pop-out settings window drive the runnin
     const popupErrors = collectErrors(popup);
     await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
     await expect(favouritesCount(popup)).toHaveValue('0');
+    await stopPresetCycling(page);
 
     await expectDropdownFollowsCycle(popup, FAV_A);
     await clickGuiButton(popup, 'Add Current Preset to Favourites');
@@ -5004,6 +5017,7 @@ test('butterchurn favourites: a stored list with unknown or malformed entries do
     const sandbox = getSandboxFrame(second.page);
     // "Only Favourites" is still on from the first seed
     await expect(favouritesCount(sandbox)).toHaveValue('0 (need 2 to cycle them)');
+    await stopPresetCycling(second.page);
     await expectDropdownFollowsCycle(sandbox, FAV_C);
     await clickGuiButton(sandbox, 'Add Current Preset to Favourites');
     await expect.poll(() => storedFavourites(second.page)).toEqual([FAV_C]);
