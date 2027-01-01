@@ -451,6 +451,8 @@ export default defineBackground(() => {
                         // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
                         console.warn('Could not focus the settings window; opening a new one:', error);
                         if (settingsWindowId === openId) settingsWindowId = null;
+                        // If it still exists, close it: untracked, it would outlive the visualizer
+                        await chrome.windows.remove(openId).catch(() => {});
                     }
                 }
                 const urlSource = restartInFlight ? priorCaptureSource : activeCaptureSource;

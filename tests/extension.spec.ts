@@ -1071,6 +1071,7 @@ test('an open request restores a minimized pop-out, keeps a maximized one, and o
         page.evaluate(() =>
             chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }).catch(() => {}),
         );
+    const popupWindows = () => sw.evaluate(() => chrome.windows.getAll({ windowTypes: ['popup'] }));
     type Stubs = { __restore: () => void; __updates: unknown[]; __state: string | null; __failUpdate: boolean };
     // A bare X server has no window manager to minimize windows: stub the state background reads, and
     // record the updates it makes (optionally failing the next one)
@@ -1126,9 +1127,10 @@ test('an open request restores a minimized pop-out, keeps a maximized one, and o
         });
         await request();
         const newPopup = await reopened;
-        // Background tracks the new one: closing the old one changes nothing, closing the new one
-        // brings the embedded panel back
-        await popup.close();
+        // The old window, if still there, is closed (untracked, it would outlive the visualizer), without
+        // bringing the embedded panel back; background tracks the new one
+        await expect.poll(() => popup.isClosed()).toBe(true);
+        await expect.poll(async () => (await popupWindows()).length).toBe(1);
         await page.waitForTimeout(500);
         await expect(frame.locator('.dg.main')).toHaveCount(0);
         await newPopup.close();
@@ -3018,7 +3020,10 @@ test('cycle scenes: a close-settings-window without a pop-out replaces the embed
     });
     const { page, frame, errors } = await openAnimationPage();
     await countSceneBuilds(page);
-    // close-settings-window without a pop-out (as after a visualizer reload) rebuilds the embedded UI in place
+    // close-settings-window without a pop-out (as after a visualizer reload) rebuilds the embedded UI in place.
+    // The one-countdown-per-page guard in settingsUserInterface.ts (cycleTimerOwner) is now untested
+    // defence-in-depth: no path builds a second settings UI in one page any more, and the class is bundled
+    // into the sandbox chunk, out of a test's reach.
     await postToSandbox(page, { target: 'animation', action: 'close-settings-window' });
     await page.waitForTimeout(500);
     await expect(frame.locator('.dg.main')).toHaveCount(1);
