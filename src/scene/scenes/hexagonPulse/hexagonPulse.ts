@@ -28,6 +28,11 @@ export class HexagonPulse implements IScene {
     private settings: HexagonPulseSetting = new HexagonPulseSetting();
     private hexagons: Hexagon[] = [];
     private stars: Star[] = [];
+    // What the grid and stars were last built with. Not this.settings: the embedded settings panel changes
+    // that object in place before it sends it, so it already holds the new values.
+    private builtTileSize = NaN;
+    private builtNumLayers = NaN;
+    private builtStarCount = NaN;
     private rotation: number = 0;
     private volume: number = 0;
 
@@ -50,6 +55,8 @@ export class HexagonPulse implements IScene {
 
     private buildHexagonGrid(): void {
         this.hexagons = [];
+        this.builtTileSize = this.settings.tileSize;
+        this.builtNumLayers = this.settings.numLayers;
         const size = this.settings.tileSize;
         let index = 0;
 
@@ -95,6 +102,7 @@ export class HexagonPulse implements IScene {
     private buildStarfield(): void {
         if (!this.canvas) return;
         this.stars = [];
+        this.builtStarCount = this.settings.starCount;
         for (let i = 0; i < this.settings.starCount; i++) {
             this.stars.push({
                 x: (Math.random() - 0.5) * this.canvas.width,
@@ -119,9 +127,9 @@ export class HexagonPulse implements IScene {
 
     updateSettings(settings: HexagonPulseSetting): void {
         const needsRebuild =
-            settings.tileSize !== this.settings.tileSize ||
-            settings.numLayers !== this.settings.numLayers ||
-            settings.starCount !== this.settings.starCount;
+            settings.tileSize !== this.builtTileSize ||
+            settings.numLayers !== this.builtNumLayers ||
+            settings.starCount !== this.builtStarCount;
         this.settings = settings;
         if (needsRebuild) {
             this.buildHexagonGrid();
