@@ -1013,6 +1013,49 @@ test('a double click on "Open settings in Window" opens one pop-out; another ope
     await page.close();
 });
 
+test('a visualizer reload while the pop-out is open leaves one embedded panel after the pop-out closes', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const popups = () => sw.evaluate(async () => (await chrome.windows.getAll({ windowTypes: ['popup'] })).length);
+    const openPopOut = async () => {
+        const opened = context.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+        const popup = await opened;
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        return popup;
+    };
+    // The reloaded visualizer builds its embedded panel again, next to the open pop-out
+    const reload = async () => {
+        await page.reload();
+        await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    };
+
+    // Closing the pop-out rebuilds the panel in place of the one the reload built
+    let popup = await openPopOut();
+    await reload();
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    // "Open settings in Window" on the reloaded panel focuses the pop-out and removes the panel
+    popup = await openPopOut();
+    await reload();
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    expect(await popups()).toBe(1);
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('the Show FPS checkbox shows and hides the FPS overlay, and the choice persists', async () => {
     // The checkbox (embedded UI) dispatches a show-fps-overlay CustomEvent in the sandbox and stores
     // showFps; the sandbox reads it back when the window opens.
@@ -2882,7 +2925,7 @@ test('cycle scenes waits for a half-typed scene name and a hidden page, not for 
     await page.close();
 });
 
-test('cycle scenes: a second settings UI in the same page does not double the rate', async () => {
+test('cycle scenes: a close-settings-window without a pop-out replaces the embedded UI and does not double the rate', async () => {
     await seedLocalStorage({
         selectedScene: JSON.stringify(sceneNames.SeventiesScene),
         cycleScenes: 'true',
@@ -2890,17 +2933,18 @@ test('cycle scenes: a second settings UI in the same page does not double the ra
     });
     const { page, frame, errors } = await openAnimationPage();
     await countSceneBuilds(page);
-    // close-settings-window without a pop-out builds a second embedded UI next to the first (base bug)
+    // close-settings-window without a pop-out (as after a visualizer reload) rebuilds the embedded UI in place
     await postToSandbox(page, { target: 'animation', action: 'close-settings-window' });
-    await expect(frame.locator('.dg.main')).toHaveCount(2);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
 
     const windowMs = CYCLE_TEST_MS * 4;
     const before = await scenesBuilt(page);
     await page.waitForTimeout(windowMs);
     const builds = (await scenesBuilt(page)) - before;
     // One countdown: at most one build per interval (+1 in flight); two would build about twice as many
-    expect(builds, 'scene builds with two settings UIs').toBeGreaterThanOrEqual(2);
-    expect(builds, 'scene builds with two settings UIs').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
+    expect(builds, 'scene builds after the rebuild').toBeGreaterThanOrEqual(2);
+    expect(builds, 'scene builds after the rebuild').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
 
     expectNoUnexpectedErrors(errors);
     await page.close();

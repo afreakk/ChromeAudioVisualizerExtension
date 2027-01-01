@@ -149,6 +149,8 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             const closeMessage = message.data as { source?: unknown };
             const initialSource =
                 closeMessage.source === captureSource.microphone ? captureSource.microphone : captureSource.tab;
+            // A reload of this window while the pop-out was open built a panel already: replace it
+            settingsUserInterface.destroy();
             settingsUserInterface = new SettingsUserInterface(false, initialSource);
             settingsUserInterface.buildScene(
                 currentSceneName

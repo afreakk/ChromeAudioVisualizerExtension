@@ -430,6 +430,12 @@ export default defineBackground(() => {
                     // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
                     console.warn('Could not focus the settings window:', error);
                 });
+                // The embedded panel goes while the pop-out is open (a visualizer reload brings it back)
+                chrome.runtime
+                    .sendMessage(
+                        new SettingsWindowEvent(messageTarget.animation, messageAction.openSettingsWindow).toMessage(),
+                    )
+                    .catch(() => {});
                 return;
             }
             (async () => {
