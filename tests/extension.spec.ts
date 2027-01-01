@@ -4377,7 +4377,7 @@ test.describe('capture source live switching', () => {
 
     /** Own browser for a test that restarts the service worker: Playwright cannot evaluate in a
      *  restarted worker, which would break later tests. Background errors fail the test as usual. */
-    async function launchRestartableBrowser() {
+    async function launchRestartableBrowser(knownErrors: KnownBackgroundError[] = []) {
         const ctx = await chromium.launchPersistentContext('', {
             headless: false,
             args: [
@@ -4392,18 +4392,21 @@ test.describe('capture source live switching', () => {
         });
         await ctx.addInitScript(startOnScene, LIGHT_SCENE);
         const id = (await getServiceWorker(ctx)).url().split('/')[2];
-        const watcher = await watchBackgroundErrors(ctx, id, CAPTURE_CONTEXT_BACKGROUND_ERRORS);
+        const watcher = await watchBackgroundErrors(ctx, id, [...CAPTURE_CONTEXT_BACKGROUND_ERRORS, ...knownErrors]);
         // An extension page that outlives the visualizer: wakes the worker, sends what offscreen would
         const probe = await ctx.newPage();
         await probe.goto(`chrome-extension://${id}/options.html`);
         const browserCdp = await (ctx.browser() as NonNullable<ReturnType<typeof ctx.browser>>).newBrowserCDPSession();
         let lastId = 0;
 
-        /** Evaluate `expression` in the running service worker (awaited, returned by value). */
-        const inWorker = async (expression: string): Promise<unknown> => {
+        /** Evaluate `expression` in the first extension target `isTarget` picks (awaited, returned by value). */
+        const evaluateIn = async (
+            isTarget: (t: { type: string; url: string }) => boolean,
+            expression: string,
+        ): Promise<unknown> => {
             const { targetInfos } = await browserCdp.send('Target.getTargets');
-            const target = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(id));
-            if (!target) throw new Error('service worker target not found');
+            const target = targetInfos.find(isTarget);
+            if (!target) throw new Error('target not found');
             const { sessionId } = await browserCdp.send('Target.attachToTarget', {
                 targetId: target.targetId,
                 flatten: false,
@@ -4431,6 +4434,9 @@ test.describe('capture source live switching', () => {
             if (message.error || message.result?.exceptionDetails) throw new Error(JSON.stringify(message));
             return message.result?.result?.value;
         };
+        /** Evaluate in the running service worker. */
+        const inWorker = (expression: string) =>
+            evaluateIn((t) => t.type === 'service_worker' && t.url.includes(id), expression);
 
         /** Stop the worker as Chrome does when it idles out; `wake` starts a new one with a message. */
         const restartWorker = async ({ wake = true } = {}) => {
@@ -4475,20 +4481,37 @@ test.describe('capture source live switching', () => {
             return { seedPage, seedTabId, page, frame };
         };
 
-        /** From here on, record the tab ids the worker asks stream ids for; none is granted. Also
-         *  reports `audibleTabId` (if given) as the one audible tab. */
-        const recordStreamIdRequests = (audibleTabId?: number) =>
-            inWorker(`(() => {
+        /** From here on, record the tab ids the worker asks stream ids for. With `open`, each gets a
+         *  stream id and offscreen opens it (from the fake device), as real ones open; otherwise none
+         *  is answered. Also reports `audibleTabId` (if given) as the one audible tab. */
+        const recordStreamIdRequests = async ({
+            audibleTabId,
+            open = false,
+        }: {
+            audibleTabId?: number;
+            open?: boolean;
+        } = {}) => {
+            if (open) {
+                await evaluateIn(
+                    (t) => t.url === `chrome-extension://${id}/offscreenWindow.html`,
+                    `(() => {
+                        const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+                        navigator.mediaDevices.getUserMedia = () => real({ audio: true });
+                    })()`,
+                );
+            }
+            await inWorker(`(() => {
                 globalThis.__streamIdRequests = [];
                 chrome.tabCapture.getMediaStreamId = (o) => {
                     globalThis.__streamIdRequests.push(o.targetTabId);
-                    return new Promise(() => {});
+                    return ${open} ? Promise.resolve('fake-stream-' + o.targetTabId) : new Promise(() => {});
                 };
                 const query = chrome.tabs.query.bind(chrome.tabs);
                 if (${audibleTabId ?? 'undefined'} !== undefined) {
                     chrome.tabs.query = async (q) => (q.audible ? [await chrome.tabs.get(${audibleTabId})] : query(q));
                 }
             })()`);
+        };
         const streamIdRequests = async () =>
             JSON.parse((await inWorker('JSON.stringify(globalThis.__streamIdRequests)')) as string) as number[];
 
@@ -4581,11 +4604,14 @@ test.describe('capture source live switching', () => {
             await music.goto('about:blank');
             const musicTabId = await b.tabIdOf(music);
             await b.restartWorker();
-            await b.recordStreamIdRequests();
+            await b.recordStreamIdRequests({ open: true });
 
             await b.clickAction(musicTabId);
 
-            await expect.poll(b.streamIdRequests).toContain(musicTabId);
+            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+            // And nothing asks for the seed tab later
+            await music.waitForTimeout(1500);
+            expect(await b.streamIdRequests()).toEqual([musicTabId]);
         } finally {
             await b.close();
         }
@@ -4605,11 +4631,14 @@ test.describe('capture source live switching', () => {
             await music.goto('about:blank');
             const musicTabId = await b.tabIdOf(music);
             await b.restartWorker();
-            await b.recordStreamIdRequests();
+            await b.recordStreamIdRequests({ open: true });
 
             await b.clickAction(musicTabId);
 
-            await expect.poll(b.streamIdRequests).toContain(musicTabId);
+            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+            // And nothing asks for the seed tab later
+            await music.waitForTimeout(1500);
+            expect(await b.streamIdRequests()).toEqual([musicTabId]);
         } finally {
             await b.close();
         }
@@ -4659,7 +4688,7 @@ test.describe('capture source live switching', () => {
             const otherTabId = await b.tabIdOf(other);
             const visualizerTabId = await page.evaluate(async () => (await chrome.tabs.getCurrent())?.id as number);
             await b.restartWorker();
-            await b.recordStreamIdRequests(otherTabId);
+            await b.recordStreamIdRequests({ audibleTabId: otherTabId });
             // Ctrl+Q in the visualizer only focuses it (a worker that lost the window adopts it here)
             await b.clickAction(visualizerTabId);
 
@@ -4701,7 +4730,7 @@ test.describe('capture source live switching', () => {
             const otherTabId = await b.tabIdOf(other);
             const visualizerTabId = await page.evaluate(async () => (await chrome.tabs.getCurrent())?.id as number);
             await b.restartWorker();
-            await b.recordStreamIdRequests(otherTabId);
+            await b.recordStreamIdRequests({ audibleTabId: otherTabId });
             // Ctrl+Q in the visualizer only focuses it (a worker that lost the window adopts it here)
             await b.clickAction(visualizerTabId);
 
