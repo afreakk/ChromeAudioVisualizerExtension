@@ -1312,6 +1312,32 @@ test('the audio notice does not cover the settings panel, also in narrow windows
     await page.close();
 });
 
+test('in a tiny window (or at high zoom) the audio notice stays on screen and its × dismisses it', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const close = notice.getByRole('button', { name: 'Dismiss' });
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'tab-capture-failed' }),
+    );
+    await expect(notice).toBeVisible();
+    // 220 CSS px: a small window, or a 1100 px one at 500 % zoom
+    const width = 220;
+    await page.setViewportSize({ width, height: 700 });
+    const onScreen = (box: { x: number; width: number } | null) => !!box && box.x >= 0 && box.x + box.width <= width;
+    await expect
+        .poll(async () => ({
+            notice: onScreen(await notice.boundingBox()),
+            close: onScreen(await close.boundingBox()),
+        }))
+        .toEqual({ notice: true, close: true });
+    await close.click();
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('butterchurn stereo audio path builds, draws and logs no errors', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
