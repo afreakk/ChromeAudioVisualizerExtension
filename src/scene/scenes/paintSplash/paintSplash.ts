@@ -15,6 +15,9 @@ export class PaintSplash implements IScene {
     private audioData: NormalAudioDataDto;
     private settings: PaintSplashSetting = new PaintSplashSetting();
     private particles: SplashParticle[] = [];
+    // numSplashes the particles were last built with. Not this.settings: the embedded settings panel
+    // changes that object in place before it sends it, so it already holds the new value.
+    private builtNumSplashes = NaN;
     private rotationOffset: number = 0;
     private colorOffset: number = 0;
     private lastFrameTime: number = 0;
@@ -39,6 +42,7 @@ export class PaintSplash implements IScene {
 
     private initParticles(): void {
         this.particles = [];
+        this.builtNumSplashes = this.settings.numSplashes;
         for (let i = 0; i < this.settings.numSplashes; i++) {
             this.particles.push({
                 angle: (i / this.settings.numSplashes) * Math.PI * 2,
@@ -48,7 +52,7 @@ export class PaintSplash implements IScene {
     }
 
     updateSettings(settings: PaintSplashSetting): void {
-        const needsReinit = settings.numSplashes !== this.settings.numSplashes;
+        const needsReinit = settings.numSplashes !== this.builtNumSplashes;
         this.settings = settings;
         if (needsReinit) {
             this.initParticles();

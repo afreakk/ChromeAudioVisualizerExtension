@@ -17,6 +17,9 @@ export class FloatingCubes implements IScene {
     private audioData: NormalAudioDataDto;
     private settings: FloatingCubesSetting = new FloatingCubesSetting();
     private cubes: Cube[] = [];
+    // cubeCount the cubes were last built with. Not this.settings: the embedded settings panel changes
+    // that object in place before it sends it, so it already holds the new value.
+    private builtCubeCount = NaN;
     private cachedBgColor = { r: 0, g: 0, b: 0 };
     private cachedBorderColor = { r: 0, g: 0, b: 0 };
 
@@ -45,6 +48,7 @@ export class FloatingCubes implements IScene {
     private initCubes(): void {
         if (!this.canvas) return;
         this.cubes = [];
+        this.builtCubeCount = this.settings.cubeCount;
 
         for (let i = 0; i < this.settings.cubeCount; i++) {
             this.cubes.push({
@@ -64,7 +68,7 @@ export class FloatingCubes implements IScene {
     }
 
     updateSettings(settings: FloatingCubesSetting): void {
-        const needsReinit = settings.cubeCount !== this.settings.cubeCount;
+        const needsReinit = settings.cubeCount !== this.builtCubeCount;
         this.settings = settings;
         this.cacheColors();
         if (needsReinit) {
