@@ -115,6 +115,9 @@ jobs:
           mkdir "$RUNNER_TEMP/zipped"
           unzip -q "$zip" -d "$RUNNER_TEMP/zipped"
           diff -r "$RUNNER_TEMP/tested" "$RUNNER_TEMP/zipped"
+          # Every entry needs a valid MS-DOS date; wxt.config.ts fixes zero-zip's "1980-00-00".
+          python3 -c 'import datetime, sys, zipfile
+          for i in zipfile.ZipFile(sys.argv[1]).infolist(): datetime.datetime(*i.date_time)' "$zip"
           mkdir dist
           cp "$zip" dist/
           name=$(basename "$zip")
