@@ -20,6 +20,7 @@ type CaptureState = {
     tabId: number | null;
     activeCaptureSource: captureSource;
     streaming: boolean;
+    stoppedAfterTrackEnded: boolean;
 };
 
 function toCaptureSource(value: unknown): captureSource {
@@ -57,7 +58,13 @@ export default defineBackground(() => {
     /** Chrome stops an idle service worker, and this state lives in memory. Keep a copy in the
      *  offscreen document, which outlives the worker (read back in adoptOpenWindows). */
     function saveState(): void {
-        const state: CaptureState = { animationWindowId, tabId, activeCaptureSource, streaming };
+        const state: CaptureState = {
+            animationWindowId,
+            tabId,
+            activeCaptureSource,
+            streaming,
+            stoppedAfterTrackEnded,
+        };
         chrome.runtime
             .sendMessage({ target: messageTarget.offscreen, action: messageAction.saveCaptureState, state })
             .catch(() => {});
@@ -236,7 +243,7 @@ export default defineBackground(() => {
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
             if (saved?.animationWindowId === visualizerWindowId) {
-                ({ tabId, activeCaptureSource, streaming } = saved);
+                ({ tabId, activeCaptureSource, streaming, stoppedAfterTrackEnded } = saved);
                 return;
             }
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(

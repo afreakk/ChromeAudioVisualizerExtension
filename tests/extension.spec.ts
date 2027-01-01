@@ -4605,6 +4605,48 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('after the mic stopped and a service-worker restart, recovery does not capture a tab', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { page, frame } = await b.openVisualizer();
+            await recordAcks(page);
+            await pickCaptureSource(frame, 'microphone');
+            await expect
+                .poll(async () => (await readAcks(page)).at(-1)?.activeSource, { timeout: 15_000 })
+                .toBe('microphone');
+            // Mic frames flow, so offscreen's audio-started (which hides notices) has arrived
+            await expect
+                .poll(() => page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount))
+                .toBeGreaterThan(0);
+            // The mic track ends (unplugged): background stops capture and must not start one on its own
+            await b.probe.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'mic-ended');
+            const other = await b.ctx.newPage();
+            await other.goto('about:blank');
+            const otherTabId = await b.tabIdOf(other);
+            const visualizerTabId = await page.evaluate(async () => (await chrome.tabs.getCurrent())?.id as number);
+            await b.restartWorker();
+            await b.recordStreamIdRequests(otherTabId);
+            // Ctrl+Q in the visualizer only focuses it (a worker that lost the window adopts it here)
+            await b.clickAction(visualizerTabId);
+
+            // What offscreen sends on every scene build while nothing is captured
+            await b.probe.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'initiate-stream',
+                    streamId: '',
+                    source: 'tab',
+                }),
+            );
+            await page.waitForTimeout(1500);
+
+            expect(await b.streamIdRequests()).toEqual([]);
+        } finally {
+            await b.close();
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();
