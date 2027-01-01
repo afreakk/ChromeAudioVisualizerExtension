@@ -263,6 +263,9 @@ export default defineBackground(() => {
         activeCaptureSource = captureSource.tab;
         currentAudioProblem = null;
         stoppedAfterTrackEnded = false;
+        // A restart with no visualizer left to answer it (e.g. from a pop-out orphaned by a worker
+        // restart) would block every later one
+        if (restartInFlight) sendRestartAck(false);
         let windowOpened = false;
 
         try {
@@ -532,5 +535,12 @@ export default defineBackground(() => {
         // A click may have opened a new visualizer while getContexts was pending.
         if (animationWindowId !== null) return;
         stopStream();
+        // A settings pop-out whose visualizer closed while its window id was lost with the worker
+        const settingsUrl = chrome.runtime.getURL('settingsWindow.html');
+        for (const c of contexts) {
+            if (c.contextType === 'TAB' && c.windowId >= 0 && c.documentUrl?.startsWith(settingsUrl)) {
+                chrome.windows.remove(c.windowId).catch(() => {});
+            }
+        }
     }
 });

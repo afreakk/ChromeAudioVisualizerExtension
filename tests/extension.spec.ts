@@ -4304,6 +4304,204 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    // ---- Service-worker restarts: Chrome stops an idle worker (~30 s without events, e.g. a failed
+    // capture in a hidden window), which loses background's in-memory state ----
+
+    /** Own browser for a test that restarts the service worker: Playwright cannot evaluate in a
+     *  restarted worker, which would break later tests. Background errors fail the test as usual. */
+    async function launchRestartableBrowser() {
+        const ctx = await chromium.launchPersistentContext('', {
+            headless: false,
+            args: [
+                `--disable-extensions-except=${EXTENSION_PATH}`,
+                `--load-extension=${EXTENSION_PATH}`,
+                '--no-first-run',
+                '--disable-default-apps',
+                '--use-fake-device-for-media-stream',
+                '--use-fake-ui-for-media-stream',
+                '--autoplay-policy=no-user-gesture-required',
+            ],
+        });
+        await ctx.addInitScript(startOnScene, LIGHT_SCENE);
+        const id = (await getServiceWorker(ctx)).url().split('/')[2];
+        const watcher = await watchBackgroundErrors(ctx, id, CAPTURE_CONTEXT_BACKGROUND_ERRORS);
+        // An extension page that outlives the visualizer: wakes the worker, sends what offscreen would
+        const probe = await ctx.newPage();
+        await probe.goto(`chrome-extension://${id}/options.html`);
+        const browserCdp = await (ctx.browser() as NonNullable<ReturnType<typeof ctx.browser>>).newBrowserCDPSession();
+        let lastId = 0;
+
+        /** Evaluate `expression` in the running service worker (awaited, returned by value). */
+        const inWorker = async (expression: string): Promise<unknown> => {
+            const { targetInfos } = await browserCdp.send('Target.getTargets');
+            const target = targetInfos.find((t) => t.type === 'service_worker' && t.url.includes(id));
+            if (!target) throw new Error('service worker target not found');
+            const { sessionId } = await browserCdp.send('Target.attachToTarget', {
+                targetId: target.targetId,
+                flatten: false,
+            });
+            const msgId = ++lastId;
+            const reply = new Promise<string>((resolve) => {
+                const onMessage = (e: { sessionId?: string; message: string }) => {
+                    // Only the reply: Chrome also sends events (Inspector.workerScriptLoaded) on attach
+                    if (e.sessionId !== sessionId || JSON.parse(e.message).id !== msgId) return;
+                    browserCdp.off('Target.receivedMessageFromTarget', onMessage);
+                    resolve(e.message);
+                };
+                browserCdp.on('Target.receivedMessageFromTarget', onMessage);
+            });
+            await browserCdp.send('Target.sendMessageToTarget', {
+                sessionId,
+                message: JSON.stringify({
+                    id: msgId,
+                    method: 'Runtime.evaluate',
+                    params: { expression, awaitPromise: true, returnByValue: true },
+                }),
+            });
+            const message = JSON.parse(await reply);
+            await browserCdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+            if (message.error || message.result?.exceptionDetails) throw new Error(JSON.stringify(message));
+            return message.result?.result?.value;
+        };
+
+        /** Stop the worker as Chrome does when it idles out; `wake` starts a new one with a message. */
+        const restartWorker = async ({ wake = true } = {}) => {
+            const cdp = await ctx.newCDPSession(probe);
+            const statuses: string[] = [];
+            cdp.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+                for (const v of versions) {
+                    if (v.scriptURL.startsWith(`chrome-extension://${id}/`)) statuses.push(v.runningStatus);
+                }
+            });
+            await cdp.send('ServiceWorker.enable');
+            await cdp.send('ServiceWorker.stopAllWorkers');
+            await expect.poll(() => statuses.includes('stopped'), { timeout: 10_000 }).toBe(true);
+            await cdp.detach();
+            if (wake) await probe.evaluate(() => chrome.runtime.sendMessage({ target: 'wake-up' }).catch(() => {}));
+        };
+
+        const tabIdOf = async (page: Page): Promise<number> => {
+            await page.bringToFront();
+            return probe.evaluate(
+                async () => (await chrome.tabs.query({ active: true, windowType: 'normal' }))[0].id as number,
+            );
+        };
+
+        /** The action click for `tabId`, as a toolbar click or Ctrl+Q on that tab. */
+        const clickAction = (tabId: number) =>
+            inWorker(`(async () => { chrome.action.onClicked.dispatch(await chrome.tabs.get(${tabId})); })()`);
+
+        /** Open the visualizer with a click on a fresh tab. Its tab capture fails here (no activeTab grant). */
+        const openVisualizer = async () => {
+            const seedPage = await ctx.newPage();
+            await seedPage.goto('about:blank');
+            const seedTabId = await tabIdOf(seedPage);
+            const opened = ctx.waitForEvent('page', {
+                predicate: (p) => p.url().includes('/animationWindow.html'),
+                timeout: 10_000,
+            });
+            await clickAction(seedTabId);
+            const page = await opened;
+            const frame = page.frameLocator('#theFrame');
+            await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+            return { seedPage, seedTabId, page, frame };
+        };
+
+        /** From here on, record the tab ids the worker asks stream ids for; none is granted. Also
+         *  reports `audibleTabId` (if given) as the one audible tab. */
+        const recordStreamIdRequests = (audibleTabId?: number) =>
+            inWorker(`(() => {
+                globalThis.__streamIdRequests = [];
+                chrome.tabCapture.getMediaStreamId = (o) => {
+                    globalThis.__streamIdRequests.push(o.targetTabId);
+                    return new Promise(() => {});
+                };
+                const query = chrome.tabs.query.bind(chrome.tabs);
+                if (${audibleTabId ?? 'undefined'} !== undefined) {
+                    chrome.tabs.query = async (q) => (q.audible ? [await chrome.tabs.get(${audibleTabId})] : query(q));
+                }
+            })()`);
+        const streamIdRequests = async () =>
+            JSON.parse((await inWorker('JSON.stringify(globalThis.__streamIdRequests)')) as string) as number[];
+
+        const popups = async () =>
+            probe.evaluate(async () =>
+                (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => w.id as number),
+            );
+
+        const close = async () => {
+            await watcher.dispose();
+            await ctx.close();
+        };
+        return {
+            ctx,
+            probe,
+            inWorker,
+            restartWorker,
+            tabIdOf,
+            clickAction,
+            openVisualizer,
+            recordStreamIdRequests,
+            streamIdRequests,
+            popups,
+            close,
+        };
+    }
+
+    /** Pick `source` in the Capture source dropdown of `frame`, as a user does. */
+    async function pickCaptureSource(frame: FrameLocator, source: 'tab' | 'microphone') {
+        await frame.locator('body').evaluate((_body, value) => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = value;
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }, source);
+    }
+
+    test('after a service-worker restart, closing the visualizer closes its pop-out and the next window can switch source', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { page } = await b.openVisualizer();
+            const opened = b.ctx.waitForEvent('page', { predicate: (p) => p.url().includes('/settingsWindow.html') });
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }),
+            );
+            const popOut = await opened;
+            // As in a hidden window: its FPS reports would wake the worker before the close does
+            await page.evaluate(() => {
+                chrome.runtime.sendMessage = (() => Promise.resolve()) as unknown as typeof chrome.runtime.sendMessage;
+            });
+            await b.restartWorker({ wake: false });
+
+            // The close wakes the new worker, which has lost both window ids
+            await page.close();
+
+            // A source change from the pop-out (sent by hand: it may be closed by now) waits for a
+            // visualizer to prime the mic; none is left
+            await b.probe.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'restart-capture',
+                    nonce: 'orphan',
+                    source: 'microphone',
+                }),
+            );
+            // It must not block source changes in the next window
+            const next = await b.openVisualizer();
+            await recordAcks(next.page);
+            await pickCaptureSource(next.frame, 'microphone');
+            await expect
+                .poll(async () => (await readAcks(next.page)).at(-1), { timeout: 15_000 })
+                .toMatchObject({ success: true, activeSource: 'microphone' });
+            // The pop-out closed with its visualizer
+            expect(popOut.isClosed()).toBe(true);
+        } finally {
+            await b.close();
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();
