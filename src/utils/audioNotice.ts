@@ -37,7 +37,11 @@ export function showAudioNotice(problem: unknown, source: captureSource = captur
     notice.id = NOTICE_ID;
     notice.setAttribute('role', 'status');
     notice.dataset.problem = String(problem);
-    notice.style.cssText = `position:fixed;top:16px;left:50%;transform:translateX(-50%);${NOTICE_LOOK}padding-right:36px;`;
+    // Centred in the part of the window left of the settings panel (dat.gui: 300 px wide, 15 px from the
+    // right edge), so it doesn't cover the panel. At least 232 px wide: in tiny windows it overlaps it.
+    notice.style.cssText = `position:fixed;top:16px;left:16px;right:min(331px, calc(100% - 248px));margin:0 auto;width:fit-content;${NOTICE_LOOK}padding-right:36px;`;
+    // The visuals' iframe has keyboard focus for the shortcuts: a click on the notice must not take it
+    notice.addEventListener('mousedown', (event) => event.preventDefault());
     const message = document.createElement('span');
     message.textContent = text;
     const close = document.createElement('button');
