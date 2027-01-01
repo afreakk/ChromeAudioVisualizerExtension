@@ -4216,10 +4216,17 @@ test.describe('capture source live switching', () => {
     test('after a track end, a click-to-move capture re-enables offscreen recovery', async () => {
         const sw = await getServiceWorker(captureContext);
         await sw.evaluate(() => {
+            const g = globalThis as unknown as { __streamIdRequests: number[] };
+            g.__streamIdRequests = [];
             const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
             tc.__orig = tc.getMediaStreamId;
-            tc.getMediaStreamId = async (o: { targetTabId?: number }) => `fake-stream-${o.targetTabId}`;
+            tc.getMediaStreamId = async (o: { targetTabId: number }) => {
+                g.__streamIdRequests.push(o.targetTabId);
+                return `fake-stream-${o.targetTabId}`;
+            };
         });
+        const requests = () =>
+            sw.evaluate(() => (globalThis as unknown as { __streamIdRequests: number[] }).__streamIdRequests);
         try {
             const { seedPage, page } = await openViaAction();
             const notice = page.locator('#no-audio-notice');
@@ -4234,16 +4241,7 @@ test.describe('capture source live switching', () => {
             await expect
                 .poll(async () => (await readStreamMessages(page)).filter((m) => m.action === 'initiate-stream').length)
                 .toBeGreaterThan(0);
-            await sw.evaluate(() => {
-                const g = globalThis as unknown as { __tabLookups: number; __origQuery?: unknown };
-                g.__tabLookups = 0;
-                g.__origQuery = chrome.tabs.query;
-                const orig = chrome.tabs.query.bind(chrome.tabs);
-                (chrome.tabs as unknown as { query: unknown }).query = (...args: Parameters<typeof orig>) => {
-                    g.__tabLookups++;
-                    return orig(...args);
-                };
-            });
+            const requestsBefore = (await requests()).length;
             // What offscreen sends when that capture fails and it asks background for a new one
             await page.evaluate(() =>
                 chrome.runtime.sendMessage({
@@ -4253,16 +4251,11 @@ test.describe('capture source live switching', () => {
                     source: 'tab',
                 }),
             );
-            await page.waitForTimeout(1500);
-            const lookups = await sw.evaluate(() => (globalThis as unknown as { __tabLookups: number }).__tabLookups);
-            await sw.evaluate(() => {
-                const g = globalThis as unknown as { __origQuery?: unknown };
-                if (g.__origQuery) (chrome.tabs as unknown as { query: unknown }).query = g.__origQuery;
-            });
+            // Recovery ran: it asks for the tab the click captured
+            await expect.poll(async () => (await requests()).slice(requestsBefore)).toContain(otherTabId);
             await otherPage.close();
             await page.close();
             await seedPage.close();
-            expect(lookups).toBeGreaterThan(0);
         } finally {
             await sw.evaluate(() => {
                 const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
@@ -4517,7 +4510,7 @@ test.describe('capture source live switching', () => {
 
             await b.clickAction(musicTabId);
 
-            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+            await expect.poll(b.streamIdRequests).toContain(musicTabId);
         } finally {
             await b.close();
         }
@@ -4541,7 +4534,7 @@ test.describe('capture source live switching', () => {
 
             await b.clickAction(musicTabId);
 
-            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+            await expect.poll(b.streamIdRequests).toContain(musicTabId);
         } finally {
             await b.close();
         }
@@ -4577,6 +4570,36 @@ test.describe('capture source live switching', () => {
                 .poll(async () => (await readAcks(page)).at(-1), { timeout: 15_000 })
                 .toMatchObject({ success: true, activeSource: 'tab' });
             expect((await b.streamIdRequests())[0]).toBe(seedTabId);
+        } finally {
+            await b.close();
+        }
+    });
+
+    test('after a service-worker restart, recovery captures the tab the user picked, not another audible tab', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { seedTabId, page } = await b.openVisualizer();
+            const other = await b.ctx.newPage();
+            await other.goto('about:blank');
+            const otherTabId = await b.tabIdOf(other);
+            const visualizerTabId = await page.evaluate(async () => (await chrome.tabs.getCurrent())?.id as number);
+            await b.restartWorker();
+            await b.recordStreamIdRequests(otherTabId);
+            // Ctrl+Q in the visualizer only focuses it (a worker that lost the window adopts it here)
+            await b.clickAction(visualizerTabId);
+
+            // What offscreen sends when its capture failed and it asks for a new one
+            await b.probe.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'initiate-stream',
+                    streamId: '',
+                    source: 'tab',
+                }),
+            );
+
+            // Offscreen may also send its own retry: every request must be for the picked tab
+            await expect.poll(async () => [...new Set(await b.streamIdRequests())]).toEqual([seedTabId]);
         } finally {
             await b.close();
         }

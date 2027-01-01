@@ -147,9 +147,10 @@ export default defineBackground(() => {
             initiateMicrophoneStream();
             return;
         }
-        const [audibleTab] = await chrome.tabs.query({ audible: true });
-        if (audibleTab?.id) {
-            await initiateTabStream(audibleTab.id);
+        // The tab the user picked; the first audible tab only when that is unknown (hot reload)
+        const targetTabId = tabId ?? (await chrome.tabs.query({ audible: true }))[0]?.id;
+        if (targetTabId !== undefined) {
+            await initiateTabStream(targetTabId);
         } else {
             // biome-ignore lint/suspicious/noConsole: surface missing audible tab during hot-reload recovery
             console.warn('reinitiateStream: no audible tab found');
