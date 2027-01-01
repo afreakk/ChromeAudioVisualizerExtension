@@ -3363,6 +3363,105 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    test('a restart sent while a click-to-move capture is in flight gets an ack', async () => {
+        const { seedPage, page, errors } = await openViaAction();
+        await recordAcks(page);
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async (o: { targetTabId: number }) => {
+                await new Promise((r) => setTimeout(r, 1500));
+                return `fake-stream-${o.targetTabId}`;
+            };
+        });
+        try {
+            await clickAction(otherTabId);
+            await page.waitForTimeout(300);
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'restart-capture',
+                    nonce: 'nonce-X',
+                    source: 'microphone',
+                }),
+            );
+            await expect
+                .poll(async () => (await readAcks(page)).map((a) => a.nonce), { timeout: 10_000 })
+                .toContain('nonce-X');
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+            expectNoUnexpectedErrors(errors, [/./]);
+            await otherPage.close();
+            await page.close();
+            await seedPage.close();
+        }
+    });
+
+    test('after a track end, a click-to-move capture re-enables offscreen recovery', async () => {
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = async (o: { targetTabId?: number }) => `fake-stream-${o.targetTabId}`;
+        });
+        try {
+            const { seedPage, page } = await openViaAction();
+            const notice = page.locator('#no-audio-notice');
+            await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+            await expect(notice).toHaveAttribute('data-problem', 'tab-closed', { timeout: 10_000 });
+            const otherPage = await captureContext.newPage();
+            await otherPage.goto('about:blank');
+            const otherTabId = await tabIdOf(otherPage);
+            await recordStreamMessages(page);
+            await clickAction(otherTabId);
+            // Click-to-move started a capture of the other tab
+            await expect
+                .poll(async () => (await readStreamMessages(page)).filter((m) => m.action === 'initiate-stream').length)
+                .toBeGreaterThan(0);
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __tabLookups: number; __origQuery?: unknown };
+                g.__tabLookups = 0;
+                g.__origQuery = chrome.tabs.query;
+                const orig = chrome.tabs.query.bind(chrome.tabs);
+                (chrome.tabs as unknown as { query: unknown }).query = (...args: Parameters<typeof orig>) => {
+                    g.__tabLookups++;
+                    return orig(...args);
+                };
+            });
+            // What offscreen sends when that capture fails and it asks background for a new one
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'background',
+                    action: 'initiate-stream',
+                    streamId: '',
+                    source: 'tab',
+                }),
+            );
+            await page.waitForTimeout(1500);
+            const lookups = await sw.evaluate(() => (globalThis as unknown as { __tabLookups: number }).__tabLookups);
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __origQuery?: unknown };
+                if (g.__origQuery) (chrome.tabs as unknown as { query: unknown }).query = g.__origQuery;
+            });
+            await otherPage.close();
+            await page.close();
+            await seedPage.close();
+            expect(lookups).toBeGreaterThan(0);
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();

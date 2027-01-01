@@ -54,16 +54,18 @@ export default defineBackground(() => {
         }
     }
 
-    function sendRestartAck(success: boolean): void {
-        if (pendingRestartNonce === null) return;
+    function flushRejectedRestarts(): void {
         for (const nonce of rejectedRestartNonces) {
-            try {
-                chrome.runtime.sendMessage(new RestartCaptureAckEvent(nonce, false, activeCaptureSource).toMessage());
-            } catch (_e) {
-                // Receiving end may not exist
-            }
+            chrome.runtime
+                .sendMessage(new RestartCaptureAckEvent(nonce, false, activeCaptureSource).toMessage())
+                .catch(() => {});
         }
         rejectedRestartNonces = [];
+    }
+
+    function sendRestartAck(success: boolean): void {
+        if (pendingRestartNonce === null) return;
+        flushRejectedRestarts();
         const ack = new RestartCaptureAckEvent(pendingRestartNonce, success, activeCaptureSource);
         try {
             chrome.runtime.sendMessage(ack.toMessage());
@@ -168,12 +170,14 @@ export default defineBackground(() => {
             // false while the offscreen document still runs a capture (e.g. the microphone).
             stopStream();
             tabId = targetTabId;
+            stoppedAfterTrackEnded = false;
             sendTabStream(streamId);
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: capture failures should be visible in extension logs
             console.warn('Could not capture the clicked tab:', error);
         } finally {
             restartInFlight = false;
+            flushRejectedRestarts();
         }
     }
 
