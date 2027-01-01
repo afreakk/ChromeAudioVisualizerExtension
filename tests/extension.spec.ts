@@ -2156,6 +2156,8 @@ test('cycle scenes runs in one settings UI only: the pop-out window while open, 
     await expect(cycleSetting(popup, 'Cycle scenes')).toBeChecked();
     await expect(frame.locator('.dg.main')).toHaveCount(0);
 
+    // A hidden pop-out (minimized, or behind the visualizer) still cycles: the visualizer is on screen
+    await popup.evaluate(() => Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }));
     const withPopup = await buildsDuringWindow();
     expect(withPopup, 'scene builds while the pop-out is open').toBeGreaterThanOrEqual(2);
     expect(withPopup, 'scene builds while the pop-out is open').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 2);

@@ -157,9 +157,16 @@ export class SettingsUserInterface {
     public buildScene() {
         this.gui = new dat.GUI();
         // Using the panel (dragging a slider, typing a name, scrolling) restarts the countdown, so a
-        // scene switch never rebuilds the Scene Settings folder under the user's hands
+        // scene switch never rebuilds the Scene Settings folder under the user's hands. Only while this
+        // UI owns the countdown: a stale second panel (base bug) must not take it over
         for (const type of ['pointerdown', 'pointermove', 'keydown', 'input', 'change', 'wheel']) {
-            this.gui.domElement.addEventListener(type, () => this.restartCycleTimer(), { passive: true });
+            this.gui.domElement.addEventListener(
+                type,
+                () => {
+                    if (cycleTimerOwner === this) this.restartCycleTimer();
+                },
+                { passive: true },
+            );
         }
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
@@ -342,9 +349,10 @@ export class SettingsUserInterface {
         cycleTimer = setTimeout(() => {
             cycleTimer = undefined;
             cycleTimerOwner = null;
-            // Wait while the page is hidden (no scene builds in a minimized window) or a custom scene
-            // name is half-typed (a switch would rebuild the panel and wipe it)
-            if (document.hidden || this.isTypingSceneName()) {
+            // Wait while the visualizer is hidden (no scene builds in a minimized window) or a custom
+            // scene name is half-typed (a switch would rebuild the panel and wipe it). Only the embedded
+            // panel shares the visualizer's document; the pop-out's own visibility says nothing about it
+            if ((!this.isExternalUI && document.hidden) || this.isTypingSceneName()) {
                 this.restartCycleTimer();
                 return;
             }
