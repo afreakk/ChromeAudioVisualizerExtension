@@ -8,6 +8,7 @@ import {
     streamType,
 } from '@/src/utils/eventMessage';
 import { hideWebGlUnavailableNotice } from '@/src/utils/webGlNotice';
+import { markCurrentSceneUnusable } from './sceneHealth';
 
 export class SceneManager {
     private scene: IScene | null = null;
@@ -19,12 +20,6 @@ export class SceneManager {
     get currentSettings(): ISceneSetting {
         return this.sceneSettings;
     }
-    private latencyStats = {
-        count: 0,
-        total: 0,
-        min: Infinity,
-        max: -Infinity,
-    };
 
     updateAudioData(data: IAudioDataDto) {
         // Return if there is no scene
@@ -36,29 +31,6 @@ export class SceneManager {
             this.bufferedAudioData = data;
             return;
         }
-
-        // Measure latency if timestamp is available
-        if (data.timestamp !== undefined) {
-            const now = Date.now(); // Use Date.now() for cross-context synchronization
-            const latency = now - data.timestamp;
-
-            // Update stats
-            this.latencyStats.count++;
-            this.latencyStats.total += latency;
-            this.latencyStats.min = Math.min(this.latencyStats.min, latency);
-            this.latencyStats.max = Math.max(this.latencyStats.max, latency);
-
-            // Reset stats every 60 frames
-            if (this.latencyStats.count % 60 === 0) {
-                this.latencyStats = {
-                    count: 0,
-                    total: 0,
-                    min: Infinity,
-                    max: -Infinity,
-                };
-            }
-        }
-
         this.scene.updateAudioData(data);
     }
     updateSettings(settings: ISceneSetting) {
@@ -71,7 +43,14 @@ export class SceneManager {
             return;
         }
         this.sceneSettings = settings;
-        this.scene.updateSettings(settings);
+        // Log a scene's exception here instead of leaving it uncaught in the
+        // CustomEvent/postMessage handler that delivered the settings.
+        try {
+            this.scene.updateSettings(settings);
+        } catch (error) {
+            // biome-ignore lint/suspicious/noConsole: scene settings failures should be visible in the sandbox console
+            console.error('Failed to apply scene settings:', error);
+        }
     }
 
     setScene(scene: IScene, settings: ISceneSetting) {
@@ -87,7 +66,13 @@ export class SceneManager {
                 this.scene.clean();
                 this.scene = null;
             }
-            newScene.build();
+            try {
+                newScene.build();
+            } catch (error) {
+                // Only the new scene's own build: scene cycling skips it from now on
+                markCurrentSceneUnusable();
+                throw error;
+            }
             // Set the new scene
             this.scene = newScene;
             // Apply settings only if non-empty (avoid overwriting defaults with {})
@@ -95,6 +80,7 @@ export class SceneManager {
                 this.scene.updateSettings(settings);
             }
         } catch (_error) {
+            // biome-ignore lint/suspicious/noConsole: scene build failures should be visible in the sandbox console
             console.error('Failed to build scene:', _error);
         } finally {
             const animationWindowCreated = new StartStreamEvent(

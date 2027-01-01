@@ -272,7 +272,6 @@ ctx.fillRect(0, 0, width, height);
 ## Debugging
 
 - Scenes run in sandboxed iframe - inspect the iframe in devtools
-- Audio latency logged every 60 frames
 - `pnpm run compile` for type checking
 - Scene rendering: `src/scene/sceneManager.ts`
 - Audio processing: `entrypoints/offscreenWindow/main.ts`

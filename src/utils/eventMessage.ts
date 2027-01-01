@@ -24,7 +24,21 @@ export enum messageAction {
     primeMicrophone = 'prime-microphone',
     primeMicrophoneFailed = 'prime-microphone-failed',
     micPrimeSucceeded = 'mic-prime-succeeded',
+    audioProblem = 'audio-problem',
+    audioStarted = 'audio-started',
+    getAudioProblem = 'get-audio-problem',
+    captureEnded = 'capture-ended',
+    captureSourceChanged = 'capture-source-changed',
     keepAlive = 'keep-alive',
+}
+/** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
+export enum audioProblem {
+    tabCaptureFailed = 'tab-capture-failed',
+    recoveryFailed = 'recovery-failed',
+    tabClosed = 'tab-closed',
+    micEnded = 'mic-ended',
+    // Not a capture error: nothing but silence since the window opened (animationWindow/main.js)
+    noSoundYet = 'no-sound-yet',
 }
 /**
  * Per-frame audio goes offscreen → animation window over this BroadcastChannel, not chrome.runtime:
@@ -239,6 +253,24 @@ export class RestartCaptureAckEvent extends GenericEvent {
         };
     }
 }
+/** Background changed the capture source without a restart-capture (the mic track ended, so it
+ *  shows Current tab with nothing captured). The settings UIs and the animation window mirror it. */
+export class CaptureSourceChangedEvent extends GenericEvent {
+    activeSource: captureSource;
+
+    constructor(activeSource: captureSource) {
+        super(messageTarget.settings, messageAction.captureSourceChanged);
+        this.activeSource = activeSource;
+    }
+
+    override toMessage() {
+        return {
+            target: this.target,
+            action: this.action,
+            activeSource: this.activeSource,
+        };
+    }
+}
 export class AnimationReadyEvent extends GenericEvent {
     storedSettings?: Record<string, string>;
 
@@ -252,6 +284,22 @@ export class AnimationReadyEvent extends GenericEvent {
             target: this.target,
             action: this.action,
             storedSettings: this.storedSettings,
+        };
+    }
+}
+export class AudioProblemEvent extends GenericEvent {
+    problem: audioProblem;
+
+    constructor(problem: audioProblem) {
+        super(messageTarget.animation, messageAction.audioProblem);
+        this.problem = problem;
+    }
+
+    override toMessage() {
+        return {
+            target: this.target,
+            action: this.action,
+            problem: this.problem,
         };
     }
 }
