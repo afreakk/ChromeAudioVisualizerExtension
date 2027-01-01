@@ -74,6 +74,10 @@ export class CosmicAurora implements IScene {
     private settings: CosmicAuroraSetting = new CosmicAuroraSetting();
 
     private stars: Star[] = [];
+    // What the stars and ribbons were last built with. Not this.settings: the embedded settings panel
+    // changes that object in place before it sends it, so it already holds the new values.
+    private builtStarCount = NaN;
+    private builtWaveCount = NaN;
     private shootingStars: ShootingStar[] = [];
     private auroraRibbons: AuroraRibbon[] = [];
     private nebulaClouds: NebulaCloud[] = [];
@@ -164,6 +168,7 @@ export class CosmicAurora implements IScene {
 
     private initStars(): void {
         this.stars = [];
+        this.builtStarCount = this.settings.starCount;
         const width = this.canvas?.width || window.innerWidth;
         const height = this.canvas?.height || window.innerHeight;
 
@@ -182,6 +187,7 @@ export class CosmicAurora implements IScene {
 
     private initAuroraRibbons(): void {
         this.auroraRibbons = [];
+        this.builtWaveCount = this.settings.auroraWaveCount;
         const width = this.canvas?.width || window.innerWidth;
         const height = this.canvas?.height || window.innerHeight;
 
@@ -228,15 +234,13 @@ export class CosmicAurora implements IScene {
     }
 
     updateSettings(settings: CosmicAuroraSetting): void {
-        const oldStarCount = this.settings.starCount;
-        const oldWaveCount = this.settings.auroraWaveCount;
         this.settings = settings;
         this.cacheColors();
 
-        if (oldStarCount !== settings.starCount) {
+        if (settings.starCount !== this.builtStarCount) {
             this.initStars();
         }
-        if (oldWaveCount !== settings.auroraWaveCount) {
+        if (settings.auroraWaveCount !== this.builtWaveCount) {
             this.initAuroraRibbons();
         }
     }
