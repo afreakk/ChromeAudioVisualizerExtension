@@ -1,4 +1,4 @@
-import butterchurn from 'butterchurn';
+import butterchurn, { type ButterchurnVisualizer } from 'butterchurn';
 import butterchurnPresets from 'butterchurn-presets';
 import type { IScene } from '@/src/scene/scene';
 import { ButterChurnAudioDataDto, streamType } from '@/src/utils/eventMessage';
@@ -10,10 +10,11 @@ const presets = butterchurnPresets.getPresets();
 export class Butterchurn implements IScene {
     private canvas: HTMLCanvasElement | null = null;
     private audioData: ButterChurnAudioDataDto;
-    private visualizer: any = null;
+    private visualizer: ButterchurnVisualizer | null = null;
     private lastTime: number = 0;
     private lastCycleSeconds: number = 0;
     private cyclePresetInterval: ReturnType<typeof setInterval> | null = null;
+    private settings: ButterchurnSetting | null = null;
     private audioBuffer: Uint8Array = new Uint8Array(1024);
     private audioBufferL: Uint8Array = new Uint8Array(1024);
     private audioBufferR: Uint8Array = new Uint8Array(1024);
@@ -54,23 +55,31 @@ export class Butterchurn implements IScene {
         if (!this.visualizer) return;
         const preset = presets[settings.preset];
         if (!preset) return;
-        this.visualizer.loadPreset(preset, settings.blendLength);
+        // Saved custom scenes and the external settings window can still send 0 or negatives: an
+        // interval of 0 loads a new preset on every timer tick (rapid full-screen flashing).
+        const blendLength = Math.max(0, Number(settings.blendLength) || 0);
+        const cycleSeconds = Math.max(1, Number(settings.cycleSeconds) || 0);
+        this.settings = settings;
+        this.visualizer.loadPreset(preset, blendLength);
         if (!settings.cyclePresets) {
             if (this.cyclePresetInterval !== null) {
                 clearInterval(this.cyclePresetInterval);
                 // Forget it, so turning cycling back on re-arms it even with the same cycleSeconds
                 this.cyclePresetInterval = null;
             }
-        } else if (settings.cycleSeconds !== this.lastCycleSeconds || this.cyclePresetInterval === null) {
+        } else if (cycleSeconds !== this.lastCycleSeconds || this.cyclePresetInterval === null) {
             if (this.cyclePresetInterval !== null) {
                 clearInterval(this.cyclePresetInterval);
             }
-            this.lastCycleSeconds = settings.cycleSeconds;
+            this.lastCycleSeconds = cycleSeconds;
             this.cyclePresetInterval = setInterval(() => {
-                settings.preset = getRandomPreset();
-                window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: settings.preset }));
-                this.updateSettings(settings);
-            }, settings.cycleSeconds * 1000);
+                // The latest settings object, not the one that armed the interval: the settings pop-out sends
+                // a new object on every change, and the sandbox seeds a rebuilt settings UI from the latest
+                const current = this.settings ?? settings;
+                current.preset = getRandomPreset(current.preset);
+                window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: current.preset }));
+                this.updateSettings(current);
+            }, cycleSeconds * 1000);
         }
     }
     updateAudioData(data: ButterChurnAudioDataDto): void {
