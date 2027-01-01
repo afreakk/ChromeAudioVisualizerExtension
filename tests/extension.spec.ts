@@ -4644,6 +4644,42 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('after a failed Microphone → Tab switch and a service-worker restart, a click on another tab captures it', async () => {
+        const b = await launchRestartableBrowser([
+            {
+                pattern: /Failed to restart capture: Error: Extension has not been invoked for the current page/,
+                why: 'the switch back to Tab fails on purpose: the seed tab has no activeTab grant here',
+            },
+        ]);
+        try {
+            const { page, frame } = await b.openVisualizer();
+            await recordAcks(page);
+            await pickCaptureSource(frame, 'microphone');
+            await expect
+                .poll(async () => (await readAcks(page)).at(-1), { timeout: 15_000 })
+                .toMatchObject({ success: true, activeSource: 'microphone' });
+            // Microphone → Tab fails: the seed tab's stream id is refused
+            await expect.poll(async () => (await captureSelect(frame))?.disabled, { timeout: 15_000 }).toBe(false);
+            await pickCaptureSource(frame, 'tab');
+            await expect
+                .poll(async () => (await readAcks(page)).at(-1), { timeout: 15_000 })
+                .toMatchObject({ success: false, activeSource: 'tab' });
+            const music = await b.ctx.newPage();
+            await music.goto('about:blank');
+            const musicTabId = await b.tabIdOf(music);
+            await b.restartWorker();
+            await b.recordStreamIdRequests({ open: true });
+
+            // Tab mode with nothing captured: the click captures the music tab (it only focuses in
+            // Microphone mode)
+            await b.clickAction(musicTabId);
+
+            await expect.poll(b.streamIdRequests).toEqual([musicTabId]);
+        } finally {
+            await b.close();
+        }
+    });
+
     test('after a service-worker restart, switching the capture source before any click keeps audio', async () => {
         const b = await launchRestartableBrowser();
         try {

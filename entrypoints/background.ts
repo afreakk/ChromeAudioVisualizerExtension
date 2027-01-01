@@ -110,6 +110,8 @@ export default defineBackground(() => {
         restartInFlight = false;
         awaitingMicPrime = false;
         sourceUnknown = false; // the ack above told the UI the authoritative source
+        // The source the restart settled on, also when it failed after its stop-stream saved
+        saveState();
     }
 
     async function initiateTabStream(targetTabId: number) {
