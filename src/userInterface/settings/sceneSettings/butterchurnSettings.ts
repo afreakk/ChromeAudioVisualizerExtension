@@ -1,11 +1,20 @@
 import butterchurnPresets from 'butterchurn-presets';
-import type { ButterchurnSetting } from '@/src/scene/scenes/butterchurn/setting';
+import type { GUIFolder } from 'dat.gui';
+import {
+    availableFavourites,
+    type ButterchurnSetting,
+    CYCLE_ONLY_FAVOURITES_KEY,
+    cycleOnlyFavourites,
+    FAVOURITES_KEY,
+    loadFavourites,
+} from '@/src/scene/scenes/butterchurn/setting';
+import { saveSettings } from '@/src/utils/settings';
 import { setSceneSettings } from '../settingsManager';
 
 export function buildButterchurnSetting(
     sceneName: string,
     butterchurnSettings: ButterchurnSetting,
-    settingsFolder: any,
+    settingsFolder: GUIFolder,
     isExternalUi: boolean,
     onCleanup?: (cb: () => void) => void,
 ): void {
@@ -34,6 +43,7 @@ export function buildButterchurnSetting(
     settingsFolder
         .add(butterchurnSettings, 'blendLength')
         .name('Blend Seconds')
+        .min(0)
         .onChange((value: number) => {
             butterchurnSettings.blendLength = value;
             setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
@@ -41,6 +51,7 @@ export function buildButterchurnSetting(
     settingsFolder
         .add(butterchurnSettings, 'cycleSeconds')
         .name('Seconds per Preset')
+        .min(1)
         .onChange((value: number) => {
             butterchurnSettings.cycleSeconds = value;
             setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
@@ -52,4 +63,58 @@ export function buildButterchurnSetting(
             butterchurnSettings.cyclePresets = value;
             setSceneSettings(butterchurnSettings, sceneName, isExternalUi);
         });
+    buildFavouritesSettings(butterchurnSettings, settingsFolder);
+}
+
+/** Favourites cycle list (issue #13). Saved under their own keys; the scene reads them on each cycle. */
+function buildFavouritesSettings(butterchurnSettings: ButterchurnSetting, settingsFolder: GUIFolder): void {
+    const state = { cycleOnlyFavourites: cycleOnlyFavourites(), count: '' };
+    const updateCount = () => {
+        const count = availableFavourites().length;
+        state.count = state.cycleOnlyFavourites && count < 2 ? `${count} (need 2 to cycle them)` : `${count}`;
+        countController.updateDisplay();
+    };
+    const saveFavourites = (favourites: string[]) => {
+        saveSettings(FAVOURITES_KEY, favourites);
+        updateCount();
+    };
+    settingsFolder
+        .add(
+            {
+                addFavourite: () => {
+                    const favourites = loadFavourites();
+                    if (!favourites.includes(butterchurnSettings.preset)) {
+                        saveFavourites([...favourites, butterchurnSettings.preset]);
+                    }
+                },
+            },
+            'addFavourite',
+        )
+        .name('Add Current Preset to Favourites');
+    settingsFolder
+        .add(
+            {
+                removeFavourite: () => {
+                    saveFavourites(loadFavourites().filter((name) => name !== butterchurnSettings.preset));
+                },
+            },
+            'removeFavourite',
+        )
+        .name('Remove Current Preset from Favourites');
+    // Short label: dat.gui cuts labels off at ~12 characters; the tooltip has the full text
+    const cycleOnlyController = settingsFolder
+        .add(state, 'cycleOnlyFavourites')
+        .name('Only Favourites')
+        .onChange((value: unknown) => {
+            saveSettings(CYCLE_ONLY_FAVOURITES_KEY, value === true);
+            updateCount();
+        });
+    cycleOnlyController.domElement.parentElement?.setAttribute(
+        'title',
+        'Cycle only through your favourite presets (needs 2 or more)',
+    );
+    const countController = settingsFolder.add(state, 'count').name('Favourites');
+    const countInput = countController.domElement.querySelector('input') as HTMLInputElement | null;
+    if (countInput) countInput.readOnly = true;
+    updateCount();
 }

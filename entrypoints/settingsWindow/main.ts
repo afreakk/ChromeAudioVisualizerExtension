@@ -1,11 +1,23 @@
-import { SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
+import { type RunningScene, SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import { captureSource } from '@/src/utils/eventMessage';
 
 document.body.style.backgroundColor = 'black';
-const sourceParam = new URLSearchParams(location.search).get('source');
+const params = new URLSearchParams(location.search);
+const sourceParam = params.get('source');
 const initialSource = sourceParam === captureSource.microphone ? captureSource.microphone : captureSource.tab;
+// The scene running in the animation window (see background.ts), so opening the pop-out doesn't rebuild it
+let running: RunningScene | undefined;
+const sceneName = params.get('scene');
+try {
+    const sceneSettings = JSON.parse(params.get('settings') ?? 'null');
+    if (sceneName && sceneSettings && typeof sceneSettings === 'object') running = { sceneName, sceneSettings };
+} catch {
+    // Bad JSON: build from defaults, as without it
+}
+// A reload must not show these values again once they are stale
+history.replaceState(null, '', `?source=${encodeURIComponent(initialSource)}`);
 const settingsUserInterface = new SettingsUserInterface(true, initialSource);
-settingsUserInterface.buildScene();
+settingsUserInterface.buildScene(running);
 
 // Forward messages targeted at settings as local CustomEvents (e.g. preset cycle notifications)
 chrome.runtime.onMessage.addListener((message) => {
