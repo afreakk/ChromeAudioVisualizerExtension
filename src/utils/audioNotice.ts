@@ -51,7 +51,12 @@ export function showAudioNotice(problem: unknown, source: captureSource = captur
     close.setAttribute('aria-label', 'Dismiss');
     close.style.cssText =
         'position:absolute;top:4px;right:6px;background:none;border:none;color:#fff;font-size:20px;line-height:1;cursor:pointer;padding:4px;';
-    close.addEventListener('click', () => hideAudioNotice());
+    close.addEventListener('click', () => {
+        // Dismissed from the keyboard: give focus back to the visuals, where the shortcuts are
+        const refocus = document.activeElement === close;
+        hideAudioNotice();
+        if (refocus) (document.getElementById('theFrame') as HTMLIFrameElement | null)?.focus();
+    });
     notice.append(message, close);
     document.body.appendChild(notice);
 }

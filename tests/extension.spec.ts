@@ -1248,9 +1248,9 @@ test('a new capture checks for sound again: capture moved to a silent tab gets t
     await page.close();
 });
 
-test('clicking the audio notice or its × leaves the keyboard shortcuts working', async () => {
-    // The notice lives in the animation window, the shortcuts in the sandbox iframe: a click on the
-    // notice must not take keyboard focus away from the iframe.
+test('clicking the audio notice, or dismissing it by mouse or keyboard, leaves the keyboard shortcuts working', async () => {
+    // The notice lives in the animation window, the shortcuts in the sandbox iframe: keyboard focus must
+    // end up back in the iframe.
     const { page, frame, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
     const notice = page.locator('#no-audio-notice');
@@ -1262,7 +1262,7 @@ test('clicking the audio notice or its × leaves the keyboard shortcuts working'
         });
         await page.keyboard.press('ArrowRight');
         await expect.soft.poll(() => selectedSceneInUi(frame)).toBe(expected);
-        // Soft, so the × case below is checked too when the text-click case fails
+        // Soft, so the later cases are checked too when an earlier one fails
         if ((await selectedSceneInUi(frame)) !== expected) return;
         await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
     };
@@ -1279,6 +1279,15 @@ test('clicking the audio notice or its × leaves the keyboard shortcuts working'
     await notice.getByRole('button', { name: 'Dismiss' }).click();
     await expect(notice).toHaveCount(0);
     await stepRight(order[start + 2]);
+
+    // Dismissing it from the keyboard: Tab to × (focus moves to the top page), then Enter
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+    );
+    await notice.getByRole('button', { name: 'Dismiss' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(notice).toHaveCount(0);
+    await stepRight(order[start + 3]);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
