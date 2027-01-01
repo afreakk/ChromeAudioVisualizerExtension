@@ -23,6 +23,10 @@ export default defineBackground(() => {
     let restartInFlight = false;
     let pendingRestartNonce: string | null = null;
     let awaitingMicPrime = false;
+    // Set after a service-worker restart adopted an open visualizer without finding a tab capture:
+    // the offscreen document may be capturing the microphone. Until a restart ack, offscreen
+    // recovery or closing the window tells us the real source, clicks only focus.
+    let sourceUnknown = false;
 
     function sendRestartAck(success: boolean): void {
         if (pendingRestartNonce === null) return;
@@ -35,6 +39,7 @@ export default defineBackground(() => {
         pendingRestartNonce = null;
         restartInFlight = false;
         awaitingMicPrime = false;
+        sourceUnknown = false; // the ack above told the UI the authoritative source
     }
 
     async function initiateTabStream(targetTabId: number) {
@@ -70,6 +75,7 @@ export default defineBackground(() => {
     // Re-initiate stream after hot-reload, using the source the offscreen document reports.
     async function reinitiateStream(source: captureSource) {
         activeCaptureSource = source;
+        sourceUnknown = false;
         if (source === captureSource.microphone) {
             initiateMicrophoneStream();
             return;
@@ -141,32 +147,32 @@ export default defineBackground(() => {
      * After the service worker was stopped and restarted, its in-memory state is gone while the
      * visualizer window, its settings pop-out and the capture in the offscreen document may still
      * be running. Adopt the windows, and the tab this extension is capturing, so a click focuses
-     * the visualizer instead of opening a second one.
-     * Returns 'none' (no open visualizer), 'tab' (adopted, a tab capture found) or 'unknown'
-     * (adopted, no tab capture: the source may be the microphone or a failed capture).
+     * the visualizer instead of opening a second one. If no tab capture is found, the source may be
+     * the microphone or a failed capture: sourceUnknown is set and clicks only focus.
      */
-    async function adoptOpenWindows(): Promise<'none' | 'tab' | 'unknown'> {
+    async function adoptOpenWindows(): Promise<void> {
         try {
             const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
             const windowOf = (page: string) =>
                 contexts.find((c) => c.windowId >= 0 && c.documentUrl?.startsWith(chrome.runtime.getURL(page)))
                     ?.windowId;
             const visualizerWindowId = windowOf('animationWindow.html');
-            if (visualizerWindowId === undefined) return 'none';
+            if (visualizerWindowId === undefined) return;
             animationWindowId = visualizerWindowId;
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(
                 (c) => c.status === 'active' || c.status === 'pending',
             );
-            if (!captured) return 'unknown';
+            if (!captured) {
+                sourceUnknown = true;
+                return;
+            }
             tabId = captured.tabId;
             activeCaptureSource = captureSource.tab;
             streaming = true;
-            return 'tab';
         } catch (error) {
             // biome-ignore lint/suspicious/noConsole: adoption failures should be visible in extension logs
             console.warn('Could not look up open extension windows:', error);
-            return 'none';
         }
     }
 
@@ -180,16 +186,15 @@ export default defineBackground(() => {
         }
         actionInFlight = true;
         try {
-            // After adopting a window whose source is unknown, this click only focuses it.
-            const adopted = animationWindowId === null ? await adoptOpenWindows() : 'none';
+            if (animationWindowId === null) await adoptOpenWindows();
             if (animationWindowId !== null) {
                 // The window is already open. In Tab mode, move the capture to the clicked tab if it
                 // is not the captured one (or the capture failed, e.g. it started on a chrome:// or
                 // New Tab page), whether or not that tab plays sound. A tab that cannot be captured
                 // keeps the running capture (see captureTabForOpenWindow). Microphone mode, a restart
-                // in flight and an adopted window with an unknown source only focus.
+                // in flight and an adopted window with an unknown source (sourceUnknown) only focus.
                 if (
-                    adopted !== 'unknown' &&
+                    !sourceUnknown &&
                     (!streaming || tab.id !== tabId) &&
                     !restartInFlight &&
                     activeCaptureSource === captureSource.tab &&
@@ -395,6 +400,7 @@ export default defineBackground(() => {
         if (windowId === animationWindowId) {
             animationWindowId = null;
             tabId = null;
+            sourceUnknown = false;
             if (settingsWindowId) {
                 chrome.windows.remove(settingsWindowId);
             }

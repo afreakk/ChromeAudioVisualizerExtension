@@ -2651,6 +2651,8 @@ test('after a service worker restart, an action click focuses the open visualize
             `--load-extension=${EXTENSION_PATH}`,
             '--no-first-run',
             '--disable-default-apps',
+            '--use-fake-device-for-media-stream',
+            '--use-fake-ui-for-media-stream',
         ],
     });
     try {
@@ -2679,6 +2681,28 @@ test('after a service worker restart, an action click focuses the open visualize
             chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }),
         );
         await settingsPage;
+        // Switch to the microphone: a running mic capture leaves no trace the new worker can find
+        await visualizer.evaluate(
+            () =>
+                new Promise<void>((resolve, reject) => {
+                    chrome.runtime.onMessage.addListener(
+                        (m: { action?: string; nonce?: string; success?: boolean; activeSource?: string }) => {
+                            if (m?.action !== 'restart-capture-ack' || m.nonce !== 'to-mic') return;
+                            if (m.success && m.activeSource === 'microphone') resolve();
+                            else reject(new Error(`mic switch failed: ${JSON.stringify(m)}`));
+                        },
+                    );
+                    chrome.runtime.sendMessage({
+                        target: 'background',
+                        action: 'restart-capture',
+                        nonce: 'to-mic',
+                        source: 'microphone',
+                    });
+                }),
+        );
+        // Let the offscreen mic capture settle first: a retry it sends after the restart would tell the
+        // new worker the source
+        await visualizer.waitForTimeout(3000);
 
         // Stop the worker, then wake it with a message from an extension page
         const cdp = await ctx.newCDPSession(seedPage);
@@ -2747,8 +2771,21 @@ test('after a service worker restart, an action click focuses the open visualize
         await expect.poll(visualizerFocused).toBe(true);
         await seedPage.waitForTimeout(1500);
         expect(await popups()).toHaveLength(2); // visualizer + settings, no new window
-        // No capture is known (it could be the microphone), so this click must not start one
+        // No tab capture is found (it is the microphone), so this click must not start one
         expect(await evalInWorker('JSON.stringify(globalThis.__streamIdRequests)')).toBe('[]');
+
+        // Nor may a later click: the window is adopted now, but the source is still unknown. It
+        // would stop the microphone and capture the tab while the dropdown still says Microphone
+        await evalInWorker(`(async () => {
+            const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+            await chrome.windows.update(normal.id, { focused: true });
+        })()`);
+        await expect.poll(visualizerFocused).toBe(false);
+        await evalInWorker(clickActiveTab);
+        await expect.poll(visualizerFocused).toBe(true);
+        await seedPage.waitForTimeout(1500);
+        expect(await evalInWorker('JSON.stringify(globalThis.__streamIdRequests)')).toBe('[]');
+        expect(await options.evaluate(() => (window as unknown as { __stops: number }).__stops)).toBe(0);
 
         // Closing the adopted visualizer closes the adopted pop-out and stops the capture
         await evalInWorker(`chrome.windows.remove(${visualizerWindowId})`);
