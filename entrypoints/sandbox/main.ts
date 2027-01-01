@@ -139,7 +139,7 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             const { preset } = sceneManager.currentSettings as { preset?: unknown };
             if (typeof preset !== 'string') break;
             window.sandboxEventMessageHolder?.source?.postMessage(
-                { target: messageTarget.settings, action: 'butterchurn-preset-cycled', preset },
+                { target: messageTarget.settings, action: messageAction.butterchurnPresetPlaying, preset },
                 { targetOrigin: window.sandboxEventMessageHolder.origin },
             );
             break;

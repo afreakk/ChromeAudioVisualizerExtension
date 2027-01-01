@@ -2481,10 +2481,9 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
     await page.close();
 });
 
-test('a preset Butterchurn cycles to while the pop-out loads shows there, and a change in the pop-out keeps it', async () => {
-    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
-    const sandbox = getSandboxFrame(page);
-    // Run preset cycling by hand: keep the interval callback Butterchurn arms for cycleSeconds 600
+/** Run Butterchurn's preset cycling by hand (in the embedded UI): Seconds per Preset 600, and keep the
+ *  interval callback that arms, for cycleButterchurnOnce. */
+async function cycleButterchurnByHand(sandbox: Frame) {
     await sandbox.evaluate(() => {
         const w = window as unknown as { __cycleTick: (() => void) | null };
         w.__cycleTick = null;
@@ -2498,6 +2497,28 @@ test('a preset Butterchurn cycles to while the pop-out loads shows there, and a 
     expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
         'function',
     );
+}
+
+/** Cycle to another preset now, as Butterchurn's timer does. Returns the preset it cycled to. */
+async function cycleButterchurnOnce(sandbox: Frame): Promise<string> {
+    const cycled = await sandbox.evaluate(() => {
+        let preset = '';
+        const record = (e: Event) => {
+            preset = (e as CustomEvent<string>).detail;
+        };
+        window.addEventListener('butterchurn-preset-cycled', record);
+        (window as unknown as { __cycleTick: () => void }).__cycleTick();
+        window.removeEventListener('butterchurn-preset-cycled', record);
+        return preset;
+    });
+    expect(cycled).toBeTruthy();
+    return cycled;
+}
+
+test('a preset Butterchurn cycles to while the pop-out loads shows there, and a change in the pop-out keeps it', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
     const before = await guiValue(sandbox, 'Preset');
     // Pin the order a slow pop-out load gives: background opens the window (URL built at the click) only
     // after the cycle notice went out, so nothing listened for it. Here the notice is otherwise late: the
@@ -2525,17 +2546,7 @@ test('a preset Butterchurn cycles to while the pop-out loads shows there, and a 
     const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
     await clickGuiButton(sandbox, 'Open settings in Window');
     // Cycle right after the click: the pop-out's URL has the old preset
-    const cycled = await sandbox.evaluate(() => {
-        let preset = '';
-        const record = (e: Event) => {
-            preset = (e as CustomEvent<string>).detail;
-        };
-        window.addEventListener('butterchurn-preset-cycled', record);
-        (window as unknown as { __cycleTick: () => void }).__cycleTick();
-        window.removeEventListener('butterchurn-preset-cycled', record);
-        return preset;
-    });
-    expect(cycled).toBeTruthy();
+    const cycled = await cycleButterchurnOnce(sandbox);
     expect(cycled).not.toBe(before);
     const popup = await opened;
     const popupErrors = collectErrors(popup);
@@ -2544,6 +2555,72 @@ test('a preset Butterchurn cycles to while the pop-out loads shows there, and a 
         .toHaveValue(cycled);
 
     // A change in the pop-out sends its settings to the scene: the scene stays on that preset
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a late answer with the playing preset does not undo a preset picked in the pop-out; cycles still show there', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
+    const before = await guiValue(sandbox, 'Preset');
+    // Hold the sandbox's preset messages in the visualizer page, as a busy visualizer delays them.
+    // Capture phase: runs before the page's own listener, which forwards them to the pop-out.
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__held = [];
+        w.__hold = true;
+        window.addEventListener(
+            'message',
+            (e) => {
+                const action = (e.data as { action?: string } | null)?.action;
+                if (!w.__hold || !['butterchurn-preset-playing', 'butterchurn-preset-cycled'].includes(action ?? ''))
+                    return;
+                e.stopImmediatePropagation();
+                w.__held.push(e.data);
+            },
+            true,
+        );
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    const presetSelect = datGuiRow(popup, 'Preset').locator('select');
+    await expect(presetSelect).toHaveValue(before as string);
+    // The sandbox has answered the pop-out's question with the preset playing now
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length)).toBe(1);
+
+    // The user picks another preset with the keyboard, then leaves the dropdown
+    await presetSelect.focus();
+    await popup.keyboard.press('ArrowDown');
+    const picked = await presetSelect.inputValue();
+    expect(picked).not.toBe(before);
+    await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
+    await page.waitForTimeout(500);
+
+    // Only now the answer arrives: the pop-out keeps the pick
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__hold = false;
+        for (const data of w.__held) window.dispatchEvent(new MessageEvent('message', { data }));
+    });
+    await page.waitForTimeout(1000);
+    await expect(presetSelect, 'pop-out keeps the pick').toHaveValue(picked);
+
+    // A real cycle still shows in the pop-out, and a change there keeps the scene on it
+    const cycled = await cycleButterchurnOnce(sandbox);
+    expect(cycled).not.toBe(picked);
+    await expect(presetSelect, 'pop-out follows a cycle').toHaveValue(cycled);
     await setGuiValue(popup, 'Blend Seconds', 1);
     await page.waitForTimeout(500);
     await popup.close();
