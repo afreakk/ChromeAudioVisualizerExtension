@@ -3135,7 +3135,8 @@ test('after a service worker restart, an action click focuses the open visualize
             });
             const reply = new Promise<string>((resolve) => {
                 browserCdp.on('Target.receivedMessageFromTarget', (e) => {
-                    if (e.sessionId === sessionId) resolve(e.message);
+                    // Only the reply: Chrome 159 also sends events (Inspector.workerScriptLoaded) on attach
+                    if (e.sessionId === sessionId && JSON.parse(e.message).id === 1) resolve(e.message);
                 });
             });
             await browserCdp.send('Target.sendMessageToTarget', {
