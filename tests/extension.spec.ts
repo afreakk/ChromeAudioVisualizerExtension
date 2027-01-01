@@ -2115,6 +2115,49 @@ test('keys: ←/→ step through the scene dropdown and persist, N picks another
     await bc.page.close();
 });
 
+test('keys: after a click on a panel slider or checkbox, ←/→ leave the scene alone until a click on the visuals', async () => {
+    // Such a click leaves focus on <body>. A user who drags a slider, then presses → to fine-tune it,
+    // must not get the next scene (and lose the tweak).
+    const { page, frame, errors } = await openAnimationPage();
+    const order = Object.values(sceneNames);
+    const next = order[order.indexOf(LIGHT_SCENE) + 1];
+    // Open a folder without a pointer event on the panel
+    const openFolder = (title: string) =>
+        frame.locator('.dg li.title', { hasText: title }).evaluate((el: HTMLElement) => el.click());
+    const control = (label: string) => frame.locator('.dg li.cr', { hasText: label });
+    const clickVisuals = () => page.mouse.click(400, 600);
+    const keysIgnored = async () => {
+        await page.keyboard.press('ArrowRight');
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowRight');
+        await page.waitForTimeout(500);
+        expect(await selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+    };
+    const arrowsSwitchScene = async () => {
+        await page.keyboard.press('ArrowRight');
+        await expect.poll(() => selectedSceneInUi(frame)).toBe(next);
+        await page.keyboard.press('ArrowLeft');
+        await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+    };
+
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('BODY');
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    // The switch back rebuilt the scene's folders
+    await openFolder('Visual Effects');
+    await control('Enable Rotation').locator('input[type=checkbox]').click();
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
@@ -3322,9 +3365,9 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
-    test('F and N on a focused dropdown: no type-ahead jump; N picks a preset, F toggles fullscreen', async () => {
-        // A dropdown stays focused after a pick. Its type-ahead must not turn N into NeuralWeb, F into
-        // FrostFire or an 'f…' preset.
+    test('a focused dropdown keeps F and N for its type-ahead; after a click on the visuals they are shortcuts again', async () => {
+        // A dropdown stays focused after a pick. F and N then jump to the next option starting with that
+        // letter, as in any dropdown: no fullscreen, no random preset.
         const key = 'audio-visualizer-settings-selectedScene';
         const seed = await captureContext.newPage();
         await seed.goto(`chrome-extension://${captureExtensionId}/options.html`);
@@ -3339,35 +3382,57 @@ test.describe('capture source live switching', () => {
                     );
                     const select = row?.querySelector('select') as HTMLSelectElement;
                     select.focus();
-                    return document.activeElement === select ? select.value : null;
+                    return document.activeElement === select;
                 }, label);
-            const blur = () => frame.locator('body').evaluate(() => (document.activeElement as HTMLElement).blur());
-            const toggleFullscreenTwice = async () => {
-                await page.keyboard.press('f');
-                await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
-                await page.keyboard.press('f');
-                await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+            // Read the focused dropdown itself: dat.gui doesn't update a focused dropdown
+            const focusedValue = () =>
+                frame.locator('body').evaluate(() => (document.activeElement as HTMLSelectElement).value);
+            // Where the browser's type-ahead goes: the next option after the selected one (wrapping
+            // round) whose text starts with the letter
+            const typeAheadTarget = (letter: string) =>
+                frame.locator('body').evaluate((_body, c) => {
+                    const select = document.activeElement as HTMLSelectElement;
+                    const n = select.options.length;
+                    for (let i = 1; i < n; i++) {
+                        const option = select.options[(select.selectedIndex + i) % n];
+                        if (option.text.trim().toLowerCase().startsWith(c)) return option.value;
+                    }
+                    return null;
+                }, letter);
+            const typeAhead = async (letter: string) => {
+                const target = await typeAheadTarget(letter);
+                expect(target, `another option starts with ${letter}`).toBeTruthy();
+                await page.keyboard.press(letter);
+                await expect.poll(focusedValue).toBe(target);
+                // F goes through the offscreen document: give it time. This also ends the type-ahead's
+                // 1 s buffer, so the next letter starts a new search.
+                await page.waitForTimeout(1500);
+                expect(await isFullscreen(), `${letter} toggles no fullscreen`).toBe(false);
             };
 
-            // "Select Scene" focused
-            expect(await focusSelect('Select Scene')).toBe('Butterchurn');
+            // Preset dropdown focused (no preset in the pack starts with N)
+            expect(await focusSelect('Preset')).toBe(true);
+            await typeAhead('f');
+
+            // A click on the visuals gives the keys back. The first mouse input to this action-opened
+            // window can get lost in the test browser: move first
+            await page.mouse.move(790, 440);
+            await page.mouse.click(800, 450);
+            expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('BODY');
             const before = await butterchurnPreset(frame);
             await page.keyboard.press('n');
             await expect.poll(() => butterchurnPreset(frame)).not.toBe(before);
-            expect(await selectedSceneInUi(frame), 'N is no type-ahead to NeuralWeb').toBe('Butterchurn');
-            await toggleFullscreenTwice();
-            expect(await selectedSceneInUi(frame)).toBe('Butterchurn');
-            await blur();
+            await page.keyboard.press('f');
+            await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+            await page.keyboard.press('f');
+            await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
 
-            // Preset dropdown focused (dat.gui doesn't update a focused dropdown, so read it after blur)
-            const shown = await focusSelect('Preset');
-            expect(shown).toBeTruthy();
-            await page.keyboard.press('n');
-            await toggleFullscreenTwice();
-            expect(await butterchurnPreset(frame), 'no type-ahead jump in the preset dropdown').toBe(shown);
-            await blur();
-            await expect.poll(() => butterchurnPreset(frame)).not.toBe(shown);
-            expect(await selectedSceneInUi(frame)).toBe('Butterchurn');
+            // "Select Scene" focused
+            expect(await focusSelect('Select Scene')).toBe(true);
+            await typeAhead('n');
+            expect(await selectedSceneInUi(frame)).toBe(sceneNames.NeuralWeb);
+            await typeAhead('f');
+            expect(await selectedSceneInUi(frame)).toBe(sceneNames.FloatingCubes);
 
             expectNoUnexpectedErrors(errors);
             await page.close();
