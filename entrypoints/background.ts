@@ -2,6 +2,7 @@ import { SettingsWindowEvent } from '@/src/userInterface/settings/events/Setting
 import {
     AudioProblemEvent,
     audioProblem,
+    CaptureSourceChangedEvent,
     captureSource,
     GenericEvent,
     InitiateStreamEvent,
@@ -26,10 +27,17 @@ export default defineBackground(() => {
     let priorCaptureSource: captureSource = captureSource.tab;
     let restartInFlight = false;
     let pendingRestartNonce: string | null = null;
+    // Restarts that arrived while another was in flight. Their failure acks wait for its outcome,
+    // so they carry the source that really runs (set early to the restart's target).
+    let rejectedRestartNonces: string[] = [];
     let awaitingMicPrime = false;
     // Why the current animation window has no audio. Kept for the window to ask for on load,
     // because a capture failure at startup happens before the window can receive messages.
     let currentAudioProblem: audioProblem | null = null;
+    // The captured track ended and capture was stopped on purpose: offscreen's retry requests
+    // (sent on every scene build) must not start a capture the user didn't pick. Cleared when the
+    // user starts one (icon click, dropdown) or the window closes.
+    let stoppedAfterTrackEnded = false;
 
     function reportAudioProblem(problem: audioProblem): void {
         currentAudioProblem = problem;
@@ -44,6 +52,14 @@ export default defineBackground(() => {
 
     function sendRestartAck(success: boolean): void {
         if (pendingRestartNonce === null) return;
+        for (const nonce of rejectedRestartNonces) {
+            try {
+                chrome.runtime.sendMessage(new RestartCaptureAckEvent(nonce, false, activeCaptureSource).toMessage());
+            } catch (_e) {
+                // Receiving end may not exist
+            }
+        }
+        rejectedRestartNonces = [];
         const ack = new RestartCaptureAckEvent(pendingRestartNonce, success, activeCaptureSource);
         try {
             chrome.runtime.sendMessage(ack.toMessage());
@@ -112,6 +128,7 @@ export default defineBackground(() => {
         // drives later switches via restart-capture messages that carry the new source.
         activeCaptureSource = captureSource.tab;
         currentAudioProblem = null;
+        stoppedAfterTrackEnded = false;
         let windowOpened = false;
 
         try {
@@ -173,9 +190,9 @@ export default defineBackground(() => {
 
         // Handle offscreen stream-recovery request (hot-reload / retry path).
         if (message.action === messageAction.initiateStream) {
-            if (animationWindowId === null) {
-                // No animation window exists; drop silently. Restart ack flags
-                // are owned by the mic-prime-succeeded path.
+            if (animationWindowId === null || stoppedAfterTrackEnded) {
+                // No animation window exists, or its capture ended and was stopped; drop silently.
+                // Restart ack flags are owned by the mic-prime-succeeded path.
                 return;
             }
             const recoverySource = toCaptureSource((message as InitiateStreamEvent).source);
@@ -233,17 +250,14 @@ export default defineBackground(() => {
             const restartMessage = message as RestartCaptureEvent;
             const nonce = restartMessage.nonce;
             if (restartInFlight) {
-                // Already processing a restart; reject this one so the UI re-enables.
-                try {
-                    const rejectAck = new RestartCaptureAckEvent(nonce, false, activeCaptureSource);
-                    chrome.runtime.sendMessage(rejectAck.toMessage());
-                } catch (_e) {
-                    // Receiving end may not exist
-                }
+                // Already processing a restart; reject this one once that one is done (sendRestartAck),
+                // so the UI re-enables on the source that really runs.
+                rejectedRestartNonces.push(nonce);
                 return;
             }
             restartInFlight = true;
             pendingRestartNonce = nonce;
+            stoppedAfterTrackEnded = false;
             priorCaptureSource = activeCaptureSource;
             (async () => {
                 try {
@@ -307,6 +321,19 @@ export default defineBackground(() => {
         if (!streaming || restartInFlight || animationWindowId === null) return;
         const problem = activeCaptureSource === captureSource.tab ? audioProblem.tabClosed : audioProblem.micEnded;
         stopStream();
+        stoppedAfterTrackEnded = true;
+        if (activeCaptureSource === captureSource.microphone) {
+            // Re-picking the selected dropdown option fires no change, so the UIs show Current tab
+            // with nothing captured; picking Microphone again restarts it.
+            activeCaptureSource = captureSource.tab;
+            try {
+                chrome.runtime
+                    .sendMessage(new CaptureSourceChangedEvent(captureSource.tab).toMessage())
+                    .catch(() => {});
+            } catch (_e) {
+                // Receiving end may not exist
+            }
+        }
         reportAudioProblem(problem);
     }
 
@@ -327,6 +354,7 @@ export default defineBackground(() => {
             animationWindowId = null;
             tabId = null;
             currentAudioProblem = null;
+            stoppedAfterTrackEnded = false;
             if (settingsWindowId) {
                 chrome.windows.remove(settingsWindowId);
             }

@@ -949,7 +949,18 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     const silence = { timeByteArray: new Array(256).fill(0) };
 
     // Microphone source (e.g. a "Monitor of" input with nothing playing): the mic text, not the tab one
+    const beforeSwitch = await sw.evaluate(() => Date.now());
     await sendRestartAck(sw, 'microphone');
+    // A frame with sound captured before the switch (still in flight from the old source) doesn't count
+    await sw.evaluate(
+        (timestamp) =>
+            chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
+            }),
+        beforeSwitch - 50,
+    );
     await sendFrameViaRuntime(sw, silence, 5500);
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
     await expect(notice).toHaveText(
@@ -2470,6 +2481,72 @@ test.describe('capture source live switching', () => {
         await expect(notice).toHaveText(
             "Microphone / system audio stopped. Check that it's connected, then select it again under Capture source.×",
         );
+        // The dropdown shows Current tab, so picking Microphone again is a change that restarts it
+        await expect.poll(async () => (await captureSelect(frame))?.value, { timeout: 15_000 }).toBe('tab');
+
+        // Nothing is captured on its own: not the mic (offscreen's local retry) and not a tab (background's
+        // recovery), even when a scene build sends start-stream, which kicks off offscreen's retries
+        const sw = await getServiceWorker(captureContext);
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as { __tabLookups: number; __origQuery?: unknown };
+            g.__tabLookups = 0;
+            g.__origQuery = chrome.tabs.query;
+            const orig = chrome.tabs.query.bind(chrome.tabs);
+            (chrome.tabs as unknown as { query: unknown }).query = (...args: Parameters<typeof orig>) => {
+                g.__tabLookups++;
+                return orig(...args);
+            };
+        });
+        try {
+            const framesAfterEnd = await page.evaluate(
+                () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+            );
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'offscreen',
+                    action: 'start-stream',
+                    streamType: 'singleChannel',
+                }),
+            );
+            await page.waitForTimeout(2000);
+            expect(await sw.evaluate(() => (globalThis as unknown as { __tabLookups: number }).__tabLookups)).toBe(0);
+            const framesNow = await page.evaluate(
+                () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+            );
+            expect(framesNow - framesAfterEnd).toBeLessThanOrEqual(2);
+        } finally {
+            await sw.evaluate(() => {
+                const g = globalThis as unknown as { __origQuery?: unknown };
+                if (g.__origQuery) (chrome.tabs as unknown as { query: unknown }).query = g.__origQuery;
+            });
+        }
+
+        // Picking Microphone starts it again
+        const acksBefore = (await readAcks(page)).length;
+        await frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 15_000 }).toBe(acksBefore + 1);
+        expect((await readAcks(page)).at(-1)).toMatchObject({ success: true, activeSource: 'microphone' });
+        const framesBeforeRestart = await page.evaluate(
+            () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+        );
+        await expect
+            .poll(
+                async () =>
+                    (await page.evaluate(
+                        () => (window as unknown as { __audioFrameCount: number }).__audioFrameCount,
+                    )) - framesBeforeRestart,
+                { timeout: 15_000 },
+            )
+            .toBeGreaterThanOrEqual(10);
+        // Capture starting removes the notice
+        await expect(notice).toHaveCount(0);
 
         expectNoUnexpectedErrors(errors);
         await page.close();
@@ -2502,11 +2579,51 @@ test.describe('capture source live switching', () => {
         const acks = await readAcks(page);
         expect(acks.map((a) => a.nonce)).toEqual(['nonce-B', 'nonce-A']);
         expect(acks[0].success).toBe(false);
+        // The rejection waits for A, so it carries the source that really runs
+        expect(acks[0].activeSource).toBe('microphone');
         expect(acks[1]).toEqual({ nonce: 'nonce-A', success: true, activeSource: 'microphone' });
 
         expectNoUnexpectedErrors(errors);
         await page.close();
         await seedPage.close();
+    });
+
+    test('a restart rejected while a Tab→Mic switch is in flight carries Tab when the mic is denied', async () => {
+        const page = await captureContext.newPage();
+        const errors = collectErrors(page);
+        await page.addInitScript(() => {
+            (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = () =>
+                Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
+        });
+        await page.goto(`chrome-extension://${captureExtensionId}/animationWindow.html`);
+        await page.frameLocator('#theFrame').locator('.dg.main').first().waitFor({ state: 'attached' });
+        await recordAcks(page);
+
+        await page.evaluate(() => {
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'nonce-A',
+                source: 'microphone',
+            });
+            chrome.runtime.sendMessage({
+                target: 'background',
+                action: 'restart-capture',
+                nonce: 'nonce-B',
+                source: 'tab',
+            });
+        });
+
+        await expect.poll(async () => (await readAcks(page)).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+        // Background set Microphone early for A; B's rejection used to carry it although A fell back to Tab
+        expect(await readAcks(page)).toEqual([
+            { nonce: 'nonce-B', success: false, activeSource: 'tab' },
+            { nonce: 'nonce-A', success: false, activeSource: 'tab' },
+        ]);
+
+        const denial = /Microphone permission denied/;
+        expectNoUnexpectedErrors(errors, [denial]);
+        await page.close();
     });
 
     test('microphone permission failure emits failure ack and re-enables the dropdown', async () => {

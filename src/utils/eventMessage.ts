@@ -28,6 +28,7 @@ export enum messageAction {
     audioStarted = 'audio-started',
     getAudioProblem = 'get-audio-problem',
     captureEnded = 'capture-ended',
+    captureSourceChanged = 'capture-source-changed',
 }
 /** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
 export enum audioProblem {
@@ -238,6 +239,24 @@ export class RestartCaptureAckEvent extends GenericEvent {
             action: this.action,
             nonce: this.nonce,
             success: this.success,
+            activeSource: this.activeSource,
+        };
+    }
+}
+/** Background changed the capture source without a restart-capture (the mic track ended, so it
+ *  shows Current tab with nothing captured). The settings UIs and the animation window mirror it. */
+export class CaptureSourceChangedEvent extends GenericEvent {
+    activeSource: captureSource;
+
+    constructor(activeSource: captureSource) {
+        super(messageTarget.settings, messageAction.captureSourceChanged);
+        this.activeSource = activeSource;
+    }
+
+    override toMessage() {
+        return {
+            target: this.target,
+            action: this.action,
             activeSource: this.activeSource,
         };
     }

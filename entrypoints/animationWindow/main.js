@@ -76,10 +76,13 @@ const NO_SOUND_HINT_MS = 5000;
 let soundHeard = false;
 let noSoundHintShown = false;
 let firstSilentFrameTime = null;
+// Frames captured before the last source switch (still in flight from the old source) are ignored
+let ignoreFramesBefore = 0;
 
 // The capture source background runs, for the hint's text. The window always opens on Tab; background
-// says which source runs in every restart-capture ack (each dropdown change, success or failure) and
-// in close-settings-window (the embedded panel is rebuilt with it).
+// says which source runs in every restart-capture ack (each dropdown change, success or failure), in
+// capture-source-changed (the mic track ended: back to Tab, nothing captured) and in
+// close-settings-window (the embedded panel is rebuilt with it).
 let activeSource = captureSource.tab;
 
 /** A new source gets its own "No sound yet" check: a hint about the old source goes, and silence
@@ -91,18 +94,24 @@ function setActiveSource(value) {
     soundHeard = false;
     noSoundHintShown = false;
     firstSilentFrameTime = null;
+    ignoreFramesBefore = Date.now();
     hideAudioNotice(audioProblem.noSoundYet);
 }
 
 chrome.runtime.onMessage.addListener((message) => {
-    if (message.action === messageAction.restartCaptureAck) setActiveSource(message.activeSource);
+    if (
+        message.action === messageAction.restartCaptureAck ||
+        message.action === messageAction.captureSourceChanged
+    ) {
+        setActiveSource(message.activeSource);
+    }
     if (message.action === messageAction.closeSettingsWindow && message.source) setActiveSource(message.source);
-    if (!soundHeard && message.action === messageAction.updateAudioData) {
+    const frameTime = message.audioData?.timestamp ?? Date.now();
+    if (!soundHeard && message.action === messageAction.updateAudioData && frameTime >= ignoreFramesBefore) {
         if (audioHasSound(message.audioData)) {
             soundHeard = true;
             hideAudioNotice(audioProblem.noSoundYet);
         } else if (!noSoundHintShown) {
-            const frameTime = message.audioData?.timestamp ?? Date.now();
             firstSilentFrameTime ??= frameTime;
             if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
                 noSoundHintShown = true;
