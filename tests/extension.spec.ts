@@ -3672,6 +3672,72 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    /** Count offscreen's recovery requests (it sends them to background) on an extension page that
+     *  outlives the visualizer. */
+    async function recoveryRequestCounter() {
+        const probe = await captureContext.newPage();
+        await probe.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        await probe.evaluate(() => {
+            const w = window as unknown as { __recoveryRequests: number };
+            w.__recoveryRequests = 0;
+            chrome.runtime.onMessage.addListener((m: { target?: string; action?: string }) => {
+                if (m?.target === 'background' && m.action === 'initiate-stream') w.__recoveryRequests++;
+            });
+        });
+        return () => probe.evaluate(() => (window as unknown as { __recoveryRequests: number }).__recoveryRequests);
+    }
+
+    /** Open the visualizer (on a stubbed stream id) and end its capture. Offscreen then asks once for
+     *  a new one and hears "stopped" (see the test above), so it asks no more until background starts
+     *  or stops a capture. Returns the count of its asks from the capture end on. */
+    async function openAndEndCapture() {
+        await stubTabCapture();
+        const { seedPage, page, errors } = await openViaAction();
+        await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'capture-ended' }));
+        await expect(page.locator('#no-audio-notice')).toHaveAttribute('data-problem', 'tab-closed', {
+            timeout: 10_000,
+        });
+        const requests = await recoveryRequestCounter();
+        const sceneBuild = () =>
+            page.evaluate(() =>
+                chrome.runtime.sendMessage({
+                    target: 'offscreen',
+                    action: 'start-stream',
+                    streamType: 'singleChannel',
+                }),
+            );
+        await sceneBuild();
+        await expect.poll(requests).toBe(1);
+        await sceneBuild();
+        await page.waitForTimeout(1000);
+        expect(await requests()).toBe(1);
+        return { seedPage, page, errors, requests };
+    }
+
+    test('after a track end, a click-to-move capture that fails to start makes offscreen ask again', async () => {
+        const { page, errors, requests } = await openAndEndCapture();
+        const otherPage = await captureContext.newPage();
+        await otherPage.goto('about:blank');
+        const otherTabId = await tabIdOf(otherPage);
+
+        await clickAction(otherTabId);
+
+        // Offscreen cannot open the stubbed stream id, as when a real one fails: it asks for a new one
+        await expect.poll(requests).toBeGreaterThan(1);
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+    });
+
+    test('after a track end, a new window whose capture fails to start makes offscreen ask again', async () => {
+        const { page, requests } = await openAndEndCapture();
+        await page.close();
+
+        const next = await openViaAction();
+
+        await expect.poll(requests).toBeGreaterThan(1);
+        expectNoUnexpectedErrors(next.errors);
+    });
+
     test('a restart-capture arriving while another is in flight is rejected, and the first completes', async () => {
         const { seedPage, page, errors } = await openViaAction();
         await recordAcks(page);
