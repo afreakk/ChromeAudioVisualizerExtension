@@ -134,6 +134,17 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             settingsUserInterface.destroy();
             break;
 
+        case messageAction.getButterchurnPreset: {
+            // From the pop-out settings window once it listens: a preset cycled while it loaded never reached it
+            const { preset } = sceneManager.currentSettings as { preset?: unknown };
+            if (typeof preset !== 'string') break;
+            window.sandboxEventMessageHolder?.source?.postMessage(
+                { target: messageTarget.settings, action: 'butterchurn-preset-cycled', preset },
+                { targetOrigin: window.sandboxEventMessageHolder.origin },
+            );
+            break;
+        }
+
         case messageAction.closeSettingsWindow: {
             const closeMessage = message.data as { source?: unknown };
             const initialSource =

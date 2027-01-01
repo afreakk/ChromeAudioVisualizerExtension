@@ -1,6 +1,6 @@
 import { markScenesUnusable, UNUSABLE_SCENES_ACTION } from '@/src/scene/sceneHealth';
 import { type RunningScene, SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
-import { captureSource } from '@/src/utils/eventMessage';
+import { captureSource, GenericEvent, messageAction, messageTarget } from '@/src/utils/eventMessage';
 
 document.body.style.backgroundColor = 'black';
 const params = new URLSearchParams(location.search);
@@ -36,3 +36,10 @@ chrome.runtime.onMessage.addListener((message) => {
         window.dispatchEvent(new CustomEvent('butterchurn-preset-cycled', { detail: message.preset }));
     }
 });
+// The preset in the URL is the one playing at the click; one Butterchurn cycled to before this listener
+// existed was lost. Ask for the playing one (the reply comes as a butterchurn-preset-cycled).
+chrome.runtime
+    .sendMessage(new GenericEvent(messageTarget.animation, messageAction.getButterchurnPreset).toMessage())
+    .catch(() => {
+        // Visualizer already closed
+    });

@@ -29,6 +29,7 @@ export enum messageAction {
     getAudioProblem = 'get-audio-problem',
     captureEnded = 'capture-ended',
     captureSourceChanged = 'capture-source-changed',
+    getButterchurnPreset = 'get-butterchurn-preset',
 }
 /** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
 export enum audioProblem {

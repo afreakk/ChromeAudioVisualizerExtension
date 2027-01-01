@@ -2481,6 +2481,81 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
     await page.close();
 });
 
+test('a preset Butterchurn cycles to while the pop-out loads shows there, and a change in the pop-out keeps it', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    // Run preset cycling by hand: keep the interval callback Butterchurn arms for cycleSeconds 600
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycleTick: (() => void) | null };
+        w.__cycleTick = null;
+        const original = window.setInterval;
+        window.setInterval = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+            if (ms === 600_000) w.__cycleTick = fn;
+            return original(fn, ms, ...args);
+        }) as typeof window.setInterval;
+    });
+    await setGuiValue(sandbox, 'Seconds per Preset', 600);
+    expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
+        'function',
+    );
+    const before = await guiValue(sandbox, 'Preset');
+    // Pin the order a slow pop-out load gives: background opens the window (URL built at the click) only
+    // after the cycle notice went out, so nothing listened for it. Here the notice is otherwise late: the
+    // cycle's preset load holds the thread the animation window forwards it on. One-shot, 5 s at most.
+    const sw = await getServiceWorker();
+    await sw.evaluate(() => {
+        const windows = chrome.windows as unknown as { create: (o: chrome.windows.CreateData) => unknown };
+        const original = windows.create;
+        const noticeSent = new Promise<void>((resolve) => {
+            const onMessage = (m: { action?: string }) => {
+                if (m?.action !== 'butterchurn-preset-cycled') return;
+                chrome.runtime.onMessage.removeListener(onMessage);
+                resolve();
+            };
+            chrome.runtime.onMessage.addListener(onMessage);
+            setTimeout(resolve, 5000);
+        });
+        windows.create = async (o) => {
+            windows.create = original;
+            await noticeSent;
+            return original.call(chrome.windows, o);
+        };
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    // Cycle right after the click: the pop-out's URL has the old preset
+    const cycled = await sandbox.evaluate(() => {
+        let preset = '';
+        const record = (e: Event) => {
+            preset = (e as CustomEvent<string>).detail;
+        };
+        window.addEventListener('butterchurn-preset-cycled', record);
+        (window as unknown as { __cycleTick: () => void }).__cycleTick();
+        window.removeEventListener('butterchurn-preset-cycled', record);
+        return preset;
+    });
+    expect(cycled).toBeTruthy();
+    expect(cycled).not.toBe(before);
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    await expect
+        .soft(datGuiRow(popup, 'Preset').locator('select'), 'pop-out shows the playing preset')
+        .toHaveValue(cycled);
+
+    // A change in the pop-out sends its settings to the scene: the scene stays on that preset
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('rapid scene switching does not exhaust WebGL context limit', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
