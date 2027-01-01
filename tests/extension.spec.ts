@@ -1213,6 +1213,41 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     await page.close();
 });
 
+test('a new capture checks for sound again: capture moved to a silent tab gets the "no sound yet" hint', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+    const loud = { timeByteArray: new Array(256).fill(200) };
+
+    // The first tab plays sound: the check stops
+    await sendFrameViaRuntime(sw, loud, 0);
+    // Capture moves to another tab (icon click, Ctrl+Q) or restarts: offscreen says audio started
+    const beforeStart = await sw.evaluate(() => Date.now());
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'animation', action: 'audio-started' }));
+    // A frame with sound from the old capture (still in flight) doesn't count
+    await sw.evaluate(
+        (timestamp) =>
+            chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
+            }),
+        beforeStart - 50,
+    );
+    await sendFrameViaRuntime(sw, silence, 5500);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toHaveText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
+    );
+    // Sound from the new tab removes it
+    await sendFrameViaRuntime(sw, loud, 0);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('clicking the audio notice or its × leaves the keyboard shortcuts working', async () => {
     // The notice lives in the animation window, the shortcuts in the sandbox iframe: a click on the
     // notice must not take keyboard focus away from the iframe.
