@@ -1066,40 +1066,33 @@ test('audio data flows through chrome.runtime relay to sandbox', async () => {
 test('no no-audio notice while audio flows normally', async () => {
     const { page, errors } = await openAnimationPage();
     const sw = await getServiceWorker();
-    // ~6 s of quiet but non-silent audio through the real relay, as offscreen sends it
-    await sw.evaluate(async () => {
-        const quiet = Array.from({ length: 256 }, (_, i) => (i < 40 ? 3 : 0));
-        const end = Date.now() + 6000;
-        while (Date.now() < end) {
-            await chrome.runtime.sendMessage({
-                target: 'animation',
-                action: 'update-audio-data',
-                audioData: { timeByteArray: quiet, timestamp: Date.now() },
-            });
-            await new Promise((resolve) => setTimeout(resolve, 16));
-        }
-    });
+    // ~6 s of quiet but non-silent audio on the audio channel, as offscreen sends it
+    await sendFrameViaChannel(sw, { timeByteArray: Array.from({ length: 256 }, (_, i) => (i < 40 ? 3 : 0)) }, 6000);
     await expect(page.locator('#no-audio-notice')).toHaveCount(0);
     expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
-type RuntimeFrame = { timeByteArray: number[]; timeByteArrayLeft?: number[]; timeByteArrayRight?: number[] };
+type ChannelFrame = { timeByteArray: number[]; timeByteArrayLeft?: number[]; timeByteArrayRight?: number[] };
 
-/** Send the same frame through the real relay (service worker → animation window) for `ms`, at ~60 fps,
- *  as offscreen does; `ms` 0 sends one frame. */
-async function sendFrameViaRuntime(sw: Worker, frame: RuntimeFrame, ms: number) {
+/** Post the same frame on the audio BroadcastChannel (from the service worker) for `ms`, at ~60 fps,
+ *  as Uint8Arrays like offscreen does; `ms` 0 sends one frame. */
+async function sendFrameViaChannel(sw: Worker, frame: ChannelFrame, ms: number) {
     await sw.evaluate(
         async ({ frame, ms }) => {
+            const channel = new BroadcastChannel('cave-audio');
+            const audioData: Record<string, unknown> = {};
+            for (const [key, value] of Object.entries(frame)) audioData[key] = Uint8Array.from(value as number[]);
             const end = Date.now() + ms;
             do {
-                await chrome.runtime.sendMessage({
+                channel.postMessage({
                     target: 'animation',
                     action: 'update-audio-data',
-                    audioData: { ...frame, timestamp: Date.now() },
+                    audioData: { ...audioData, timestamp: Date.now() },
                 });
                 await new Promise((resolve) => setTimeout(resolve, 16));
             } while (Date.now() < end);
+            channel.close();
         },
         { frame, ms },
     );
@@ -1117,12 +1110,12 @@ test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first 
     await expect(notice).toHaveCount(0);
 
     // Decided when a frame arrives, not by a timer: >5 s after the first silent frame but no frame since
-    await sendFrameViaRuntime(sw, silence, 1000);
+    await sendFrameViaChannel(sw, silence, 1000);
     await page.waitForTimeout(4500);
     await expect(notice).toHaveCount(0);
 
     // The next silent frame is >5 s after the first: a silent tab
-    await sendFrameViaRuntime(sw, silence, 0);
+    await sendFrameViaChannel(sw, silence, 0);
     await expect(notice).toBeVisible();
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
     await expect(notice).toContainText(
@@ -1130,11 +1123,11 @@ test('a "no sound yet" hint shows after 5 s of silent frames, goes on the first 
     );
 
     // The quietest possible sound removes it
-    await sendFrameViaRuntime(sw, quiet, 0);
+    await sendFrameViaChannel(sw, quiet, 0);
     await expect(notice).toHaveCount(0);
 
     // A later pause does not bring it back
-    await sendFrameViaRuntime(sw, silence, 6000);
+    await sendFrameViaChannel(sw, silence, 6000);
     await expect(notice).toHaveCount(0);
 
     expectNoUnexpectedErrors(errors);
@@ -1151,9 +1144,9 @@ test('the "no sound yet" hint reads Butterchurn frames: 128 is silence, one samp
     const wiggle = midline.map((v, i) => (i === 500 ? 129 : v));
     const quiet = { timeByteArray: wiggle, timeByteArrayLeft: wiggle, timeByteArrayRight: wiggle };
 
-    await sendFrameViaRuntime(sw, silence, 5500);
+    await sendFrameViaChannel(sw, silence, 5500);
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
-    await sendFrameViaRuntime(sw, quiet, 0);
+    await sendFrameViaChannel(sw, quiet, 0);
     await expect(notice).toHaveCount(0);
 
     expectNoUnexpectedErrors(errors);
@@ -1186,16 +1179,16 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     const beforeSwitch = await sw.evaluate(() => Date.now());
     await sendRestartAck(sw, 'microphone');
     // A frame with sound captured before the switch (still in flight from the old source) doesn't count
-    await sw.evaluate(
-        (timestamp) =>
-            chrome.runtime.sendMessage({
-                target: 'animation',
-                action: 'update-audio-data',
-                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
-            }),
-        beforeSwitch - 50,
-    );
-    await sendFrameViaRuntime(sw, silence, 5500);
+    await sw.evaluate((timestamp) => {
+        const channel = new BroadcastChannel('cave-audio');
+        channel.postMessage({
+            target: 'animation',
+            action: 'update-audio-data',
+            audioData: { timeByteArray: new Uint8Array(256).fill(200), timestamp },
+        });
+        channel.close();
+    }, beforeSwitch - 50);
+    await sendFrameViaChannel(sw, silence, 5500);
     await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
     await expect(notice).toHaveText(
         'No sound yet from Microphone / system audio. Play something, or check which input is selected.×',
@@ -1204,12 +1197,61 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     // Back to Tab: the mic hint goes at once, and the new source gets its own 5 s check
     await sendRestartAck(sw, 'tab');
     await expect(notice).toHaveCount(0);
-    await sendFrameViaRuntime(sw, silence, 5500);
+    await sendFrameViaChannel(sw, silence, 5500);
     await expect(notice).toHaveText(
         'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
     );
 
     expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+// The real path: offscreen's capture loop posts on the audio BroadcastChannel (#59), not chrome.runtime.
+// A second offscreen document in a tab captures a stream the test controls, so no tab capture or mic
+// is needed.
+test('the "no sound yet" hint reads the frames offscreen sends: silence shows it, a tone removes it', async () => {
+    const { page, errors } = await openAnimationPage();
+    const notice = page.locator('#no-audio-notice');
+    const offscreen = await context.newPage();
+    await offscreen.addInitScript(() => {
+        const ctx = new AudioContext();
+        const destination = ctx.createMediaStreamDestination();
+        const w = window as unknown as { __ctx: AudioContext; __tone: () => void };
+        w.__ctx = ctx;
+        w.__tone = () => {
+            const oscillator = ctx.createOscillator();
+            oscillator.connect(destination);
+            oscillator.start();
+        };
+        (navigator.mediaDevices as { getUserMedia: unknown }).getUserMedia = async () => destination.stream;
+    });
+    await offscreen.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+    // A user activation, so its AudioContexts run without the autoplay flag
+    await offscreen.mouse.click(10, 10);
+    await offscreen.evaluate(() => (window as unknown as { __ctx: AudioContext }).__ctx.resume());
+    const sw = await getServiceWorker();
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({
+            target: 'offscreen',
+            action: 'initiate-stream',
+            streamId: '',
+            source: 'microphone',
+        }),
+    );
+    await expect
+        .poll(() => offscreen.evaluate(() => (window as unknown as { captureIsActive?: boolean }).captureIsActive))
+        .toBe(true);
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'offscreen', action: 'start-stream', streamType: 'singleChannel' }),
+    );
+
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet', { timeout: 15_000 });
+    await offscreen.evaluate(() => (window as unknown as { __tone: () => void }).__tone());
+    await expect(notice).toHaveCount(0, { timeout: 5000 });
+
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'offscreen', action: 'stop-stream' }));
+    expectNoUnexpectedErrors(errors);
+    await offscreen.close();
     await page.close();
 });
 

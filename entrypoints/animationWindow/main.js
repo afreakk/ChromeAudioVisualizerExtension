@@ -100,6 +100,22 @@ function setActiveSource(value) {
     hideAudioNotice(audioProblem.noSoundYet);
 }
 
+/** Called with every audio frame from offscreen (number[] arrays, see the channel handler below). */
+function checkForSound(audioData) {
+    const frameTime = audioData?.timestamp ?? Date.now();
+    if (soundHeard || frameTime < ignoreFramesBefore) return;
+    if (audioHasSound(audioData)) {
+        soundHeard = true;
+        hideAudioNotice(audioProblem.noSoundYet);
+    } else if (!noSoundHintShown) {
+        firstSilentFrameTime ??= frameTime;
+        if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
+            noSoundHintShown = true;
+            showAudioNotice(audioProblem.noSoundYet, activeSource);
+        }
+    }
+}
+
 // Per-frame audio from offscreen arrives on a BroadcastChannel as Uint8Arrays. Scenes expect number[],
 // so convert here, once, into reused plain arrays (postMessage copies them synchronously). Relaying
 // the channel's cloned object as-is cost the sandbox 2.5-3.5 ms per Butterchurn frame to deserialize.
@@ -122,6 +138,7 @@ new BroadcastChannel(audioChannelName).onmessage = (e) => {
     for (const [key, value] of Object.entries(message.audioData)) {
         audioData[key] = ArrayBuffer.isView(value) ? toPlainArray(key, value) : value;
     }
+    checkForSound(audioData);
     theFrame?.contentWindow?.postMessage({ target: message.target, action: message.action, audioData }, '*');
 };
 
@@ -133,19 +150,6 @@ chrome.runtime.onMessage.addListener((message) => {
         setActiveSource(message.activeSource);
     }
     if (message.action === messageAction.closeSettingsWindow && message.source) setActiveSource(message.source);
-    const frameTime = message.audioData?.timestamp ?? Date.now();
-    if (!soundHeard && message.action === messageAction.updateAudioData && frameTime >= ignoreFramesBefore) {
-        if (audioHasSound(message.audioData)) {
-            soundHeard = true;
-            hideAudioNotice(audioProblem.noSoundYet);
-        } else if (!noSoundHintShown) {
-            firstSilentFrameTime ??= frameTime;
-            if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
-                noSoundHintShown = true;
-                showAudioNotice(audioProblem.noSoundYet, activeSource);
-            }
-        }
-    }
     if (message.target === messageTarget.animation && message.action === messageAction.audioProblem) {
         showAudioNotice(message.problem);
         return;
