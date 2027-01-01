@@ -966,6 +966,53 @@ test('pop-out settings round trip: the settings window drives the scene, closing
     await page.close();
 });
 
+test('a double click on "Open settings in Window" opens one pop-out; another open request focuses it', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    // The visualizer is a tab in this context, so every popup window is a settings pop-out
+    const popups = () =>
+        sw.evaluate(async () =>
+            (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({
+                id: w.id as number,
+                focused: w.focused,
+            })),
+        );
+    const popupOpened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+
+    // Both clicks reach background before its reply removes the embedded panel
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').dblclick();
+    const popup = await popupOpened;
+    const popupErrors = collectErrors(popup);
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // A second window would come up within this time; none may
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Another request while the pop-out is open (a click that lands before the panel goes) focuses it
+    await sw.evaluate(async () => {
+        const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+        await chrome.windows.update(normal.id as number, { focused: true });
+    });
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([false]);
+    await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }));
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([true]);
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Background still tracks that window: closing it brings the embedded panel back, once
+    await popup.close();
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('the Show FPS checkbox shows and hides the FPS overlay, and the choice persists', async () => {
     // The checkbox (embedded UI) dispatches a show-fps-overlay CustomEvent in the sandbox and stores
     // showFps; the sandbox reads it back when the window opens.

@@ -22,6 +22,7 @@ export default defineBackground(() => {
     let streaming = false;
     let animationWindowId: number | null = null;
     let settingsWindowId: number | null = null;
+    let settingsWindowOpening = false;
     let tabId: number | null = null;
     let activeCaptureSource: captureSource = captureSource.tab;
     let priorCaptureSource: captureSource = captureSource.tab;
@@ -421,6 +422,16 @@ export default defineBackground(() => {
         }
 
         if (message.action === messageAction.openSettingsWindow) {
+            // One pop-out: a double click sends a second request while the first window is being
+            // created, and a click can land before the embedded panel is removed.
+            if (settingsWindowOpening) return;
+            if (settingsWindowId !== null) {
+                chrome.windows.update(settingsWindowId, { focused: true }).catch((error) => {
+                    // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
+                    console.warn('Could not focus the settings window:', error);
+                });
+                return;
+            }
             (async () => {
                 const urlSource = restartInFlight ? priorCaptureSource : activeCaptureSource;
                 const params = new URLSearchParams({ source: urlSource });
@@ -435,12 +446,18 @@ export default defineBackground(() => {
                 if (Array.isArray(unusableScenes) && unusableScenes.length > 0) {
                     params.set('unusable', JSON.stringify(unusableScenes));
                 }
-                const win = await chrome.windows.create({
-                    url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
-                    type: 'popup',
-                    width: 400,
-                    height: 600,
-                });
+                let win: chrome.windows.Window | undefined;
+                settingsWindowOpening = true;
+                try {
+                    win = await chrome.windows.create({
+                        url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
+                        type: 'popup',
+                        width: 400,
+                        height: 600,
+                    });
+                } finally {
+                    settingsWindowOpening = false;
+                }
                 if (!win) {
                     throw new Error('Failed to create settings window');
                 }
