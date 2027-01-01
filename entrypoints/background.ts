@@ -423,8 +423,15 @@ export default defineBackground(() => {
         if (message.action === messageAction.openSettingsWindow) {
             (async () => {
                 const urlSource = restartInFlight ? priorCaptureSource : activeCaptureSource;
+                const params = new URLSearchParams({ source: urlSource });
+                // The running scene and its settings, for the pop-out to show instead of rebuilding the scene
+                const { sceneName, sceneSettings } = message as { sceneName?: unknown; sceneSettings?: unknown };
+                if (typeof sceneName === 'string' && sceneSettings) {
+                    params.set('scene', sceneName);
+                    params.set('settings', JSON.stringify(sceneSettings));
+                }
                 const win = await chrome.windows.create({
-                    url: `${chrome.runtime.getURL('settingsWindow.html')}?source=${encodeURIComponent(urlSource)}`,
+                    url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
                     type: 'popup',
                     width: 400,
                     height: 600,

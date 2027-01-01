@@ -22,6 +22,9 @@ import { loadSettings, saveSettings } from '@/src/utils/settings';
 import { SettingsWindowEvent } from './events/SettingsWindowEvent';
 import { setSceneSettings } from './settingsManager';
 
+/** The scene running in the animation window, and the settings it runs with. */
+export type RunningScene = { sceneName: string; sceneSettings: ISceneSetting };
+
 export class SettingsUserInterface {
     private gui: dat.GUI | null = null;
     private sceneFolder: dat.GUIFolder | null = null;
@@ -147,7 +150,9 @@ export class SettingsUserInterface {
             window.addEventListener('message', this.windowAckListener);
         }
     }
-    public buildScene() {
+    /** `running`: the scene already running, when the UI is rebuilt for it (settings pop-out opened or
+     *  closed). If it is the selected scene, the UI shows its settings and leaves it running. */
+    public buildScene(running?: RunningScene) {
         this.gui = new dat.GUI();
         this.generalSettingsFolder = this.gui.addFolder('General Settings');
         if (!this.isExternalUI) {
@@ -160,9 +165,14 @@ export class SettingsUserInterface {
                                 messageAction.openSettingsWindow,
                             );
 
-                            window.sandboxEventMessageHolder?.source?.postMessage(openSettingsWindowEvent.toMessage(), {
-                                targetOrigin: window.sandboxEventMessageHolder.origin,
-                            });
+                            // The pop-out shows the running scene's settings (background passes them on)
+                            const running = this.currentBaseScene
+                                ? { sceneName: this.currentBaseScene, sceneSettings: this.currentSettings }
+                                : {};
+                            window.sandboxEventMessageHolder?.source?.postMessage(
+                                { ...openSettingsWindowEvent.toMessage(), ...running },
+                                { targetOrigin: window.sandboxEventMessageHolder.origin },
+                            );
                         },
                     },
                     'openInWindow',
@@ -242,7 +252,7 @@ export class SettingsUserInterface {
 
         this.sceneFolder.open();
 
-        this.setScene(selection.selectedSceneName);
+        this.setScene(selection.selectedSceneName, running);
     }
     private toggleFullScreen() {
         const fullScreenEventMessage = new GenericEvent(messageTarget.animation, messageAction.toggleFullScreen);
@@ -289,8 +299,10 @@ export class SettingsUserInterface {
         this.setScene(selectedValue);
     }
 
-    private setScene(sceneKey: string) {
-        const settings = this.buildSettings(sceneKey);
+    private setScene(sceneKey: string, running?: RunningScene) {
+        const settings = this.buildSettings(sceneKey, running);
+        // Already running with these settings: rebuilding it would lose them (and Butterchurn's preset)
+        if (settings === running?.sceneSettings) return;
         const baseScene = this.currentBaseScene ?? sceneKey;
         const sceneEventMessage = new SetSceneEvent(
             messageTarget.animation,
@@ -308,7 +320,7 @@ export class SettingsUserInterface {
         }
     }
 
-    private buildSettings(sceneKey: string): ISceneSetting {
+    private buildSettings(sceneKey: string, running?: RunningScene): ISceneSetting {
         for (const cleanup of this.sceneCleanups) cleanup();
         this.sceneCleanups = [];
 
@@ -343,6 +355,9 @@ export class SettingsUserInterface {
                 return {};
             }
             settings = entry.createDefaultSettings();
+        }
+        if (running?.sceneName === baseSceneName && Object.keys(running.sceneSettings).length > 0) {
+            settings = running.sceneSettings;
         }
 
         this.currentBaseScene = baseSceneName;
