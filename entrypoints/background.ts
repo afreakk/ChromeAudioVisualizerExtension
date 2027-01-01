@@ -410,6 +410,25 @@ export default defineBackground(() => {
             if (restartInFlight) {
                 sendRestartAck(false);
             }
+        } else if (animationWindowId === null) {
+            // A service-worker restart forgets animationWindowId and streaming, so closing the
+            // visualizer after one lands here instead of above.
+            stopCaptureIfNoVisualizer().catch((error) => {
+                // biome-ignore lint/suspicious/noConsole: a capture left running should be traceable
+                console.error('Failed to check for a capture without a visualizer:', error);
+            });
         }
     });
+
+    // Stop the offscreen capture (mic open or tab captured) when no visualizer page is left.
+    // Reads live contexts instead of in-memory state, which a service-worker restart wipes.
+    async function stopCaptureIfNoVisualizer(): Promise<void> {
+        const contexts = await chrome.runtime.getContexts({});
+        if (!contexts.some((c) => c.contextType === 'OFFSCREEN_DOCUMENT')) return;
+        const animationUrl = chrome.runtime.getURL('animationWindow.html');
+        if (contexts.some((c) => c.contextType === 'TAB' && c.documentUrl?.startsWith(animationUrl))) return;
+        // A click may have opened a new visualizer while getContexts was pending.
+        if (animationWindowId !== null) return;
+        stopStream();
+    }
 });
