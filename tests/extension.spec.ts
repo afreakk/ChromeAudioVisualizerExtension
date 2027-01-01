@@ -2500,6 +2500,87 @@ test.describe('capture source live switching', () => {
         await seedPage.close();
     });
 
+    /** Evaluate in the offscreen document. Playwright does not expose it as a page, so go through
+     *  CDP: it is a 'background_page' target. */
+    async function offscreenEvaluator(page: Page) {
+        const cdp = await captureContext.newCDPSession(page);
+        const { targetInfos } = await cdp.send('Target.getTargets');
+        const offscreen = targetInfos.find((t) => t.url.endsWith('/offscreenWindow.html'));
+        if (!offscreen) throw new Error('offscreen document not found');
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: offscreen.targetId, flatten: false });
+        let lastId = 0;
+        return (expression: string) =>
+            new Promise<unknown>((resolve) => {
+                const id = ++lastId;
+                const onMessage = (e: { sessionId?: string; message: string }) => {
+                    const m = JSON.parse(e.message);
+                    if (e.sessionId !== sessionId || m.id !== id) return;
+                    cdp.off('Target.receivedMessageFromTarget', onMessage);
+                    resolve(m.result?.result?.value);
+                };
+                cdp.on('Target.receivedMessageFromTarget', onMessage);
+                cdp.send('Target.sendMessageToTarget', {
+                    sessionId,
+                    message: JSON.stringify({
+                        id,
+                        method: 'Runtime.evaluate',
+                        params: { expression, returnByValue: true },
+                    }),
+                });
+            });
+    }
+
+    // Microphone is opt-in per window. A new window must not reopen the mic the previous window
+    // used, even when its tab capture fails (chrome:// pages, New Tab, Web Store).
+    test('a new window does not inherit Microphone from the previous window', async () => {
+        const first = await openViaAction();
+        await recordAcks(first.page);
+        await first.frame.locator('body').evaluate(() => {
+            const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                r.textContent?.includes('Capture source'),
+            );
+            const select = row?.querySelector('select') as HTMLSelectElement;
+            select.value = 'microphone';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        });
+        await expect.poll(async () => (await readAcks(first.page))[0]?.success, { timeout: 15_000 }).toBe(true);
+        const firstFrames = () =>
+            first.page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount);
+        await expect.poll(firstFrames, { timeout: 15_000 }).toBeGreaterThanOrEqual(10);
+
+        // Record the offscreen document's getUserMedia calls from here on
+        const offscreen = await offscreenEvaluator(first.seedPage);
+        await offscreen(`(() => {
+            window.__gumCalls = [];
+            const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+            navigator.mediaDevices.getUserMedia = (c) => {
+                window.__gumCalls.push(JSON.stringify(c));
+                return original(c);
+            };
+        })()`);
+
+        await first.page.close();
+        // Keep seedPage open until the end: the CDP session above lives on it
+
+        // Second click. Tab capture fails here (see the Tab→Mic test), as it does on chrome:// pages.
+        const second = await openViaAction();
+        await recordAcks(second.page);
+        await second.frame.locator('canvas').first().waitFor({ state: 'attached' });
+        // Long enough for offscreen's local retry and its first recovery round trip (500 ms backoff)
+        await second.page.waitForTimeout(4000);
+
+        const calls = (await offscreen('window.__gumCalls')) as string[];
+        expect(calls.filter((c) => c === JSON.stringify({ audio: true }))).toEqual([]);
+        expect(
+            await second.page.evaluate(() => (window as unknown as { __audioFrameCount: number }).__audioFrameCount),
+        ).toBe(0);
+        expect((await captureSelect(second.frame))?.value).toBe('tab');
+
+        await second.page.close();
+        await second.seedPage.close();
+        await first.seedPage.close();
+    });
+
     test('microphone permission failure emits failure ack and re-enables the dropdown', async () => {
         const page = await captureContext.newPage();
         const errors = collectErrors(page);

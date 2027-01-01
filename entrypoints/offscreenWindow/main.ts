@@ -137,6 +137,10 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             break;
         }
         case messageAction.stopStream: {
+            // Background stopped this capture (window closed, or a source switch that sends its own
+            // initiate-stream next). Forget the source so the next window's startStream can't
+            // reopen the mic through the retry and recovery paths: each window starts on Tab.
+            lastCaptureSource = captureSource.tab;
             stopStream();
             break;
         }
