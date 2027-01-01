@@ -4,6 +4,7 @@ import { isSceneUnusable, unusableScenesList } from '@/src/scene/sceneHealth';
 import { sceneNames } from '@/src/scene/sceneNames';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
+import { AUTO_HIDE_CONTROLS_KEY, autoHideControlsEnabled } from '@/src/userInterface/idleHide';
 import {
     captureSource,
     GenericEvent,
@@ -251,6 +252,11 @@ export class SettingsUserInterface {
                     chrome.runtime.sendMessage({ ...showFpsEventMessage.toMessage(), value: enabled });
                 }
             });
+        const autoHideState = { autoHide: autoHideControlsEnabled() };
+        this.generalSettingsFolder
+            .add(autoHideState, 'autoHide')
+            .name('Auto-hide controls')
+            .onChange((value: unknown) => saveSettings(AUTO_HIDE_CONTROLS_KEY, value === true));
 
         // captureSource is session-only. Initial value is threaded in from the caller — the
         // background is the single source of truth. Live changes round-trip through the ack,
