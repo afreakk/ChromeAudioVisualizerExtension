@@ -1,9 +1,17 @@
 import type { SetSceneEvent } from '@/src/scene/events/setSceneEvent';
 import type { SetSceneSettingsEvent } from '@/src/scene/events/setSceneSettingsEvent';
 import type { IScene } from '@/src/scene/scene';
+import {
+    markCurrentSceneUnusable,
+    onSceneMarkedUnusable,
+    setCurrentScene,
+    UNUSABLE_SCENES_ACTION,
+    unusableScenesList,
+} from '@/src/scene/sceneHealth';
 import { SceneManager } from '@/src/scene/sceneManager';
 import { sceneRegistry } from '@/src/scene/sceneRegistry';
 import type { ISceneSetting } from '@/src/scene/sceneSetting';
+import { startIdleHide } from '@/src/userInterface/idleHide';
 import { SettingsUserInterface } from '@/src/userInterface/settings/settingsUserInterface';
 import {
     type AnimationReadyEvent,
@@ -36,6 +44,7 @@ window.sandboxEventMessageHolder = null;
 
 // Initialize settings UI
 let settingsUserInterface = new SettingsUserInterface(false);
+startIdleHide();
 
 // Scene last switched to, so a lost WebGL context can rebuild it (see webglcontextlost below)
 let currentSceneName: string | null = null;
@@ -43,6 +52,7 @@ let contextLossRebuildTimer: ReturnType<typeof setTimeout> | undefined;
 let contextLossRebuilt = false;
 function sceneSwitched(sceneName: string) {
     currentSceneName = sceneName;
+    setCurrentScene(sceneName);
     // A scene switch replaces a scene whose context was lost: no rebuild needed, and the next loss
     // may rebuild again
     clearTimeout(contextLossRebuildTimer);
@@ -110,6 +120,9 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
                 sceneSwitched(setSceneMessage.data.sceneName);
                 sceneManager.setScene(createScene(), setSceneMessage.data.sceneSettings);
             }
+            // set-scene by postMessage comes from the pop-out settings window: tell it which
+            // scenes to skip when cycling (it opened after they were marked)
+            if (unusableScenesList().length > 0) postUnusableScenes(unusableScenesList());
             break;
         }
 
@@ -134,7 +147,11 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             const initialSource =
                 closeMessage.source === captureSource.microphone ? captureSource.microphone : captureSource.tab;
             settingsUserInterface = new SettingsUserInterface(false, initialSource);
-            settingsUserInterface.buildScene();
+            settingsUserInterface.buildScene(
+                currentSceneName
+                    ? { sceneName: currentSceneName, sceneSettings: sceneManager.currentSettings }
+                    : undefined,
+            );
             break;
         }
 
@@ -144,6 +161,55 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
             break;
         }
     }
+});
+
+// Keyboard shortcuts (dat.gui's own H hides the panel). Not while typing in a panel field, not with
+// modifier keys (Ctrl+Q is the extension's own shortcut), not on key repeat (scene builds are heavy).
+// event.code, so they work on any keyboard layout.
+// A focused dropdown (it stays focused after a pick) keeps its own navigation keys. F and N still work
+// there, and their preventDefault() stops its type-ahead from jumping to a scene or preset.
+const SELECT_KEYS = new Set([
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+    'Space',
+    'Enter',
+    'NumpadEnter',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+]);
+window.addEventListener('keydown', (event) => {
+    if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    const target = event.target;
+    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== 'checkbox')) {
+        return;
+    }
+    if (target instanceof HTMLSelectElement && SELECT_KEYS.has(event.code)) return;
+    switch (event.code) {
+        case 'KeyF':
+            settingsUserInterface.toggleFullScreen();
+            break;
+        case 'ArrowRight':
+            settingsUserInterface.stepScene(1);
+            break;
+        case 'ArrowLeft':
+            settingsUserInterface.stepScene(-1);
+            break;
+        case 'KeyN':
+            settingsUserInterface.nextButterchurnPreset();
+            break;
+        default:
+            return;
+    }
+    event.preventDefault();
+});
+// Double-click on the visuals (not on the settings panel) toggles fullscreen
+window.addEventListener('dblclick', (event) => {
+    if (event.target instanceof Element && event.target.closest('.dg')) return;
+    settingsUserInterface.toggleFullScreen();
 });
 
 // Custom event listeners (for events dispatched via CustomEvent, not postMessage)
@@ -185,6 +251,9 @@ document.addEventListener(
         if (now - lastContextLossTime >= CONTEXT_LOSS_EPISODE_MS) contextLossRebuilt = false;
         lastContextLossTime = now;
         if (contextLossRebuilt) {
+            // Lost again after its rebuild: scene cycling skips it from now on. (A rebuild that
+            // fails is marked by SceneManager or the WebGL notice.)
+            markCurrentSceneUnusable();
             // biome-ignore lint/suspicious/noConsole: explain the black scene in the sandbox console
             console.warn('WebGL context lost again; not rebuilding the scene. Switch scene or reopen the window.');
             return;
@@ -226,6 +295,16 @@ window.addEventListener('butterchurn-preset-cycled', (event) => {
         );
     }
 });
+
+// Scenes that failed in this session: the embedded settings UI reads sceneHealth directly; the
+// pop-out settings window gets the list (animationWindow/main.js forwards target 'settings')
+function postUnusableScenes(sceneNames: string[]) {
+    window.sandboxEventMessageHolder?.source?.postMessage(
+        { target: messageTarget.settings, action: UNUSABLE_SCENES_ACTION, sceneNames },
+        { targetOrigin: window.sandboxEventMessageHolder.origin },
+    );
+}
+onSceneMarkedUnusable(postUnusableScenes);
 
 // FPS overlay state
 let showFpsOverlay = false;

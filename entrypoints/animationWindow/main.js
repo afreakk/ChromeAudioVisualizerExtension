@@ -1,4 +1,5 @@
-import { messageAction, messageTarget } from '@/src/utils/eventMessage';
+import { audioHasSound, hideAudioNotice, showAudioNotice } from '@/src/utils/audioNotice';
+import { audioProblem, captureSource, messageAction, messageTarget } from '@/src/utils/eventMessage';
 import { STORAGE_PREFIX } from '@/src/utils/settings';
 
 let theFrame = null;
@@ -50,13 +51,84 @@ function getAllStoredSettings() {
 
 window.addEventListener('load', function () {
     theFrame = document.getElementById('theFrame');
+    // Keys go to the focused document: focus the sandbox, which hosts the scene and the settings panel
+    theFrame?.focus();
     theFrame?.contentWindow?.postMessage(
         { target: 'animation', action: 'animation-ready', storedSettings: getAllStoredSettings() },
         '*',
     );
 });
 
+// Tab capture can fail before this window listens, so ask background once whether it did.
+chrome.runtime
+    .sendMessage({ target: messageTarget.background, action: messageAction.getAudioProblem })
+    .then((response) => {
+        if (response?.problem) showAudioNotice(response.problem);
+    })
+    .catch(() => {
+        // Background unreachable: nothing to show
+    });
+
+// First-run hint: capture works but the tab (or mic input) plays nothing yet (the user hasn't pressed play, or
+// started from a page with no sound). Decided per frame on capture timestamps, not by a timer, so a
+// main thread blocked by a slow scene build can't show it ahead of queued frames with sound. Shown
+// at most once per capture source; after the first sound the check stops, so later quiet parts or pauses
+// can't show it.
+const NO_SOUND_HINT_MS = 5000;
+let soundHeard = false;
+let noSoundHintShown = false;
+let firstSilentFrameTime = null;
+// Frames captured before the last source switch (still in flight from the old source) are ignored
+let ignoreFramesBefore = 0;
+
+// The capture source background runs, for the hint's text. The window always opens on Tab; background
+// says which source runs in every restart-capture ack (each dropdown change, success or failure), in
+// capture-source-changed (the mic track ended: back to Tab, nothing captured) and in
+// close-settings-window (the embedded panel is rebuilt with it).
+let activeSource = captureSource.tab;
+
+/** A new source gets its own "No sound yet" check: a hint about the old source goes, and silence
+ *  from the new one can show it again (once). */
+function setActiveSource(value) {
+    const next = value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
+    if (next === activeSource) return;
+    activeSource = next;
+    soundHeard = false;
+    noSoundHintShown = false;
+    firstSilentFrameTime = null;
+    ignoreFramesBefore = Date.now();
+    hideAudioNotice(audioProblem.noSoundYet);
+}
+
 chrome.runtime.onMessage.addListener((message) => {
+    if (
+        message.action === messageAction.restartCaptureAck ||
+        message.action === messageAction.captureSourceChanged
+    ) {
+        setActiveSource(message.activeSource);
+    }
+    if (message.action === messageAction.closeSettingsWindow && message.source) setActiveSource(message.source);
+    const frameTime = message.audioData?.timestamp ?? Date.now();
+    if (!soundHeard && message.action === messageAction.updateAudioData && frameTime >= ignoreFramesBefore) {
+        if (audioHasSound(message.audioData)) {
+            soundHeard = true;
+            hideAudioNotice(audioProblem.noSoundYet);
+        } else if (!noSoundHintShown) {
+            firstSilentFrameTime ??= frameTime;
+            if (frameTime - firstSilentFrameTime > NO_SOUND_HINT_MS) {
+                noSoundHintShown = true;
+                showAudioNotice(audioProblem.noSoundYet, activeSource);
+            }
+        }
+    }
+    if (message.target === messageTarget.animation && message.action === messageAction.audioProblem) {
+        showAudioNotice(message.problem);
+        return;
+    }
+    if (message.target === messageTarget.animation && message.action === messageAction.audioStarted) {
+        hideAudioNotice();
+        return;
+    }
     if (message.target === messageTarget.animation && message.action === messageAction.primeMicrophone) {
         runMicrophonePrime();
         return;
