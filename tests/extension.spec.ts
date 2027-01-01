@@ -5450,6 +5450,33 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('after a service-worker restart, closing the pop-out brings the embedded panel back', async () => {
+        const b = await launchRestartableBrowser();
+        try {
+            const { page, frame } = await b.openVisualizer();
+            const opened = b.ctx.waitForEvent('page', { predicate: (p) => p.url().includes('/settingsWindow.html') });
+            await page.evaluate(() =>
+                chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }),
+            );
+            const popOut = await opened;
+            await expect(frame.locator('.dg.main')).toHaveCount(0);
+            // Let offscreen's recovery asks for the failed first capture settle, so none wakes the worker
+            await page.waitForTimeout(2000);
+            // As in a hidden window: its FPS reports would wake the worker before the close does
+            await page.evaluate(() => {
+                chrome.runtime.sendMessage = (() => Promise.resolve()) as unknown as typeof chrome.runtime.sendMessage;
+            });
+            await b.restartWorker({ wake: false });
+
+            // The close wakes the new worker, which must still know the pop-out's window
+            await popOut.close();
+
+            await expect(frame.locator('.dg.main')).toHaveCount(1, { timeout: 10_000 });
+        } finally {
+            await b.close();
+        }
+    });
+
     // The notices say "click the extension icon on the tab that plays sound"; that must still work
     // once the worker has restarted (the window hidden, nothing flowing).
     test('after a service-worker restart, a click on another tab captures it when the first capture failed', async () => {
