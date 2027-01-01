@@ -3145,9 +3145,14 @@ test('a late answer with the playing preset does not undo a preset picked in the
     // The sandbox has answered the pop-out's question with the preset playing now
     await expect.poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length)).toBe(1);
 
-    // The user picks another preset with the keyboard, then leaves the dropdown
+    // The user picks another preset with the keyboard, then leaves the dropdown. ArrowDown does nothing
+    // on the last of the 100 presets, which the random start preset is in 1 run of 100.
     await presetSelect.focus();
-    await popup.keyboard.press('ArrowDown');
+    const onLast = await presetSelect.evaluate((s) => {
+        const select = s as HTMLSelectElement;
+        return select.selectedIndex === select.options.length - 1;
+    });
+    await popup.keyboard.press(onLast ? 'ArrowUp' : 'ArrowDown');
     const picked = await presetSelect.inputValue();
     expect(picked).not.toBe(before);
     await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
@@ -5740,8 +5745,22 @@ test('butterchurn favourites set in the pop-out settings window drive the runnin
     const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
+    // On load the pop-out asks the visualizer for the playing preset and shows the answer, unless the user
+    // has touched the window. This test never does, so an answer that arrives late (busy visualizer, CI)
+    // undid the cycles faked below. Wait for it. It also comes after the pop-out's own set-scene, which
+    // rebuilds the scene with cycling on, so stopPresetCycling lands after that.
+    await popup.addInitScript(() => {
+        chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+            if (m?.action === 'butterchurn-preset-playing') {
+                (window as unknown as { __presetAnswered: boolean }).__presetAnswered = true;
+            }
+        });
+    });
     await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
     await expect(favouritesCount(popup)).toHaveValue('0');
+    await expect
+        .poll(() => popup.evaluate(() => (window as unknown as { __presetAnswered?: boolean }).__presetAnswered))
+        .toBe(true);
     await stopPresetCycling(page);
 
     await expectDropdownFollowsCycle(popup, FAV_A);
