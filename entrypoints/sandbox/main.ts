@@ -155,31 +155,26 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
     }
 });
 
-// Keyboard shortcuts (dat.gui's own H hides the panel). Not while typing in a panel field, not with
-// modifier keys (Ctrl+Q is the extension's own shortcut), not on key repeat (scene builds are heavy).
-// event.code, so they work on any keyboard layout.
-// A focused dropdown (it stays focused after a pick) keeps its own navigation keys. F and N still work
-// there, and their preventDefault() stops its type-ahead from jumping to a scene or preset.
-const SELECT_KEYS = new Set([
-    'ArrowUp',
-    'ArrowDown',
-    'ArrowLeft',
-    'ArrowRight',
-    'Space',
-    'Enter',
-    'NumpadEnter',
-    'Home',
-    'End',
-    'PageUp',
-    'PageDown',
-]);
+// Keyboard shortcuts (dat.gui's own H hides the panel). Not with modifier keys (Ctrl+Q is the
+// extension's own shortcut), not on key repeat (scene builds are heavy). event.code, so they work on
+// any keyboard layout.
+// Keys stay with the settings panel while focus is in it (a dropdown stays focused after a pick and
+// keeps its type-ahead) or the last click was on it: a slider or checkbox click leaves focus on <body>,
+// and → right after a slider tweak must not switch scene and lose it. A click on the visuals ends that,
+// and so does a panel rebuild (pop-out round trip, scene switch) that removes the clicked control.
+let lastPointerTarget: EventTarget | null = null;
+window.addEventListener(
+    'pointerdown',
+    (event) => {
+        lastPointerTarget = event.target;
+    },
+    true,
+);
+const inPanel = (node: EventTarget | null) =>
+    node instanceof Element && node.isConnected && node.closest('.dg, input, select, textarea') !== null;
 window.addEventListener('keydown', (event) => {
     if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
-    const target = event.target;
-    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && target.type !== 'checkbox')) {
-        return;
-    }
-    if (target instanceof HTMLSelectElement && SELECT_KEYS.has(event.code)) return;
+    if (inPanel(event.target) || inPanel(lastPointerTarget)) return;
     switch (event.code) {
         case 'KeyF':
             settingsUserInterface.toggleFullScreen();
