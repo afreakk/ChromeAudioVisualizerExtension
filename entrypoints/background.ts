@@ -21,6 +21,7 @@ type CaptureState = {
     activeCaptureSource: captureSource;
     streaming: boolean;
     stoppedAfterTrackEnded: boolean;
+    settingsWindowId: number | null;
 };
 
 function toCaptureSource(value: unknown): captureSource {
@@ -65,6 +66,7 @@ export default defineBackground(() => {
             activeCaptureSource,
             streaming,
             stoppedAfterTrackEnded,
+            settingsWindowId,
         };
         chrome.runtime
             .sendMessage({ target: messageTarget.offscreen, action: messageAction.saveCaptureState, state })
@@ -248,6 +250,16 @@ export default defineBackground(() => {
             settingsWindowId = windowOf('settingsWindow.html') ?? null;
             if (saved?.animationWindowId === visualizerWindowId) {
                 ({ tabId, activeCaptureSource, streaming, stoppedAfterTrackEnded } = saved);
+                // A pop-out closed while the worker was stopped: its onRemoved, which woke this worker,
+                // needs the id to bring the embedded panel back. Only an id whose window is gone (ids
+                // are unique per browser session); a live window is the pop-out only if getContexts saw it.
+                if (settingsWindowId === null && typeof saved.settingsWindowId === 'number') {
+                    const gone = await chrome.windows.get(saved.settingsWindowId).then(
+                        () => false,
+                        () => true,
+                    );
+                    if (gone) settingsWindowId = saved.settingsWindowId;
+                }
                 return;
             }
             const captured = (await chrome.tabCapture.getCapturedTabs()).find(
@@ -532,7 +544,10 @@ export default defineBackground(() => {
                         // Gone without background noticing: open a new one rather than leave the button dead
                         // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
                         console.warn('Could not focus the settings window; opening a new one:', error);
-                        if (settingsWindowId === openId) settingsWindowId = null;
+                        if (settingsWindowId === openId) {
+                            settingsWindowId = null;
+                            saveState();
+                        }
                         // If it still exists, close it: untracked, it would outlive the visualizer
                         await chrome.windows.remove(openId).catch(() => {});
                     }
@@ -560,6 +575,7 @@ export default defineBackground(() => {
                     throw new Error('Failed to create settings window');
                 }
                 settingsWindowId = win.id as number;
+                saveState();
 
                 const closeSettingsInAnimation = new SettingsWindowEvent(
                     messageTarget.animation,
@@ -600,6 +616,7 @@ export default defineBackground(() => {
         await stateReady;
         if (windowId === settingsWindowId) {
             settingsWindowId = null;
+            saveState();
             const sourceForSandbox = restartInFlight ? priorCaptureSource : activeCaptureSource;
             const closeSettingsWindow = new SettingsWindowEvent(
                 messageTarget.animation,
@@ -617,7 +634,7 @@ export default defineBackground(() => {
             currentAudioProblem = null;
             stoppedAfterTrackEnded = false;
             if (settingsWindowId) {
-                chrome.windows.remove(settingsWindowId);
+                chrome.windows.remove(settingsWindowId).catch(() => {});
             }
             // Always (idempotent): `streaming` can be false while the offscreen document still
             // captures, e.g. the microphone after a service-worker restart.
