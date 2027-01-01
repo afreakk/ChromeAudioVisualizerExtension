@@ -42,6 +42,9 @@ export default defineBackground(() => {
     // (sent on every scene build) must not start a capture the user didn't pick. Cleared when the
     // user starts one (icon click, dropdown) or the window closes.
     let stoppedAfterTrackEnded = false;
+    // Counts stopStream() calls: a tab capture that was still waiting for its stream id when the
+    // capture was stopped (window closed, source switched) must not start afterwards.
+    let stopCount = 0;
 
     function reportAudioProblem(problem: audioProblem): void {
         currentAudioProblem = problem;
@@ -79,9 +82,11 @@ export default defineBackground(() => {
     }
 
     async function initiateTabStream(targetTabId: number) {
+        const stopsBefore = stopCount;
         const streamId = await chrome.tabCapture.getMediaStreamId({
             targetTabId: targetTabId,
         });
+        if (stopCount !== stopsBefore) return; // stopped while we waited
         sendTabStream(streamId);
     }
 
@@ -126,6 +131,7 @@ export default defineBackground(() => {
     }
 
     function stopStream() {
+        stopCount++;
         const stopStreamMessage = new GenericEvent(messageTarget.offscreen, messageAction.stopStream);
         chrome.runtime.sendMessage(stopStreamMessage.toMessage()).catch(() => {});
         streaming = false;

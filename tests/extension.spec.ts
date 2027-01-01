@@ -4271,6 +4271,39 @@ test.describe('capture source live switching', () => {
         }
     });
 
+    test('closing the window while its tab capture is still starting does not start it afterwards', async () => {
+        const sw = await getServiceWorker(captureContext);
+        // Hold the first capture's stream id until the window is closed
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as { __releaseStreamId: () => void };
+            const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+            tc.__orig = tc.getMediaStreamId;
+            tc.getMediaStreamId = (o: { targetTabId: number }) =>
+                new Promise((resolve) => {
+                    g.__releaseStreamId = () => resolve(`fake-stream-${o.targetTabId}`);
+                });
+        });
+        // Recorded on another extension page: the visualizer is closed during the test
+        const probe = await captureContext.newPage();
+        await probe.goto(`chrome-extension://${captureExtensionId}/options.html`);
+        await recordStreamMessages(probe);
+        try {
+            const { seedPage, page } = await openViaAction();
+            await page.close();
+            await expect.poll(() => readStreamMessages(probe)).toEqual([{ action: 'stop-stream' }]);
+            await sw.evaluate(() => (globalThis as unknown as { __releaseStreamId: () => void }).__releaseStreamId());
+            await probe.waitForTimeout(1000);
+            // The tab would stay captured with no window
+            expect(await readStreamMessages(probe)).toEqual([{ action: 'stop-stream' }]);
+            await seedPage.close();
+        } finally {
+            await sw.evaluate(() => {
+                const tc = chrome.tabCapture as unknown as { getMediaStreamId: unknown; __orig?: unknown };
+                if (tc.__orig) tc.getMediaStreamId = tc.__orig;
+            });
+        }
+    });
+
     // Last in this block: it restarts the shared context's service worker.
     test('closing the window after a service-worker restart stops capture', async () => {
         const { seedPage, page, frame } = await openViaAction();
@@ -4761,6 +4794,54 @@ test('offscreen: a new initiate-stream stops the previous stream and context; a 
     await expect.poll(events).toContain('getUserMedia.rejected');
     await page.waitForTimeout(500);
     expect((await events()).slice(4)).toEqual(['getUserMedia.rejected']);
+    await page.close();
+});
+
+// The window closing while getUserMedia is still pending must not leave the tab captured.
+test('offscreen: a capture that finishes starting after a stop-stream is released, not kept', async () => {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+        const events: string[] = [];
+        const w = window as unknown as { __events: string[]; __release: () => void };
+        w.__events = events;
+        (navigator.mediaDevices as { getUserMedia: typeof navigator.mediaDevices.getUserMedia }).getUserMedia = () =>
+            new Promise((resolve) => {
+                events.push('getUserMedia');
+                const track = { stop: () => events.push('track.stop'), addEventListener() {} };
+                w.__release = () =>
+                    resolve({ getTracks: () => [track], getAudioTracks: () => [track] } as unknown as MediaStream);
+            });
+        const node = () => ({ connect() {}, getByteFrequencyData() {}, getByteTimeDomainData() {} });
+        class FakeAudioContext {
+            destination = node();
+            constructor() {
+                events.push('ctx.construct');
+            }
+            createMediaStreamSource = node;
+            createAnalyser = node;
+            createChannelSplitter = node;
+            close() {
+                return Promise.resolve();
+            }
+        }
+        (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+    });
+    await page.goto(`chrome-extension://${extensionId}/offscreenWindow.html`);
+    const events = () => page.evaluate(() => (window as unknown as { __events: string[] }).__events);
+    const sw = await getServiceWorker();
+
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'offscreen', action: 'initiate-stream', streamId: 's1', source: 'tab' }),
+    );
+    await expect.poll(events).toEqual(['getUserMedia']);
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'offscreen', action: 'stop-stream' }));
+    await page.evaluate(() => (window as unknown as { __release: () => void }).__release());
+    await page.waitForTimeout(500);
+
+    expect(await events()).toEqual(['getUserMedia', 'track.stop']);
+    expect(await page.evaluate(() => (window as unknown as { captureIsActive?: boolean }).captureIsActive)).not.toBe(
+        true,
+    );
     await page.close();
 });
 
