@@ -3495,20 +3495,37 @@ test.describe('capture source live switching', () => {
     // In this describe because fullscreen goes through the offscreen document, which only the action creates
     test('F and double-click toggle fullscreen through the same path as the panel button', async () => {
         const { seedPage, page, errors } = await openViaAction();
-        const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
-        expect(await isFullscreen()).toBe(false);
+        // document.fullscreenElement flips as soon as fullscreen is granted; the switch ends on the next
+        // frame, where fullscreenchange fires. Mouse input sent in between can be dropped before it reaches
+        // the page (a double-click there did nothing in ~4% of runs). So wait for that fullscreenchange.
+        await page.evaluate(() => {
+            const w = window as unknown as { __fullscreenSettled: boolean };
+            w.__fullscreenSettled = false;
+            document.addEventListener('fullscreenchange', () => {
+                w.__fullscreenSettled = document.fullscreenElement !== null;
+            });
+        });
+        /** true/false once the switch has finished, 'switching' before its fullscreenchange */
+        const fullscreenState = () =>
+            page.evaluate(() => {
+                const now = document.fullscreenElement !== null;
+                return (window as unknown as { __fullscreenSettled: boolean }).__fullscreenSettled === now
+                    ? now
+                    : 'switching';
+            });
+        expect(await fullscreenState()).toBe(false);
 
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         // The first mouse input to this action-opened window can get lost in the test browser: move first
         await page.mouse.move(790, 440);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         expectNoUnexpectedErrors(errors);
         await page.close();
