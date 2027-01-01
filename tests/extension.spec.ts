@@ -1417,6 +1417,9 @@ function collectFpsReports(sw: Worker, count: number, timeoutMs: number): Promis
                 const timeout = setTimeout(finish, timeoutMs);
                 function listener(msg: { fps?: unknown; target: string; action: string }) {
                     if (msg.action !== 'set-fps' || typeof msg.fps !== 'number') return;
+                    // fps 1 is the sandbox asking for 1 Hz audio because no frame rendered for 1 s (a
+                    // stalled CI runner can trigger it), not a frame-rate measurement
+                    if (msg.fps <= 1) return;
                     collected.push({ fps: msg.fps, target: msg.target, action: msg.action, receivedAt: Date.now() });
                     if (collected.length >= count) {
                         clearTimeout(timeout);
@@ -1450,7 +1453,7 @@ async function recordFrameTimes(sandbox: Frame, busyMs = 0) {
 }
 
 /** Frame rate the sandbox really rendered at between two times (Date.now() on the same machine).
- *  Like the sandbox, leave out frame intervals of 100 ms or more, so a CI stall does not count. */
+ *  Like the sandbox, leave out frame intervals of 1 s or more, so a CI stall does not count. */
 async function measuredFps(sandbox: Frame, from: number, to: number): Promise<number> {
     const times = await sandbox.evaluate(
         ({ from, to }) =>
@@ -1460,7 +1463,7 @@ async function measuredFps(sandbox: Frame, from: number, to: number): Promise<nu
     const intervals = times
         .slice(1)
         .map((t, i) => t - times[i])
-        .filter((d) => d > 0 && d < 100);
+        .filter((d) => d > 0 && d < 1000);
     if (intervals.length === 0) return 0;
     return 1000 / (intervals.reduce((a, b) => a + b, 0) / intervals.length);
 }
@@ -5166,4 +5169,240 @@ test('butterchurn favourites: a stored list with unknown or malformed entries do
     await expect.poll(() => storedFavourites(second.page)).toEqual([FAV_C]);
     expectNoUnexpectedErrors(second.errors);
     await second.page.close();
+});
+
+// The offscreen document's real capture loop (fake mic), so its send rate can be measured. Tab capture
+// cannot start without a user gesture, so the window switches to the microphone source.
+test.describe('audio send rate follows rendering', () => {
+    let rateContext: BrowserContext;
+
+    test.beforeAll(async () => {
+        // Headless: the tests stop rendering by holding back rAF (pauseRendering). Minimizing through
+        // CDP stopped rAF in Chrome 143's headless mode but not in 159's, nor under xvfb without a
+        // window manager (headed CI)
+        rateContext = await chromium.launchPersistentContext('', {
+            headless: true,
+            channel: 'chromium',
+            args: [
+                `--disable-extensions-except=${EXTENSION_PATH}`,
+                `--load-extension=${EXTENSION_PATH}`,
+                '--no-first-run',
+                '--disable-default-apps',
+                '--use-fake-device-for-media-stream',
+                '--use-fake-ui-for-media-stream',
+                '--autoplay-policy=no-user-gesture-required',
+            ],
+        });
+        await rateContext.addInitScript(startOnScene, LIGHT_SCENE);
+        initialPages.set(rateContext, new Set(rateContext.pages()));
+    });
+
+    test.afterAll(async () => {
+        await rateContext?.close();
+    });
+
+    test.afterEach(async () => {
+        await closeExtraPages(rateContext);
+    });
+
+    /** Open the animation window through the extension action and switch capture to the fake mic. */
+    async function openCapturingWindow() {
+        const seedPage = await rateContext.newPage();
+        await seedPage.goto('about:blank');
+        const sw = await getServiceWorker(rateContext);
+        const pagePromise = rateContext.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/animationWindow.html'),
+            timeout: 10_000,
+        });
+        await sw.evaluate(async () => {
+            const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+            (chrome.action.onClicked as unknown as { dispatch: (t: chrome.tabs.Tab) => unknown }).dispatch(tab);
+        });
+        const page = await pagePromise;
+        const errors = collectErrors(page);
+        await page.setViewportSize({ width: 1600, height: 900 });
+        const frame = page.frameLocator('#theFrame');
+        await frame.locator('canvas').first().waitFor({ state: 'attached' });
+        const ack = await page.evaluate(
+            () =>
+                new Promise<{ success?: boolean }>((resolve) => {
+                    chrome.runtime.onMessage.addListener(function listener(m: { action?: string; success?: boolean }) {
+                        if (m?.action !== 'restart-capture-ack') return;
+                        chrome.runtime.onMessage.removeListener(listener);
+                        resolve(m);
+                    });
+                    chrome.runtime.sendMessage({
+                        target: 'background',
+                        action: 'restart-capture',
+                        nonce: 'rate-test',
+                        source: 'microphone',
+                    });
+                }),
+        );
+        expect(ack.success).toBe(true);
+        return { seedPage, page, frame, errors, sw, sandbox: getSandboxFrame(page) };
+    }
+
+    /** Record the arrival time of every audio message in `target` (the animation window's runtime
+     *  listener sees what offscreen sends; the sandbox's message listener what reaches the scene). */
+    async function recordAudioArrivals(target: Page | Frame, via: 'runtime' | 'postMessage') {
+        await target.evaluate((via) => {
+            const w = window as unknown as { __audioAt: number[] };
+            w.__audioAt = [];
+            const record = (m: { action?: string } | undefined) => {
+                if (m?.action === 'update-audio-data') w.__audioAt.push(Date.now());
+            };
+            if (via === 'runtime') chrome.runtime.onMessage.addListener(record);
+            else window.addEventListener('message', (e) => record(e.data));
+        }, via);
+    }
+
+    /** Audio messages per second recorded in `target` between two Date.now() times. */
+    async function audioRate(target: Page | Frame, from: number, to: number): Promise<number> {
+        const n = await target.evaluate(
+            ({ from, to }) =>
+                (window as unknown as { __audioAt: number[] }).__audioAt.filter((t) => t > from && t <= to).length,
+            { from, to },
+        );
+        return n / ((to - from) / 1000);
+    }
+
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    /** Hold back the sandbox's requestAnimationFrame callbacks, as a minimized window does. Chrome 159's
+     *  headless mode keeps rendering a window minimized through CDP (Browser.setWindowBounds), so the
+     *  test stops rAF itself; a real minimized window is not exercised. */
+    const pauseRendering = (sandbox: Frame) =>
+        sandbox.evaluate(() => {
+            const w = window as unknown as { __raf?: typeof requestAnimationFrame; __held: FrameRequestCallback[] };
+            w.__raf = window.requestAnimationFrame;
+            w.__held = [];
+            window.requestAnimationFrame = (cb) => {
+                w.__held.push(cb);
+                return 0;
+            };
+        });
+    const resumeRendering = (sandbox: Frame) =>
+        sandbox.evaluate(() => {
+            const w = window as unknown as { __raf?: typeof requestAnimationFrame; __held: FrameRequestCallback[] };
+            if (!w.__raf) return;
+            window.requestAnimationFrame = w.__raf;
+            w.__raf = undefined;
+            for (const cb of w.__held.splice(0)) requestAnimationFrame(cb);
+        });
+
+    test('under 10 fps the sandbox still reports its frame rate, and capture drops to 30/s', async () => {
+        // Frames slower than 100 ms used to be left out of the measurement, so a machine rendering
+        // under 10 fps kept the old rate (or never reported one) and capture stayed at ~60/s.
+        const { seedPage, page, frame, errors, sw, sandbox } = await openCapturingWindow();
+        await recordAudioArrivals(page, 'runtime');
+        await postToSandbox(page, { target: 'animation', action: 'show-fps-overlay', value: true });
+
+        // Fill the sandbox's 120-frame measurement with normal-speed frames first
+        expect(await collectFpsReports(sw, 1, 6000)).toHaveLength(1);
+        await sleep(2500);
+
+        // ~6.7 fps from here on. The scene switch starts a fresh measurement.
+        await recordFrameTimes(sandbox, 150);
+        await switchScene(page, frame, sceneNames.SeventiesScene);
+        const reports = await collectFpsReports(sw, 1, 15_000);
+        expect(reports, 'a set-fps report within 15 s of rendering at ~6.7 fps').toHaveLength(1);
+        // Clamped to the 30/s floor (sandbox/main.ts)
+        expect(reports[0].fps).toBeLessThanOrEqual(32);
+        // The overlay shows the new scene's real rate, not one mixed with the previous scene's frames
+        const shown = Number.parseInt((await frame.locator('#fps-overlay').textContent()) ?? '', 10);
+        expect(shown).toBeGreaterThanOrEqual(3);
+        expect(shown).toBeLessThanOrEqual(10);
+
+        await sleep(500);
+        const from = Date.now();
+        await sleep(3000);
+        const rate = await audioRate(page, from, Date.now());
+        expect(rate, 'audio messages/s offscreen sends').toBeLessThanOrEqual(32);
+        expect(rate).toBeGreaterThanOrEqual(20);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('while the window is minimized audio comes once a second, and at full rate right after restore', async () => {
+        // rAF stops in a minimized window; the sandbox notices and asks offscreen for 1 Hz audio
+        // (still enough to keep the service worker awake). The first frame after restore asks for
+        // the real rate, and offscreen applies it at once instead of finishing its 1 s wait.
+        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        await recordAudioArrivals(sandbox, 'postMessage');
+
+        let from = Date.now();
+        await sleep(2000);
+        expect(await audioRate(sandbox, from, Date.now()), 'audio/s at the scene while visible').toBeGreaterThanOrEqual(
+            25,
+        );
+
+        await pauseRendering(sandbox);
+        await sleep(3000); // ~1 s to notice that no frame rendered, then the 1 Hz rate applies
+        from = Date.now();
+        await sleep(4000);
+        const hiddenRate = await audioRate(sandbox, from, Date.now());
+        expect(hiddenRate, 'audio/s at the scene while minimized').toBeLessThanOrEqual(2);
+        expect(hiddenRate).toBeGreaterThanOrEqual(0.5);
+
+        // Restore right after a 1 Hz message, when offscreen's pending capture is a full second away
+        await sandbox.evaluate(
+            () =>
+                new Promise<void>((resolve) => {
+                    window.addEventListener('message', function listener(e) {
+                        if (e.data?.action !== 'update-audio-data') return;
+                        window.removeEventListener('message', listener);
+                        resolve();
+                    });
+                }),
+        );
+        await resumeRendering(sandbox);
+        const restoredAt = Date.now();
+        await sleep(1500);
+        const firstHalfSecond = await audioRate(sandbox, restoredAt, restoredAt + 500);
+        expect(firstHalfSecond, 'audio/s at the scene in the first 0.5 s after restore').toBeGreaterThanOrEqual(15);
+        const restoredRate = await audioRate(sandbox, restoredAt + 500, restoredAt + 1500);
+        expect(restoredRate, 'audio/s at the scene 0.5-1.5 s after restore').toBeGreaterThanOrEqual(25);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('a window reopened after closing a minimized one gets audio at full rate at once', async () => {
+        // The offscreen document outlives the window. Closing a minimized window (offscreen at 1 Hz)
+        // must not leave the next window on 1 Hz until its first frame-rate report (~2 s).
+        const first = await openCapturingWindow();
+        await pauseRendering(first.sandbox);
+        await recordAudioArrivals(first.sandbox, 'postMessage');
+        // Wait until the 1 Hz rate is on: two messages ~1 s apart
+        await expect
+            .poll(
+                () =>
+                    first.sandbox.evaluate(() => {
+                        const t = (window as unknown as { __audioAt: number[] }).__audioAt;
+                        return t.length >= 2 ? t[t.length - 1] - t[t.length - 2] : 0;
+                    }),
+                { timeout: 10_000 },
+            )
+            .toBeGreaterThan(500);
+        await first.page.close();
+        await first.seedPage.close();
+
+        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        await recordAudioArrivals(sandbox, 'postMessage');
+        const audioAt = () => sandbox.evaluate(() => (window as unknown as { __audioAt: number[] }).__audioAt);
+        await expect.poll(async () => (await audioAt()).length, { timeout: 5000 }).toBeGreaterThan(0);
+        const firstAt = (await audioAt())[0];
+        await sleep(1000);
+        const inFirstHalfSecond = (await audioAt()).filter((t) => t < firstAt + 500).length;
+        expect(inFirstHalfSecond, 'audio messages in the first 0.5 s of the new window').toBeGreaterThanOrEqual(12);
+
+        expectNoUnexpectedErrors(errors);
+        expectNoUnexpectedErrors(first.errors);
+        await page.close();
+        await seedPage.close();
+    });
 });

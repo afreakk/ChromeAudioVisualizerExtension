@@ -65,6 +65,16 @@ let lastCaptureSource: captureSource = captureSource.tab;
 let captureInterval = 17; // Default 60fps (1000/60 ≈ 17ms)
 let targetFps = 60;
 let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let captureTick: (() => void) | null = null;
+let captureScheduledAt = 0;
+
+// Apply a new capture interval to the pending capture at once, measured from when it was scheduled:
+// a window coming back from 1 Hz must not wait out the rest of a 1 s timer.
+function rescheduleCapture(): void {
+    if (captureTimeoutId === null || captureTick === null) return;
+    clearTimeout(captureTimeoutId);
+    captureTimeoutId = setTimeout(captureTick, Math.max(0, captureScheduledAt + captureInterval - performance.now()));
+}
 
 // Stream recovery backoff
 const MAX_STREAM_RETRIES = 5;
@@ -175,6 +185,10 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // reopen the mic through the retry and recovery paths: each window starts on Tab.
             lastCaptureSource = captureSource.tab;
             stopStream();
+            // This document outlives the window (closed, or capture restarted): the next window must
+            // start at the default rate, not at a minimized window's 1 Hz
+            captureInterval = 17;
+            targetFps = 60;
             break;
         }
         case messageAction.setFps: {
@@ -182,8 +196,11 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             targetFps = fpsMessage.fps;
             // Calculate capture interval from FPS (with small buffer to ensure fresh data)
             captureInterval = Math.round(1000 / targetFps);
-            // Clamp to reasonable range (8ms = 120fps max, 33ms = 30fps min)
-            captureInterval = Math.max(8, Math.min(33, captureInterval));
+            // Clamp to reasonable range (8ms = 120fps max, 33ms = 30fps min). The sandbox asks for 1 fps
+            // while its window renders nothing (minimized, hidden): then send once a second, which
+            // still wakes the service worker well within its 30 s idle timeout.
+            captureInterval = targetFps <= 1 ? 1000 : Math.max(8, Math.min(33, captureInterval));
+            rescheduleCapture();
             break;
         }
     }
@@ -303,6 +320,7 @@ async function startStream() {
     }
 
     const updateAudioDataEvent = async () => {
+        captureTimeoutId = null; // this capture is no longer pending
         if (!window.captureIsActive) {
             const savedStreamId = initiateStreamId;
             const savedSource = lastCaptureSource;
@@ -354,8 +372,10 @@ async function startStream() {
         }
 
         // Dynamic capture rate - matches render FPS
+        captureScheduledAt = performance.now();
         captureTimeoutId = setTimeout(updateAudioDataEvent, captureInterval);
     };
+    captureTick = updateAudioDataEvent;
 
     updateAudioDataEvent();
 }
