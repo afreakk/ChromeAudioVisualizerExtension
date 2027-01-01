@@ -422,23 +422,37 @@ export default defineBackground(() => {
         }
 
         if (message.action === messageAction.openSettingsWindow) {
-            // One pop-out: a double click sends a second request while the first window is being
-            // created, and a click can land before the embedded panel is removed.
+            // One pop-out: a double click sends a second request while the first is handled, and a click
+            // can land before the embedded panel is removed.
             if (settingsWindowOpening) return;
-            if (settingsWindowId !== null) {
-                chrome.windows.update(settingsWindowId, { focused: true }).catch((error) => {
-                    // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
-                    console.warn('Could not focus the settings window:', error);
-                });
-                // The embedded panel goes while the pop-out is open (a visualizer reload brings it back)
-                chrome.runtime
-                    .sendMessage(
-                        new SettingsWindowEvent(messageTarget.animation, messageAction.openSettingsWindow).toMessage(),
-                    )
-                    .catch(() => {});
-                return;
-            }
+            settingsWindowOpening = true;
             (async () => {
+                const openId = settingsWindowId;
+                if (openId !== null) {
+                    try {
+                        const open = await chrome.windows.get(openId);
+                        // Restore a minimized pop-out; a maximized one stays maximized
+                        await chrome.windows.update(
+                            openId,
+                            open.state === 'minimized' ? { state: 'normal', focused: true } : { focused: true },
+                        );
+                        // The embedded panel goes while the pop-out is open (a visualizer reload brings it back)
+                        chrome.runtime
+                            .sendMessage(
+                                new SettingsWindowEvent(
+                                    messageTarget.animation,
+                                    messageAction.openSettingsWindow,
+                                ).toMessage(),
+                            )
+                            .catch(() => {});
+                        return;
+                    } catch (error) {
+                        // Gone without background noticing: open a new one rather than leave the button dead
+                        // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
+                        console.warn('Could not focus the settings window; opening a new one:', error);
+                        if (settingsWindowId === openId) settingsWindowId = null;
+                    }
+                }
                 const urlSource = restartInFlight ? priorCaptureSource : activeCaptureSource;
                 const params = new URLSearchParams({ source: urlSource });
                 // The running scene and its settings, for the pop-out to show instead of rebuilding the scene
@@ -452,18 +466,12 @@ export default defineBackground(() => {
                 if (Array.isArray(unusableScenes) && unusableScenes.length > 0) {
                     params.set('unusable', JSON.stringify(unusableScenes));
                 }
-                let win: chrome.windows.Window | undefined;
-                settingsWindowOpening = true;
-                try {
-                    win = await chrome.windows.create({
-                        url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
-                        type: 'popup',
-                        width: 400,
-                        height: 600,
-                    });
-                } finally {
-                    settingsWindowOpening = false;
-                }
+                const win = await chrome.windows.create({
+                    url: `${chrome.runtime.getURL('settingsWindow.html')}?${params}`,
+                    type: 'popup',
+                    width: 400,
+                    height: 600,
+                });
                 if (!win) {
                     throw new Error('Failed to create settings window');
                 }
@@ -474,7 +482,9 @@ export default defineBackground(() => {
                     messageAction.openSettingsWindow,
                 );
                 chrome.runtime.sendMessage(closeSettingsInAnimation.toMessage());
-            })();
+            })().finally(() => {
+                settingsWindowOpening = false;
+            });
             return;
         }
     });

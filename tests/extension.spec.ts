@@ -1056,6 +1056,91 @@ test('a visualizer reload while the pop-out is open leaves one embedded panel af
     await page.close();
 });
 
+test('an open request restores a minimized pop-out, keeps a maximized one, and opens a new one if focusing fails', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const opened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    const popup = await opened;
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // As a click on a panel still showing (e.g. after a visualizer reload)
+    const request = () =>
+        page.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }).catch(() => {}),
+        );
+    type Stubs = { __restore: () => void; __updates: unknown[]; __state: string | null; __failUpdate: boolean };
+    // A bare X server has no window manager to minimize windows: stub the state background reads, and
+    // record the updates it makes (optionally failing the next one)
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as Stubs;
+        const w = chrome.windows as unknown as {
+            get: (...a: unknown[]) => Promise<chrome.windows.Window>;
+            update: (...a: unknown[]) => Promise<unknown>;
+        };
+        const { get, update } = w;
+        g.__updates = [];
+        g.__state = null;
+        g.__failUpdate = false;
+        w.get = async (...a) => {
+            const win = await get.apply(chrome.windows, a);
+            return g.__state ? { ...win, state: g.__state as chrome.windows.WindowState } : win;
+        };
+        w.update = async (...a) => {
+            g.__updates.push(a[1]);
+            if (g.__failUpdate) {
+                g.__failUpdate = false;
+                throw new Error('No window with id');
+            }
+            return update.apply(chrome.windows, a);
+        };
+        g.__restore = () => {
+            w.get = get;
+            w.update = update;
+        };
+    });
+    try {
+        const updates = () => sw.evaluate(() => (globalThis as unknown as Stubs).__updates);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'minimized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }]);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'maximized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }, { focused: true }]);
+
+        // Focusing fails, as for a pop-out gone without background noticing: a new one opens
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as Stubs;
+            g.__state = null;
+            g.__failUpdate = true;
+        });
+        const reopened = context.waitForEvent('page', {
+            predicate: (p) => p !== popup && p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await request();
+        const newPopup = await reopened;
+        // Background tracks the new one: closing the old one changes nothing, closing the new one
+        // brings the embedded panel back
+        await popup.close();
+        await page.waitForTimeout(500);
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        await newPopup.close();
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    } finally {
+        await sw.evaluate(() => (globalThis as unknown as Stubs).__restore());
+    }
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('the Show FPS checkbox shows and hides the FPS overlay, and the choice persists', async () => {
     // The checkbox (embedded UI) dispatches a show-fps-overlay CustomEvent in the sandbox and stores
     // showFps; the sandbox reads it back when the window opens.
