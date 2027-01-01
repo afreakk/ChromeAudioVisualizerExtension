@@ -1,4 +1,4 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { defineConfig } from 'wxt';
 
 // wxt 0.21 zips with @aklinker1/zero-zip, which writes the invalid MS-DOS date 0 ("1980-00-00")
@@ -25,13 +25,22 @@ async function fixZipDates(zipPath: string): Promise<void> {
         zip.writeUInt16LE(date, local + 12);
         entry += 46 + zip.readUInt16LE(entry + 28) + zip.readUInt16LE(entry + 30) + zip.readUInt16LE(entry + 32);
     }
+    if (entry !== eocd) throw layoutError;
     await writeFile(zipPath, zip);
+}
+
+// On failure delete the zip, so a zero-dated one can't be uploaded by hand.
+function fixZipDatesOrDelete(zipPath: string): Promise<void> {
+    return fixZipDates(zipPath).catch(async (error) => {
+        await rm(zipPath, { force: true });
+        throw error;
+    });
 }
 
 export default defineConfig({
     hooks: {
-        'zip:extension:done': (_wxt, zipPath) => fixZipDates(zipPath),
-        'zip:sources:done': (_wxt, zipPath) => fixZipDates(zipPath),
+        'zip:extension:done': (_wxt, zipPath) => fixZipDatesOrDelete(zipPath),
+        'zip:sources:done': (_wxt, zipPath) => fixZipDatesOrDelete(zipPath),
     },
     webExt: {
         startUrls: ['https://hearthis.at/popular/'],
