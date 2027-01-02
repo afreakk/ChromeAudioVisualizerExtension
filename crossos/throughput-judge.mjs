@@ -11,9 +11,9 @@
 // all 5 fail. 12.3.0's slowdown comes and goes per session (each session is a fresh browser), so a scene also fails
 // when 2 of its candidate sessions are below the line and no reference session is.
 
-// Noise on windows-latest (WARP, 1920x1080, 2027-01-02): in 1,077 candidate scene-sessions of A/A and head jobs one
-// session fell below the line (AudioTerrain, light, 0.84), never two in one scene and job; 3 of 1,077 reference
-// sessions fell below their own median's line; none of 4,837 12.2.x scene-sessions had a duplicate audio frame.
+// Noise on windows-latest (WARP, 1920x1080, 2027-01-02): in 1,581 candidate scene-sessions of A/A and head jobs one
+// session fell below the line (AudioTerrain, light, 0.84), never two in one scene and job; 3 of 1,581 reference
+// sessions fell below their own median's line; none of 6,643 12.2.x scene-sessions had a duplicate audio frame.
 // Per-scene medians: 0.95-1.07. See TESTING.md "Audio throughput guard".
 export const LIMITS = {
     light: 45, // a scene whose reference median is at least this many audio frames/s is light
