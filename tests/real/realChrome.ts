@@ -541,14 +541,25 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
  *  with REAL_CHROME_OPENBOX=1, and only on a private Xvfb display: on a desktop it would take over
  *  window management. Resolves once openbox has claimed the display. */
 export async function startOpenbox(): Promise<ChildProcess> {
-    const wm = spawn('openbox', ['--sm-disable'], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    wm.stderr?.on('data', (d) => {
-        stderr += String(d);
-    });
+    // `nix develop` can leave XDG_*_DIRS with only Nix paths; a system openbox then finds no theme
+    // (/usr/share/themes) and exits. Append the XDG defaults.
+    const withDefault = (value: string | undefined, fallback: string) => (value ? `${value}:${fallback}` : fallback);
+    const env = {
+        ...process.env,
+        XDG_DATA_DIRS: withDefault(process.env.XDG_DATA_DIRS, '/usr/local/share:/usr/share'),
+        XDG_CONFIG_DIRS: withDefault(process.env.XDG_CONFIG_DIRS, '/etc/xdg'),
+    };
+    const wm = spawn('openbox', ['--sm-disable'], { stdio: ['ignore', 'pipe', 'pipe'], env });
+    let output = '';
+    const collect = (d: unknown) => {
+        output += String(d);
+    };
+    wm.stdout?.on('data', collect);
+    wm.stderr?.on('data', collect);
     const failed = new Promise<string>((resolve) => {
         wm.once('error', (e) => resolve(`openbox did not start: ${e.message}`));
-        wm.once('exit', (code) => resolve(`openbox exited (${code}): ${stderr.trim()}`));
+        // 'close', not 'exit': its output is complete then
+        wm.once('close', (code, signal) => resolve(`openbox exited (${code ?? signal}): ${output.trim()}`));
     });
     // openbox keeps running once it manages the display; give it a moment to fail instead
     const outcome = await Promise.race([failed, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))]);

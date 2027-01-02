@@ -5,6 +5,8 @@
 // track the extension holds, as when a device goes away, and the extension sees the same 'ended'
 // event. A real unplug ends the track in Chrome's device monitor instead, may not end it at all when
 // the OS switches to another input (PulseAudio/PipeWire, Windows default device), and was not tried.
+import fs from 'node:fs';
+import path from 'node:path';
 import { type CDPSession, expect, type Page, test } from '@playwright/test';
 import {
     type BackgroundErrors,
@@ -43,6 +45,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
     await tones?.close();
+    if (micWav) fs.rmSync(path.dirname(micWav), { recursive: true, force: true });
 });
 
 test.beforeEach(async () => {
