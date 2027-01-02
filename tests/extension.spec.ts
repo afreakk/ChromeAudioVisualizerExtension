@@ -4493,6 +4493,104 @@ test.describe('capture source live switching', () => {
         await first.seedPage.close();
     });
 
+    // A scene change while the mic is still opening sends start-stream before capture is active.
+    // startStream's retry then opens the mic again while the initiate-stream that was opening it
+    // starts its own loop: two capture loops, twice the audio messages.
+    test('a scene change while the microphone opens leaves one capture loop running', async () => {
+        const { seedPage, page, frame, errors } = await openViaAction();
+        await recordAcks(page);
+        await frame.locator('canvas').first().waitFor({ state: 'attached' });
+
+        // A loop sends once per capture interval, which follows the render rate the window reports
+        // (set-fps). Pin it at 60 fps, so a fast display or a slow runner can't cross the limit below.
+        await page.evaluate(() => {
+            const rt = chrome.runtime as unknown as { sendMessage: (...a: unknown[]) => unknown };
+            const send = rt.sendMessage.bind(rt);
+            rt.sendMessage = (...a) =>
+                (a[0] as { action?: string })?.action === 'set-fps' ? Promise.resolve() : send(...a);
+            send({ target: 'offscreen', action: 'set-fps', fps: 60 });
+        });
+
+        // Mic getUserMedia calls wait until 100 ms after a start-stream reaches the offscreen
+        // document, so the scene change below always lands while the mic is opening. Audio messages
+        // are counted on both transports (runtime message and BroadcastChannel).
+        const offscreen = await offscreenEvaluator(seedPage);
+        await offscreen(`(() => {
+            const r = (window.__race = { micCalls: 0, opening: 0, startStreamsWhileOpening: 0, sends: 0 });
+            let openGate;
+            const gate = new Promise((resolve) => (openGate = resolve));
+            chrome.runtime.onMessage.addListener((m) => {
+                if (m?.target !== 'offscreen' || m.action !== 'start-stream' || r.opening === 0) return;
+                if (r.startStreamsWhileOpening++ === 0) setTimeout(openGate, 100);
+            });
+            const media = navigator.mediaDevices;
+            const gum = media.getUserMedia;
+            media.getUserMedia = async function (c) {
+                if (c?.audio !== true) return gum.call(this, c);
+                r.micCalls++;
+                r.opening++;
+                await gate;
+                r.opening--;
+                return gum.call(this, c);
+            };
+            const count = (m) => {
+                if (m?.action === 'update-audio-data') r.sends++;
+            };
+            const send = chrome.runtime.sendMessage;
+            chrome.runtime.sendMessage = function (...a) {
+                count(a[0]);
+                return send.apply(this, a);
+            };
+            const post = BroadcastChannel.prototype.postMessage;
+            BroadcastChannel.prototype.postMessage = function (m) {
+                count(m);
+                return post.call(this, m);
+            };
+            r.restore = () => {
+                openGate();
+                media.getUserMedia = gum;
+                chrome.runtime.sendMessage = send;
+                BroadcastChannel.prototype.postMessage = post;
+            };
+        })()`);
+
+        try {
+            await frame.locator('body').evaluate(() => {
+                const row = Array.from(document.querySelectorAll('.cr')).find((r) =>
+                    r.textContent?.includes('Capture source'),
+                );
+                const select = row?.querySelector('select') as HTMLSelectElement;
+                select.value = 'microphone';
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            });
+            await expect.poll(async () => (await readAcks(page)).length, { timeout: 15_000 }).toBeGreaterThan(0);
+            // The mic is opening, held at the gate. (Not the ack's activeSource: the recovery round trip
+            // started by the window's first start-stream may set background's source back to Tab.)
+            await expect.poll(() => offscreen('window.__race.opening'), { timeout: 10_000 }).toBe(1);
+
+            await switchScene(page, frame, sceneNames.WormScene);
+            await expect.poll(() => offscreen('window.__race.sends'), { timeout: 10_000 }).toBeGreaterThan(0);
+            await page.waitForTimeout(500); // every loop has started
+            // The race happened: start-stream arrived mid-open and startStream's retry opened the mic again
+            expect(await offscreen('window.__race.startStreamsWhileOpening')).toBeGreaterThanOrEqual(1);
+            expect(await offscreen('window.__race.micCalls')).toBeGreaterThanOrEqual(2);
+
+            const [n0, t0] = (await offscreen('[window.__race.sends, performance.now()]')) as number[];
+            await page.waitForTimeout(2000);
+            const [n1, t1] = (await offscreen('[window.__race.sends, performance.now()]')) as number[];
+            const perSecond = ((n1 - n0) * 1000) / (t1 - t0);
+            // One loop sends ~58/s at 60 fps, two ~116/s
+            expect(perSecond, 'audio messages per second').toBeLessThan(90);
+            expect(perSecond, 'the capture that should run still runs').toBeGreaterThan(30);
+        } finally {
+            await offscreen('window.__race.restore()');
+        }
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
     test('a restart rejected while a Tab→Mic switch is in flight carries Tab when the mic is denied', async () => {
         const page = await captureContext.newPage();
         const errors = collectErrors(page);
