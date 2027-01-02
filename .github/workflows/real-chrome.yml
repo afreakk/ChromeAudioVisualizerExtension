@@ -24,6 +24,8 @@ jobs:
       REPEAT_EACH: ${{ github.event_name == 'pull_request' && '5' || '1' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The upgrade test (tests/real/upgrade.spec.ts) builds released versions from their tags
       - name: Fetch release tags
         run: git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
