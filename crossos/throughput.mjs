@@ -18,6 +18,7 @@
 //      DROP_SWITCHES="--a,--b" also drops these of Playwright's default Chromium switches
 //      BUSY="<build>:<ms>[:<scene>,...[:<session>,...]]" busy-waits <ms> per rendered frame in those scenes of that
 //      build, in those sessions only (0-based: 0-2 main, 3-4 extra; default all): a test of the guard itself
+//      THROTTLE=<rate> slows the window's and the offscreen document's CPU by that factor (CDP, a trial knob)
 // Writes <OUTDIR>/sessions.json (and one JSON per session). crossos/throughput-compare.mjs prints the verdict.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -151,6 +152,67 @@ const fixButterchurnPreset = (ui) =>
         BUTTERCHURN_PRESET,
     );
 
+// The offscreen document is no Playwright page: reach it over the browser's DevTools port (the profile's
+// DevToolsActivePort file). evaluate(expr) returns the value; send(method, params) any CDP command.
+async function cdpTo(udd, match) {
+    for (let i = 0; i < 100; i++) {
+        const portFile = path.join(udd, 'DevToolsActivePort');
+        if (fs.existsSync(portFile)) {
+            const port = fs.readFileSync(portFile, 'utf8').split('\n')[0];
+            const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+            const t = list.find((x) => x.url.includes(match));
+            if (t) {
+                const ws = new WebSocket(t.webSocketDebuggerUrl);
+                await new Promise((res, rej) => {
+                    ws.onopen = res;
+                    ws.onerror = rej;
+                });
+                let id = 0;
+                const pending = new Map();
+                ws.onmessage = (ev) => {
+                    const msg = JSON.parse(ev.data);
+                    if (msg.id && pending.has(msg.id)) {
+                        pending.get(msg.id)(msg);
+                        pending.delete(msg.id);
+                    }
+                };
+                const send = (method, params = {}) =>
+                    new Promise((res) => {
+                        const i2 = ++id;
+                        pending.set(i2, res);
+                        ws.send(JSON.stringify({ id: i2, method, params }));
+                    });
+                const evaluate = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value;
+                return { send, evaluate, close: () => ws.close() };
+            }
+        }
+        await sleep(100);
+    }
+    throw new Error(`no DevTools target ${match}`);
+}
+
+// Installed in the offscreen document: the capture loop re-arms itself with setTimeout(fn, 8-33 ms), and every
+// startStream() makes a new fn, so the distinct fns armed in the last second are the capture loops running.
+const LOOPS_INSTR = `(() => {
+    if (window.__loops) return true;
+    const ids = new WeakMap();
+    const last = new Map();
+    let next = 1;
+    const orig = window.setTimeout;
+    window.setTimeout = function (cb, ms, ...rest) {
+        if (typeof cb === 'function' && ms >= 8 && ms <= 33) {
+            let id = ids.get(cb);
+            if (!id) { id = next++; ids.set(cb, id); }
+            last.set(id, performance.now());
+        }
+        return orig.call(this, cb, ms, ...rest);
+    };
+    window.__loops = () => { const now = performance.now(); return [...last.values()].filter((t) => now - t < 1000).length; };
+    return true;
+})()`;
+
+const audioArrived = (page) => page.evaluate(() => (window.__m ? window.__m.audio.rt.length / 2 : 0));
+
 const setBusy = (page, ms) =>
     Promise.all(page.frames().map((f) => f.evaluate((v) => window.__m && (window.__m.busyMs = v), ms).catch(() => {})));
 
@@ -158,6 +220,7 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
     const udd = fs.mkdtempSync(path.join(os.tmpdir(), 'cave-tp-'));
     const out = { build: build.name, round, rep, ext: build.ext, source: build.source, durMs: dur, settleMs: settle, playwrightVersion, ignoreDefaultArgs, scenes: [], errors: [] };
     let ctx;
+    let off;
     const t0 = Date.now();
     try {
         ctx = await chromium.launchPersistentContext(udd, {
@@ -170,6 +233,7 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
                 '--use-fake-device-for-media-stream',
                 '--use-fake-ui-for-media-stream',
                 '--autoplay-policy=no-user-gesture-required',
+                '--remote-debugging-port=0', // for the offscreen document (cdpTo)
             ],
             ignoreDefaultArgs,
         });
@@ -189,6 +253,15 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
         const anim = await animP;
         await anim.waitForLoadState('load');
         const ui = await uiFrame(anim);
+        const THROTTLE = +(process.env.THROTTLE || 0);
+        if (THROTTLE > 1) {
+            out.throttle = THROTTLE;
+            for (const f of anim.frames()) {
+                // The window and any out-of-process frame (a same-process frame has no CDP session of its own).
+                const s = await ctx.newCDPSession(f === anim.mainFrame() ? anim : f).catch(() => null);
+                if (s) await s.send('Emulation.setCPUThrottlingRate', { rate: THROTTLE });
+            }
+        }
         // The window asks for 1600x900; a smaller screen shrinks it (and the canvas, so the render cost).
         out.window = await anim.evaluate(() => ({
             screen: [screen.width, screen.height],
@@ -224,6 +297,22 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
             await sleep(2000);
         }
         if (out.ack.activeSource !== 'microphone') throw new Error(`capture did not switch to the microphone: ${JSON.stringify(out.ack)}`);
+        // The ack comes before the offscreen document has its stream. Picking a scene then raced getUserMedia and left
+        // two capture loops running for the whole session (trial run 53321096128: duplicate audio frames). So wait
+        // until audio arrives (20 frames), then check that exactly one capture loop runs.
+        const base = await audioArrived(anim);
+        const waitStart = Date.now();
+        while ((await audioArrived(anim)) - base < 20) {
+            if (Date.now() - waitStart > 30000) throw new Error('no audio reached the window within 30 s of the microphone switch');
+            await sleep(100);
+        }
+        out.audioAfterMs = Date.now() - waitStart;
+        off = await cdpTo(udd, 'offscreenWindow.html');
+        await off.evaluate(LOOPS_INSTR);
+        if (THROTTLE > 1) await off.send('Emulation.setCPUThrottlingRate', { rate: THROTTLE });
+        await sleep(1200);
+        out.captureLoops = await off.evaluate('window.__loops()');
+        if (out.captureLoops !== 1) throw new Error(`${out.captureLoops} capture loops in the offscreen document before the first scene`);
 
         const options = await sceneOptions(ui);
         const scenes = only.length ? options.filter((s) => only.includes(s)) : options;
@@ -306,9 +395,10 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
                 r.error = String(e?.message || e).slice(0, 300);
             }
             if (busy) await setBusy(anim, 0);
+            r.captureLoops = await off.evaluate('window.__loops ? window.__loops() : null').catch(() => null);
             out.scenes.push(r);
             console.log(
-                `${build.name} ${round} r${rep} ${scene.padEnd(20)} audio/s=${r.audioPerS} fresh/s=${r.freshPerS} fps=${r.renderFps} lat=${r.latencyP50} dup=${r.duplicates}${busy ? ` busy=${busy}ms` : ''} ${r.visibility ?? ''} ${r.error ?? ''}`,
+                `${build.name} ${round} r${rep} ${scene.padEnd(20)} audio/s=${r.audioPerS} fresh/s=${r.freshPerS} fps=${r.renderFps} lat=${r.latencyP50} dup=${r.duplicates} loops=${r.captureLoops}${busy ? ` busy=${busy}ms` : ''} ${r.visibility ?? ''} ${r.error ?? ''}`,
             );
         }
         const cdp = await ctx.browser().newBrowserCDPSession();
@@ -322,6 +412,7 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
         out.errors.push(String(e?.stack || e).slice(0, 1000));
     } finally {
         out.wallS = Math.round((Date.now() - t0) / 1000);
+        off?.close();
         if (ctx) await Promise.race([ctx.close().catch(() => {}), sleep(10000)]);
         fs.rmSync(udd, { recursive: true, force: true, maxRetries: 3 });
     }
@@ -334,7 +425,7 @@ async function run(build, rep, opts) {
     sessions.push(s);
     fs.writeFileSync(path.join(OUTDIR, `${build.name}-${s.round}-r${rep}.json`), JSON.stringify(s, null, 1));
     console.log(
-        `session ${build.name} ${s.round} r${rep}: ${s.wallS} s, ${s.extensionVersion}, ${s.browserVersion}, backend ${s.backend?.glImplementationParts}, window ${JSON.stringify(s.window)}, errors ${s.errors.length}`,
+        `session ${build.name} ${s.round} r${rep}: ${s.wallS} s, ${s.extensionVersion}, ${s.browserVersion}, backend ${s.backend?.glImplementationParts}, window ${JSON.stringify(s.window)}, audio after ${s.audioAfterMs} ms, capture loops ${s.captureLoops}${s.throttle ? `, CPU throttle ${s.throttle}x` : ''}, errors ${s.errors.length}`,
     );
     for (const e of s.errors) console.log(`  error: ${e}`);
 }

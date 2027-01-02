@@ -8,8 +8,9 @@
 // Sessions carry round 'main' (3 per build), 'extra' (2 more per build) or 'warmup' (ignored). The extra sessions run
 // when a check fails or when any single candidate session is below the line; the verdict then uses all 5. A scene that
 // failed in main fails only if all 5 fail the same check (reference, kind); one that passed in main fails on any check
-// all 5 fail. 12.3.0's slowdown comes and goes per session (each session is a fresh browser), so a scene also fails
-// when 2 of its candidate sessions are below the line and no reference session is.
+// all 5 fail. A regression in only some sessions never moves a median of 3, so a scene also fails when 2 of its
+// candidate sessions are below the line and no reference session is. Duplicate audio frames mean the offscreen
+// document runs two capture loops (the harness now waits for audio and checks for one loop before the first scene).
 
 // Noise on windows-latest (WARP, 1920x1080, 2027-01-02): in 1,581 candidate scene-sessions of A/A and head jobs one
 // session fell below the line (AudioTerrain, light, 0.84), never two in one scene and job; 3 of 1,581 reference
