@@ -6,12 +6,14 @@
 // One session = one fresh browser profile, one build: open the visualizer the way the toolbar button does, switch
 // capture to the (fake) microphone, then pick every scene in the settings UI and measure for DUR ms, in the frame the
 // scene renders in: distinct audio frames/s, render fps (distinct requestAnimationFrame timestamps) and rendered frames
-// that had fresh audio. One short warm-up session (discarded), then the builds strictly alternate (A B A B ...), then
-// the scenes that failed (crossos/throughput-judge.mjs) are measured once more in every build.
+// that had fresh audio. One short warm-up session (discarded), then 3 sessions per build, the build that goes first
+// alternating per round (A B, B A, A B). If anything fails (crossos/throughput-judge.mjs), 2 more sessions per build
+// the same way, and the verdict uses all 5.
 //
 // Env: BUILDS="baseline=<chrome-mv3 dir>,candidate=<dir>[,anchor=<dir>]" (names: crossos/throughput-judge.mjs)
 //      REPS (3)  DUR ms (5000)  SETTLE ms (6000)  SCENES (comma list, default: every scene in the dropdown)
-//      OUTDIR (crossos-results/throughput)  EXPECT_BACKEND (passed to the judge for the re-measure decision)
+//      OUTDIR (crossos-results/throughput)  EXPECT_BACKEND (passed to the judge for the extra-sessions decision)
+//      MIN_INNER="1500x800": fail a session whose window is smaller (the screen was not set to 1920x1080)
 //      KEEP_UNSAFE_SWIFTSHADER=1 keeps Playwright's --enable-unsafe-swiftshader (default: dropped, as users run)
 //      DROP_SWITCHES="--a,--b" also drops these of Playwright's default Chromium switches
 //      BUSY="<build>:<ms>[:<scene>,...]" busy-waits <ms> per rendered frame in those scenes of that build (a test
@@ -194,6 +196,9 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
             inner: [innerWidth, innerHeight],
             dpr: devicePixelRatio,
         }));
+        const [minW, minH] = (process.env.MIN_INNER || '0x0').split('x').map(Number);
+        if (out.window.inner[0] < minW || out.window.inner[1] < minH)
+            throw new Error(`window ${out.window.inner.join('x')} is smaller than ${process.env.MIN_INNER} (screen ${out.window.screen.join('x')})`);
         // Switch capture to the microphone once startup has settled (the window's own failed tab capture). If a
         // restart is still in flight the background rejects ours, so match the ack by nonce and retry.
         await sleep(3000);
@@ -328,10 +333,10 @@ async function run(build, rep, opts) {
 // The first browser start on a fresh runner is slower (cold disk cache, first scan of the files): a short pass
 // through every scene, not judged.
 await run(BUILDS[0], 0, { round: 'warmup', settle: 1500, dur: 1000 });
-for (let rep = 0; rep < REPS; rep++) for (const build of BUILDS) await run(build, rep, { round: 'main' });
-const { remeasure } = judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '' });
-if (remeasure.size) {
-    console.log(`re-measuring ${[...remeasure].join(', ')}`);
-    for (const build of BUILDS) await run(build, 0, { round: 'retry', only: [...remeasure] });
+const order = (rep) => (rep % 2 === 0 ? BUILDS : [...BUILDS].reverse());
+for (let rep = 0; rep < REPS; rep++) for (const build of order(rep)) await run(build, rep, { round: 'main' });
+if (judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '' }).remeasure) {
+    console.log('something failed: 2 more sessions per build');
+    for (let rep = REPS; rep < REPS + 2; rep++) for (const build of order(rep)) await run(build, rep, { round: 'extra' });
 }
 fs.writeFileSync(path.join(OUTDIR, 'sessions.json'), JSON.stringify(sessions, null, 1));

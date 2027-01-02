@@ -16,8 +16,8 @@ on:
         description: 'Throughput guard: tag or branch to measure (empty = the commit the run is for)'
         default: ''
       baseline_ref:
-        description: 'Throughput guard: tag or branch to compare with (release zip if published, else built from source)'
-        default: 'v12.2.4'
+        description: 'Throughput guard: tag or branch to compare with (empty = the latest published release)'
+        default: ''
   # PRs that change the extension or this workflow's harness run the smoke and the throughput guard (the full suite
   # is nightly/manual).
   pull_request:
@@ -34,8 +34,10 @@ on:
 permissions:
   contents: read
 
+# The weekly canary gets its own group: on Mondays it would otherwise queue behind the nightly and could be replaced by
+# a newer run in the group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.schedule == '41 4 * * 1' && '-canary' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -141,32 +143,38 @@ jobs:
 
   # Audio reaching each scene and rendered frames with fresh audio, with real capture (fake microphone), on Windows
   # without --enable-unsafe-swiftshader, so Chrome renders with WARP like a user's PC without a GPU. The candidate is
-  # compared with the baseline (and the fixed v12.2.4 anchor) in the same job. Catches the 12.3.0 regression class.
-  # On the weekly canary schedule it measures 12.3.0 instead, which must fail. TESTING.md: "Audio throughput guard".
+  # compared in the same job with the baseline (the latest published release) and the fixed v12.2.4 anchor. Catches the
+  # 12.3.0 regression class. On the weekly canary schedule it measures 12.3.0 instead, which must fail.
+  # TESTING.md: "Audio throughput guard".
   throughput-guard:
     name: ${{ github.event.schedule == '41 4 * * 1' && 'throughput guard canary (12.3.0 must fail)' || 'audio throughput guard (windows-latest, WARP)' }}
     runs-on: windows-latest
-    # ~30 min; up to ~50 once baseline_ref moves past the anchor (3 builds) and scenes are re-measured.
-    timeout-minutes: 85
+    # ~40 min with 3 builds; up to ~65 when something fails and every build gets 2 more sessions.
+    timeout-minutes: 95
     env:
       ANCHOR_REF: v12.2.4
       CANARY: ${{ github.event.schedule == '41 4 * * 1' && '1' || '' }}
-      # release/12.3.0, pulled from the store: rendering in the window starved audio on PCs without a GPU.
+      # release/12.3.0, pulled from the store: rendering in the window starved audio on PCs without a GPU. Fetched by SHA
+      # (no tag); if release/12.3.0 is deleted the canary reports "canary ref unavailable".
       CANARY_REF: 1e14aeb7677d53236cc57502fcdc26735a3a76a8
+      GH_REPO: ${{ github.repository }}
     defaults:
       run:
         shell: bash
     steps:
       # Hand-typed refs reach git and checkout only after this: a tag or branch name that exists here.
+      # No baseline_ref (every automatic run): the newest v* tag whose release is published (drafts are invisible to
+      # this token anyway; pre-releases are not what users run).
       - name: Check the refs
         env:
           IN_CANDIDATE: ${{ inputs.candidate_ref }}
           IN_BASELINE: ${{ inputs.baseline_ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           check() {
             local name=$1 ref=$2
             [ -z "$ref" ] && return 0
-            if ! [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $ref == -* || $ref == refs/* || $ref == *..* ]]; then
+            if ! [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $ref == -* || $ref == refs/* || $ref == pull/* || $ref == *..* ]]; then
               echo "::error::$name must be the name of a tag or branch of this repo"
               return 1
             fi
@@ -177,12 +185,20 @@ jobs:
           }
           check candidate_ref "$IN_CANDIDATE"
           check baseline_ref "$IN_BASELINE"
-          if [ -n "$CANARY" ]; then
-            candidate=$CANARY_REF baseline=$ANCHOR_REF
-          else
-            candidate=$IN_CANDIDATE baseline=${IN_BASELINE:-$ANCHOR_REF}
+          baseline=$IN_BASELINE
+          if [ -z "$baseline" ]; then
+            baseline=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,publishedAt \
+              --jq '[.[] | select(.tagName | test("^v[0-9][A-Za-z0-9._-]*$"))] | sort_by(.publishedAt) | last | .tagName // empty')
+            if [ -z "$baseline" ]; then
+              echo "::error::no published v* release to use as the baseline"
+              exit 1
+            fi
+            check "latest published release" "$baseline"
           fi
+          candidate=$IN_CANDIDATE
+          if [ -n "$CANARY" ]; then candidate=$CANARY_REF; fi
           { echo "CANDIDATE_REF=$candidate"; echo "BASELINE_REF=$baseline"; } >> "$GITHUB_ENV"
+          echo "candidate: ${candidate:-this commit}, baseline: $baseline, anchor: $ANCHOR_REF"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -203,7 +219,17 @@ jobs:
             bash crossos/prepare-build.sh guard/anchor "$ANCHOR_REF"
             builds=$builds,anchor=guard/anchor/chrome-mv3
           fi
-          if [ -n "$CANDIDATE_REF" ]; then
+          if [ -n "$CANARY" ]; then
+            rc=0
+            ALLOW_SHA=1 bash crossos/prepare-build.sh guard/candidate "$CANARY_REF" || rc=$?
+            if [ "$rc" != 0 ]; then
+              what="canary ref unavailable: ${CANARY_REF:0:7} (release/12.3.0) $([ "$rc" = 3 ] && echo 'cannot be fetched; was release/12.3.0 deleted?' || echo 'did not build')"
+              echo "::error::$what"
+              printf '### Canary: **FAIL**\n\n%s. The guard was not tested. TESTING.md, "Canary".\n' "$what" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            builds=$builds,candidate=guard/candidate/chrome-mv3
+          elif [ -n "$CANDIDATE_REF" ]; then
             bash crossos/prepare-build.sh guard/candidate "$CANDIDATE_REF"
             builds=$builds,candidate=guard/candidate/chrome-mv3
           else
@@ -217,16 +243,18 @@ jobs:
       - name: Screen 1920x1080, as most users have
         shell: pwsh
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
-      - name: Measure (one warm-up, then the builds alternate, 3 sessions each)
-        timeout-minutes: 65
+      - name: Measure (one warm-up, 3 sessions per build, 2 more each if anything fails)
+        timeout-minutes: 75
         env:
           OUTDIR: crossos-results/throughput
           EXPECT_BACKEND: d3d11-warp
+          # Fails every session if the screen stayed at 1024x768 (Set-DisplayResolution failing without an error).
+          MIN_INNER: 1500x800
           # Playwright switches that keep hidden or occluded windows at full speed; a user's Chrome has none of them.
           DROP_SWITCHES: --disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows
         run: node crossos/throughput.mjs
       - name: Compare
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && hashFiles('crossos-results/throughput/sessions.json') != '' }}
         env:
           EXPECT_BACKEND: d3d11-warp
         run: |
