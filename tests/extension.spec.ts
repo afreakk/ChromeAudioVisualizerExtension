@@ -2851,6 +2851,24 @@ async function clickGuiButton(target: Page | Frame, label: string) {
     await target.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
 }
 
+/** Open the settings pop-out page directly, then wait for the visualizer's answer to the pop-out's
+ *  question for the playing preset. The pop-out shows that answer unless the user has touched the window,
+ *  and these tests never do: an answer that arrives late (busy visualizer, CI) would undo a cycle they
+ *  fake. The answer also comes after the visualizer got the pop-out's own set-scene. */
+async function gotoSettingsWindowAnswered(popup: Page) {
+    await popup.addInitScript(() => {
+        chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+            if (m?.action === 'butterchurn-preset-playing') {
+                (window as unknown as { __presetAnswered: boolean }).__presetAnswered = true;
+            }
+        });
+    });
+    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await expect
+        .poll(() => popup.evaluate(() => (window as unknown as { __presetAnswered?: boolean }).__presetAnswered))
+        .toBe(true);
+}
+
 /** Pretend Butterchurn auto-cycled to `preset`, and wait until the dropdown in `target` shows it. */
 async function expectDropdownFollowsCycle(target: Page | Frame, preset: string) {
     await target.evaluate((p) => {
@@ -2889,7 +2907,7 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
     // The pop-out settings window builds the same panel.
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
-    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await gotoSettingsWindowAnswered(popup);
     await expect(popup.locator('.dg li.cr').filter({ hasText: /^Preset/ })).toHaveCount(1);
     await trackDetachedSelectWrites(popup);
     for (let i = 0; i < REBUILDS; i++) {
@@ -5754,22 +5772,9 @@ test('butterchurn favourites set in the pop-out settings window drive the runnin
     const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
-    // On load the pop-out asks the visualizer for the playing preset and shows the answer, unless the user
-    // has touched the window. This test never does, so an answer that arrives late (busy visualizer, CI)
-    // undid the cycles faked below. Wait for it. It also comes after the pop-out's own set-scene, which
-    // rebuilds the scene with cycling on, so stopPresetCycling lands after that.
-    await popup.addInitScript(() => {
-        chrome.runtime.onMessage.addListener((m: { action?: string }) => {
-            if (m?.action === 'butterchurn-preset-playing') {
-                (window as unknown as { __presetAnswered: boolean }).__presetAnswered = true;
-            }
-        });
-    });
-    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    // After the pop-out's own set-scene, which rebuilds the scene with cycling on
+    await gotoSettingsWindowAnswered(popup);
     await expect(favouritesCount(popup)).toHaveValue('0');
-    await expect
-        .poll(() => popup.evaluate(() => (window as unknown as { __presetAnswered?: boolean }).__presetAnswered))
-        .toBe(true);
     await stopPresetCycling(page);
 
     await expectDropdownFollowsCycle(popup, FAV_A);
