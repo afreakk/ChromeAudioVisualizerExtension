@@ -862,6 +862,199 @@ test('a slider in the embedded settings UI changes the running scene', async () 
     await page.close();
 });
 
+/** Count some 2D-context calls in the sandbox per rendered frame (median over `frames` frames). A scene
+ *  draws each star, cube, splash, hexagon or ribbon with a fixed set of calls, so this counts what it
+ *  draws. Keys: arc, closePath, moveTo, strokeRect, drawImage per source width (`drawImage:64`, to
+ *  tell sprites apart), and moveToRadius: the frame's farthest moveTo point from the origin. */
+async function drawCallsPerFrame(sandbox: Frame, frames = 15): Promise<Record<string, number>> {
+    return sandbox.evaluate(async (frameCount) => {
+        const w = window as unknown as { __drawCalls?: Record<string, number> };
+        if (!w.__drawCalls) {
+            const calls: Record<string, number> = {};
+            w.__drawCalls = calls;
+            const proto = CanvasRenderingContext2D.prototype as unknown as Record<
+                string,
+                (...args: unknown[]) => unknown
+            >;
+            for (const name of ['arc', 'closePath', 'drawImage', 'moveTo', 'strokeRect']) {
+                const original = proto[name];
+                proto[name] = function (this: CanvasRenderingContext2D, ...args: unknown[]) {
+                    const key = name === 'drawImage' ? `drawImage:${(args[0] as { width: number }).width}` : name;
+                    calls[key] = (calls[key] ?? 0) + 1;
+                    if (name === 'moveTo') {
+                        const radius = Math.hypot(args[0] as number, args[1] as number);
+                        calls.moveToRadius = Math.max(calls.moveToRadius ?? 0, radius);
+                    }
+                    return original.apply(this, args);
+                };
+            }
+        }
+        const calls = w.__drawCalls;
+        // The render loop and this callback each run once per frame, so between two callbacks the scene
+        // rendered exactly once. The first callback only starts the count.
+        const perFrame: Record<string, number>[] = [];
+        await new Promise<void>((resolve) => {
+            let started = false;
+            const tick = () => {
+                if (started) perFrame.push({ ...calls });
+                started = true;
+                for (const key of Object.keys(calls)) calls[key] = 0;
+                if (perFrame.length >= frameCount) resolve();
+                else requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+        });
+        const median: Record<string, number> = {};
+        for (const key of new Set(perFrame.flatMap((f) => Object.keys(f)))) {
+            const values = perFrame.map((f) => f[key] ?? 0).sort((a, b) => a - b);
+            median[key] = values[Math.floor(values.length / 2)];
+        }
+        return median;
+    }, frames);
+}
+
+/** Open the animation window on `scene` with one steady audio frame (every bin 128, kept until the next
+ *  one): the count scenes below all draw with it, and draw the same calls every frame. */
+async function openWithSteadyAudio(scene: string) {
+    const opened = await openAnimationPage(context, extensionId, scene);
+    await postAudioFrames(opened.page, [audioFrame('normal', () => 128)]);
+    return { ...opened, sandbox: getSandboxFrame(opened.page) };
+}
+
+/** Type `value` into a slider's number box in `ui` (the embedded panel or the pop-out), as a user does,
+ *  then count the scene's draw calls per frame. */
+async function drawCallsAfterSetting(ui: Page | Frame, sandbox: Frame, label: string, value: number) {
+    await setGuiValue(ui, label, value);
+    expect(await guiValue(ui, label), label).toBe(String(value));
+    return drawCallsPerFrame(sandbox);
+}
+
+// Sliders that set how many objects a scene builds. The embedded panel changes the settings object the
+// scene holds in place and then sends that same object, so a scene that compared the new count with
+// its stored settings saw no change and never rebuilt; the pop-out sends a copy over chrome.runtime.
+// `drawn` reads the count from the calls each object makes per frame.
+const COUNT_SLIDERS: {
+    scene: string;
+    sliders: { label: string; value: number; drawn: (calls: Record<string, number>) => number; counts: number[] }[];
+    /** A slider that must not re-create the scene's random objects (PaintSplash's are not random) */
+    unrelated?: { label: string; value: number };
+}[] = [
+    {
+        scene: sceneNames.FloatingCubes,
+        // One border (strokeRect) per cube
+        sliders: [{ label: 'Cube Count', value: 20, drawn: (c) => c.strokeRect, counts: [100, 20] }],
+        unrelated: { label: 'Cube Size', value: 30 },
+    },
+    {
+        scene: sceneNames.PaintSplash,
+        // A glow and a splash (two arcs) per splash
+        sliders: [{ label: 'Number of Splashes', value: 6, drawn: (c) => c.arc / 2, counts: [24, 6] }],
+    },
+    {
+        scene: sceneNames.HexagonPulse,
+        sliders: [
+            // One closed path per hexagon: 1 + 3n(n+1) for n layers
+            { label: 'Number of Layers', value: 3, drawn: (c) => c.closePath, counts: [127, 37] },
+            // A hexagon starts one path (moveTo + closePath), a star one open line (moveTo)
+            { label: 'Star Count', value: 20, drawn: (c) => c.moveTo - c.closePath, counts: [100, 20] },
+        ],
+        unrelated: { label: 'Star Speed', value: 2 },
+    },
+    {
+        scene: sceneNames.CosmicAurora,
+        sliders: [
+            // One 64 px star sprite per star (aurora particles use the 32 px one)
+            { label: 'Star Count', value: 50, drawn: (c) => c['drawImage:64'], counts: [150, 50] },
+            // One closed (filled) path per aurora ribbon
+            { label: 'Wave Count', value: 2, drawn: (c) => c.closePath, counts: [5, 2] },
+        ],
+        unrelated: { label: 'Twinkle Speed', value: 2 },
+    },
+];
+
+/** Math.random calls while the sandbox handles a change in a number box. The change is handled
+ *  synchronously (dat.gui → CustomEvent → scene.updateSettings), so this tells whether the scene
+ *  re-created its randomly placed stars or cubes for it. */
+async function randomCallsWhileSetting(sandbox: Frame, label: string, value: number): Promise<number> {
+    return datGuiRow(sandbox, label).evaluate((row, v) => {
+        const random = Math.random;
+        let calls = 0;
+        Math.random = () => {
+            calls++;
+            return random();
+        };
+        try {
+            const input = row.querySelector('input') as HTMLInputElement;
+            input.value = String(v);
+            input.dispatchEvent(new Event('change'));
+        } finally {
+            Math.random = random;
+        }
+        return calls;
+    }, value);
+}
+
+for (const { scene, sliders, unrelated } of COUNT_SLIDERS) {
+    test(`embedded panel: ${sliders.map((s) => s.label).join(', ')} rebuild ${scene}`, async () => {
+        const { page, sandbox, errors } = await openWithSteadyAudio(scene);
+        for (const { label, value, drawn, counts } of sliders) {
+            const before = drawn(await drawCallsPerFrame(sandbox));
+            const after = drawn(await drawCallsAfterSetting(sandbox, sandbox, label, value));
+            expect.soft([before, after], `${label}: drawn before and after setting ${value}`).toEqual(counts);
+        }
+        if (unrelated) {
+            // Other sliders keep the stars/cubes where they are; a count change does re-create them
+            const { label, value } = unrelated;
+            expect.soft(await randomCallsWhileSetting(sandbox, label, value), `${label} re-created objects`).toBe(0);
+            const { label: countLabel, counts } = sliders[0];
+            expect
+                .soft(await randomCallsWhileSetting(sandbox, countLabel, counts[0]), `${countLabel} back did not`)
+                .toBeGreaterThan(0);
+        }
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+    });
+}
+
+test('embedded panel: Tile Size rebuilds HexagonPulse', async () => {
+    const { page, sandbox, errors } = await openWithSteadyAudio(sceneNames.HexagonPulse);
+    // Stars off, so every moveTo is a hexagon corner: the farthest is the grid's radius
+    await setGuiValue(sandbox, 'Show Stars', false);
+    const before = (await drawCallsPerFrame(sandbox)).moveToRadius;
+    const after = (await drawCallsAfterSetting(sandbox, sandbox, 'Tile Size', 80)).moveToRadius;
+    // Tile size 40 -> 80 doubles the grid (measured radius ~450 -> ~900)
+    expect(
+        after,
+        `grid radius at tile size 40: ${before.toFixed(0)} px, at 80: ${after.toFixed(0)} px`,
+    ).toBeGreaterThan(before * 1.6);
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('pop-out: a count slider rebuilds the scene, and so does the embedded panel rebuilt when it closes', async () => {
+    const { page, sandbox, errors } = await openWithSteadyAudio(sceneNames.FloatingCubes);
+    expect((await drawCallsPerFrame(sandbox)).strokeRect, 'cubes at start').toBe(100);
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    await expect(datGuiRow(popup, 'Cube Count')).toHaveCount(1);
+    const fromPopup = await drawCallsAfterSetting(popup, sandbox, 'Cube Count', 20);
+    expect.soft(fromPopup.strokeRect, 'cubes after Cube Count 20 in the pop-out').toBe(20);
+
+    // Closing it rebuilds the embedded panel on the settings object the scene runs with
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Cube Count')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Cube Count')).toBe('20');
+    const fromEmbedded = await drawCallsAfterSetting(sandbox, sandbox, 'Cube Count', 50);
+    expect.soft(fromEmbedded.strokeRect, 'cubes after Cube Count 50 in the embedded panel').toBe(50);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('scene settings from the external settings window reach the running scene', async () => {
     // The pop-out settings window sends set-scene-settings over chrome.runtime with the scene's full
     // settings object; animationWindow/main.js relays it into the sandbox. Sent from the service
@@ -963,6 +1156,183 @@ test('pop-out settings round trip: the settings window drives the scene, closing
 
     expectNoUnexpectedErrors(errors);
     expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a double click on "Open settings in Window" opens one pop-out; another open request focuses it', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    // The visualizer is a tab in this context, so every popup window is a settings pop-out
+    const popups = () =>
+        sw.evaluate(async () =>
+            (await chrome.windows.getAll({ windowTypes: ['popup'] })).map((w) => ({
+                id: w.id as number,
+                focused: w.focused,
+            })),
+        );
+    const popupOpened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+
+    // Both clicks reach background before its reply removes the embedded panel
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').dblclick();
+    const popup = await popupOpened;
+    const popupErrors = collectErrors(popup);
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // A second window would come up within this time; none may
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Another request while the pop-out is open (a click that lands before the panel goes) focuses it
+    await sw.evaluate(async () => {
+        const [normal] = await chrome.windows.getAll({ windowTypes: ['normal'] });
+        await chrome.windows.update(normal.id as number, { focused: true });
+    });
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([false]);
+    await page.evaluate(() => chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }));
+    await expect.poll(async () => (await popups()).map((w) => w.focused)).toEqual([true]);
+    await page.waitForTimeout(1500);
+    expect(await popups()).toHaveLength(1);
+
+    // Background still tracks that window: closing it brings the embedded panel back, once
+    await popup.close();
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a visualizer reload while the pop-out is open leaves one embedded panel after the pop-out closes', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const popups = () => sw.evaluate(async () => (await chrome.windows.getAll({ windowTypes: ['popup'] })).length);
+    const openPopOut = async () => {
+        const opened = context.waitForEvent('page', {
+            predicate: (p) => p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+        const popup = await opened;
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        return popup;
+    };
+    // The reloaded visualizer builds its embedded panel again, next to the open pop-out
+    const reload = async () => {
+        await page.reload();
+        await frame.locator('.dg.main').first().waitFor({ state: 'attached' });
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    };
+
+    // Closing the pop-out rebuilds the panel in place of the one the reload built
+    let popup = await openPopOut();
+    await reload();
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    // "Open settings in Window" on the reloaded panel focuses the pop-out and removes the panel
+    popup = await openPopOut();
+    await reload();
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    await page.waitForTimeout(1000);
+    expect(await popups()).toBe(1);
+    await popup.close();
+    await page.waitForTimeout(1000);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('an open request restores a minimized pop-out, keeps a maximized one, and opens a new one if focusing fails', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const opened = context.waitForEvent('page', {
+        predicate: (p) => p.url().includes('/settingsWindow.html'),
+        timeout: 10_000,
+    });
+    await guiRow(frame, 'Open settings in Window').locator('.property-name').click();
+    const popup = await opened;
+    await expect(frame.locator('.dg.main')).toHaveCount(0);
+    // As a click on a panel still showing (e.g. after a visualizer reload)
+    const request = () =>
+        page.evaluate(() =>
+            chrome.runtime.sendMessage({ target: 'background', action: 'open-settings-window' }).catch(() => {}),
+        );
+    const popupWindows = () => sw.evaluate(() => chrome.windows.getAll({ windowTypes: ['popup'] }));
+    type Stubs = { __restore: () => void; __updates: unknown[]; __state: string | null; __failUpdate: boolean };
+    // A bare X server has no window manager to minimize windows: stub the state background reads, and
+    // record the updates it makes (optionally failing the next one)
+    await sw.evaluate(() => {
+        const g = globalThis as unknown as Stubs;
+        const w = chrome.windows as unknown as {
+            get: (...a: unknown[]) => Promise<chrome.windows.Window>;
+            update: (...a: unknown[]) => Promise<unknown>;
+        };
+        const { get, update } = w;
+        g.__updates = [];
+        g.__state = null;
+        g.__failUpdate = false;
+        w.get = async (...a) => {
+            const win = await get.apply(chrome.windows, a);
+            return g.__state ? { ...win, state: g.__state as chrome.windows.WindowState } : win;
+        };
+        w.update = async (...a) => {
+            g.__updates.push(a[1]);
+            if (g.__failUpdate) {
+                g.__failUpdate = false;
+                throw new Error('No window with id');
+            }
+            return update.apply(chrome.windows, a);
+        };
+        g.__restore = () => {
+            w.get = get;
+            w.update = update;
+        };
+    });
+    try {
+        const updates = () => sw.evaluate(() => (globalThis as unknown as Stubs).__updates);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'minimized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }]);
+        await sw.evaluate(() => {
+            (globalThis as unknown as Stubs).__state = 'maximized';
+        });
+        await request();
+        await expect.poll(updates).toEqual([{ state: 'normal', focused: true }, { focused: true }]);
+
+        // Focusing fails, as for a pop-out gone without background noticing: a new one opens
+        await sw.evaluate(() => {
+            const g = globalThis as unknown as Stubs;
+            g.__state = null;
+            g.__failUpdate = true;
+        });
+        const reopened = context.waitForEvent('page', {
+            predicate: (p) => p !== popup && p.url().includes('/settingsWindow.html'),
+            timeout: 10_000,
+        });
+        await request();
+        const newPopup = await reopened;
+        // The old window, if still there, is closed (untracked, it would outlive the visualizer), without
+        // bringing the embedded panel back; background tracks the new one
+        await expect.poll(() => popup.isClosed()).toBe(true);
+        await expect.poll(async () => (await popupWindows()).length).toBe(1);
+        await page.waitForTimeout(500);
+        await expect(frame.locator('.dg.main')).toHaveCount(0);
+        await newPopup.close();
+        await expect(frame.locator('.dg.main')).toHaveCount(1);
+    } finally {
+        await sw.evaluate(() => (globalThis as unknown as Stubs).__restore());
+    }
+
+    expectNoUnexpectedErrors(errors);
     await page.close();
 });
 
@@ -1208,6 +1578,141 @@ test('the "no sound yet" hint names the capture source; switching source hides i
     await expect(notice).toHaveText(
         'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
     );
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('a new capture checks for sound again: capture moved to a silent tab gets the "no sound yet" hint', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const silence = { timeByteArray: new Array(256).fill(0) };
+    const loud = { timeByteArray: new Array(256).fill(200) };
+
+    // The first tab plays sound: the check stops
+    await sendFrameViaRuntime(sw, loud, 0);
+    // Capture moves to another tab (icon click, Ctrl+Q) or restarts: offscreen says audio started
+    const beforeStart = await sw.evaluate(() => Date.now());
+    await sw.evaluate(() => chrome.runtime.sendMessage({ target: 'animation', action: 'audio-started' }));
+    // A frame with sound from the old capture (still in flight) doesn't count
+    await sw.evaluate(
+        (timestamp) =>
+            chrome.runtime.sendMessage({
+                target: 'animation',
+                action: 'update-audio-data',
+                audioData: { timeByteArray: new Array(256).fill(200), timestamp },
+            }),
+        beforeStart - 50,
+    );
+    // The 5 s count starts at the first frame captured after the window got audio-started: 2 s margin
+    await sendFrameViaRuntime(sw, silence, 7000);
+    await expect(notice).toHaveAttribute('data-problem', 'no-sound-yet');
+    await expect(notice).toHaveText(
+        'No sound yet. Play something in this tab, or click the extension icon on the tab that plays sound.×',
+    );
+    // Sound from the new tab removes it
+    await sendFrameViaRuntime(sw, loud, 0);
+    await expect(notice).toHaveCount(0);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('clicking the audio notice, or dismissing it by mouse or keyboard, leaves the keyboard shortcuts working', async () => {
+    // The notice lives in the animation window, the shortcuts in the sandbox iframe: keyboard focus must
+    // end up back in the iframe.
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const order = Object.values(sceneNames);
+    const start = order.indexOf(LIGHT_SCENE);
+    const stepRight = async (expected: string) => {
+        await frame.locator('body').evaluate((body) => {
+            for (const c of Array.from(body.querySelectorAll('canvas'))) c.dataset.previousScene = '1';
+        });
+        await page.keyboard.press('ArrowRight');
+        await expect.soft.poll(() => selectedSceneInUi(frame)).toBe(expected);
+        // Soft, so the later cases are checked too when an earlier one fails
+        if ((await selectedSceneInUi(frame)) !== expected) return;
+        await frame.locator('canvas:not([data-previous-scene])').first().waitFor({ state: 'attached' });
+    };
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+    );
+    await expect(notice).toBeVisible();
+
+    // A click on the notice's text
+    await notice.locator('span').click();
+    await stepRight(order[start + 1]);
+
+    // Dismissing it with ×
+    await notice.getByRole('button', { name: 'Dismiss' }).click();
+    await expect(notice).toHaveCount(0);
+    await stepRight(order[start + 2]);
+
+    // Dismissing it from the keyboard: Tab to × (focus moves to the top page), then Enter
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'recovery-failed' }),
+    );
+    await notice.getByRole('button', { name: 'Dismiss' }).focus();
+    await page.keyboard.press('Enter');
+    await expect(notice).toHaveCount(0);
+    await stepRight(order[start + 3]);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('the audio notice does not cover the settings panel, also in narrow windows', async () => {
+    const { page, frame, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    // The longest notice text
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'tab-capture-failed' }),
+    );
+    await expect(notice).toBeVisible();
+    for (const width of [1600, 1100, 800, 600]) {
+        await page.setViewportSize({ width, height: 700 });
+        // The panel is in the iframe, which fills the window, so both boxes are in window coordinates
+        await expect.soft
+            .poll(
+                async () => {
+                    const n = await notice.boundingBox();
+                    const p = await frame.locator('.dg.main').first().boundingBox();
+                    return n && p ? { clearOfPanel: n.x + n.width <= p.x, readable: n.width >= 200 } : null;
+                },
+                { message: `${width} px wide window` },
+            )
+            .toEqual({ clearOfPanel: true, readable: true });
+    }
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('in a tiny window (or at high zoom) the audio notice stays on screen and its × dismisses it', async () => {
+    const { page, errors } = await openAnimationPage();
+    const sw = await getServiceWorker();
+    const notice = page.locator('#no-audio-notice');
+    const close = notice.getByRole('button', { name: 'Dismiss' });
+    await sw.evaluate(() =>
+        chrome.runtime.sendMessage({ target: 'animation', action: 'audio-problem', problem: 'tab-capture-failed' }),
+    );
+    await expect(notice).toBeVisible();
+    // 220 CSS px: a small window, or a 1100 px one at 500 % zoom
+    const width = 220;
+    await page.setViewportSize({ width, height: 700 });
+    const onScreen = (box: { x: number; width: number } | null) => !!box && box.x >= 0 && box.x + box.width <= width;
+    await expect
+        .poll(async () => ({
+            notice: onScreen(await notice.boundingBox()),
+            close: onScreen(await close.boundingBox()),
+        }))
+        .toEqual({ notice: true, close: true });
+    await close.click();
+    await expect(notice).toHaveCount(0);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
@@ -2118,6 +2623,93 @@ test('keys: ←/→ step through the scene dropdown and persist, N picks another
     await bc.page.close();
 });
 
+/** Helpers for the tests on which panel clicks keep ←/→ from switching scene. */
+function panelKeys({ page, frame }: AnimationPage) {
+    const order = Object.values(sceneNames);
+    const next = order[order.indexOf(LIGHT_SCENE) + 1];
+    return {
+        next,
+        // Open a folder without a pointer event on the panel
+        openFolder: (title: string) =>
+            frame.locator('.dg li.title', { hasText: title }).evaluate((el: HTMLElement) => el.click()),
+        control: (label: string) => frame.locator('.dg li.cr', { hasText: label }),
+        clickVisuals: () => page.mouse.click(400, 600),
+        keysIgnored: async () => {
+            await page.keyboard.press('ArrowRight');
+            await page.keyboard.press('ArrowLeft');
+            await page.keyboard.press('ArrowRight');
+            await page.waitForTimeout(500);
+            expect(await selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+        arrowsSwitchScene: async () => {
+            await page.keyboard.press('ArrowRight');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(next);
+            await page.keyboard.press('ArrowLeft');
+            await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+        },
+    };
+}
+
+test('keys: after a click on a panel slider or checkbox, ←/→ leave the scene alone until a click on the visuals', async () => {
+    // Such a click leaves focus on <body>. A user who drags a slider, then presses → to fine-tune it,
+    // must not get the next scene (and lose the tweak).
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { openFolder, control, clickVisuals, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    expect(await frame.locator('body').evaluate(() => document.activeElement?.tagName)).toBe('BODY');
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    // The switch back rebuilt the scene's folders
+    await openFolder('Visual Effects');
+    await control('Enable Rotation').locator('input[type=checkbox]').click();
+    await keysIgnored();
+    await clickVisuals();
+    await arrowsSwitchScene();
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
+test('keys: ←/→ work right after a click on a panel button or the Close Controls bar, and once the clicked slider is gone', async () => {
+    const animation = await openAnimationPage();
+    const { page, frame, errors } = animation;
+    const { next, openFolder, control, keysIgnored, arrowsSwitchScene } = panelKeys(animation);
+    const closeBar = frame.locator('.dg.main > .close-button').first();
+
+    // Close Controls, then Open Controls: the user is done with the panel
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await closeBar.click();
+    await arrowsSwitchScene();
+    await closeBar.click();
+    await arrowsSwitchScene();
+
+    // A button (with no name typed it does nothing, and stays in the panel)
+    await openFolder('Color Settings');
+    await openFolder('Custom Scenes');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await control('Save as New Scene').click();
+    await arrowsSwitchScene();
+
+    // A scene switch without a click (as the scene-cycle timer does) removes the clicked slider
+    await openFolder('Color Settings');
+    await control('Color Intensity').locator('.slider').click();
+    await keysIgnored();
+    await switchScene(page, frame, next);
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => selectedSceneInUi(frame)).toBe(LIGHT_SCENE);
+
+    expectNoUnexpectedErrors(errors);
+    await page.close();
+});
+
 test('malformed settings in localStorage does not crash', async () => {
     await seedLocalStorage({ selectedScene: '{not valid json', customPresets: 'null' });
 
@@ -2437,6 +3029,158 @@ test('closing the settings pop-out shows the preset Butterchurn cycled to while 
     await page.close();
 });
 
+/** Run Butterchurn's preset cycling by hand (in the embedded UI): Seconds per Preset 600, and keep the
+ *  interval callback that arms, for cycleButterchurnOnce. */
+async function cycleButterchurnByHand(sandbox: Frame) {
+    await sandbox.evaluate(() => {
+        const w = window as unknown as { __cycleTick: (() => void) | null };
+        w.__cycleTick = null;
+        const original = window.setInterval;
+        window.setInterval = ((fn: () => void, ms?: number, ...args: unknown[]) => {
+            if (ms === 600_000) w.__cycleTick = fn;
+            return original(fn, ms, ...args);
+        }) as typeof window.setInterval;
+    });
+    await setGuiValue(sandbox, 'Seconds per Preset', 600);
+    expect(await sandbox.evaluate(() => typeof (window as unknown as { __cycleTick: unknown }).__cycleTick)).toBe(
+        'function',
+    );
+}
+
+/** Cycle to another preset now, as Butterchurn's timer does. Returns the preset it cycled to. */
+async function cycleButterchurnOnce(sandbox: Frame): Promise<string> {
+    const cycled = await sandbox.evaluate(() => {
+        let preset = '';
+        const record = (e: Event) => {
+            preset = (e as CustomEvent<string>).detail;
+        };
+        window.addEventListener('butterchurn-preset-cycled', record);
+        (window as unknown as { __cycleTick: () => void }).__cycleTick();
+        window.removeEventListener('butterchurn-preset-cycled', record);
+        return preset;
+    });
+    expect(cycled).toBeTruthy();
+    return cycled;
+}
+
+test('a preset Butterchurn cycles to while the pop-out loads shows there, and a change in the pop-out keeps it', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
+    const before = await guiValue(sandbox, 'Preset');
+    // Pin the order a slow pop-out load gives: background opens the window (URL built at the click) only
+    // after the cycle notice went out, so nothing listened for it. Here the notice is otherwise late: the
+    // cycle's preset load holds the thread the animation window forwards it on. One-shot, 5 s at most.
+    const sw = await getServiceWorker();
+    await sw.evaluate(() => {
+        const windows = chrome.windows as unknown as { create: (o: chrome.windows.CreateData) => unknown };
+        const original = windows.create;
+        const noticeSent = new Promise<void>((resolve) => {
+            const onMessage = (m: { action?: string }) => {
+                if (m?.action !== 'butterchurn-preset-cycled') return;
+                chrome.runtime.onMessage.removeListener(onMessage);
+                resolve();
+            };
+            chrome.runtime.onMessage.addListener(onMessage);
+            setTimeout(resolve, 5000);
+        });
+        windows.create = async (o) => {
+            windows.create = original;
+            await noticeSent;
+            return original.call(chrome.windows, o);
+        };
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    // Cycle right after the click: the pop-out's URL has the old preset
+    const cycled = await cycleButterchurnOnce(sandbox);
+    expect(cycled).not.toBe(before);
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    await expect
+        .soft(datGuiRow(popup, 'Preset').locator('select'), 'pop-out shows the playing preset')
+        .toHaveValue(cycled);
+
+    // A change in the pop-out sends its settings to the scene: the scene stays on that preset
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
+test('a late answer with the playing preset does not undo a preset picked in the pop-out; cycles still show there', async () => {
+    const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
+    const sandbox = getSandboxFrame(page);
+    await cycleButterchurnByHand(sandbox);
+    const before = await guiValue(sandbox, 'Preset');
+    // Hold the sandbox's preset messages in the visualizer page, as a busy visualizer delays them.
+    // Capture phase: runs before the page's own listener, which forwards them to the pop-out.
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__held = [];
+        w.__hold = true;
+        window.addEventListener(
+            'message',
+            (e) => {
+                const action = (e.data as { action?: string } | null)?.action;
+                if (!w.__hold || !['butterchurn-preset-playing', 'butterchurn-preset-cycled'].includes(action ?? ''))
+                    return;
+                e.stopImmediatePropagation();
+                w.__held.push(e.data);
+            },
+            true,
+        );
+    });
+
+    const opened = context.waitForEvent('page', (p) => p.url().includes('/settingsWindow.html'));
+    await clickGuiButton(sandbox, 'Open settings in Window');
+    const popup = await opened;
+    const popupErrors = collectErrors(popup);
+    const presetSelect = datGuiRow(popup, 'Preset').locator('select');
+    await expect(presetSelect).toHaveValue(before as string);
+    // The sandbox has answered the pop-out's question with the preset playing now
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length)).toBe(1);
+
+    // The user picks another preset with the keyboard, then leaves the dropdown
+    await presetSelect.focus();
+    await popup.keyboard.press('ArrowDown');
+    const picked = await presetSelect.inputValue();
+    expect(picked).not.toBe(before);
+    await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
+    await page.waitForTimeout(500);
+
+    // Only now the answer arrives: the pop-out keeps the pick
+    await page.evaluate(() => {
+        const w = window as unknown as { __held: unknown[]; __hold: boolean };
+        w.__hold = false;
+        for (const data of w.__held) window.dispatchEvent(new MessageEvent('message', { data }));
+    });
+    await page.waitForTimeout(1000);
+    await expect(presetSelect, 'pop-out keeps the pick').toHaveValue(picked);
+
+    // A real cycle still shows in the pop-out, and a change there keeps the scene on it
+    const cycled = await cycleButterchurnOnce(sandbox);
+    expect(cycled).not.toBe(picked);
+    await expect(presetSelect, 'pop-out follows a cycle').toHaveValue(cycled);
+    await setGuiValue(popup, 'Blend Seconds', 1);
+    await page.waitForTimeout(500);
+    await popup.close();
+    await expect(datGuiRow(sandbox, 'Preset')).toHaveCount(1);
+    expect(await guiValue(sandbox, 'Preset'), 'embedded preset after closing').toBe(cycled);
+    expect(await guiValue(sandbox, 'Blend Seconds')).toBe('1');
+
+    expectNoUnexpectedErrors(errors);
+    expectNoUnexpectedErrors(popupErrors);
+    await page.close();
+});
+
 test('rapid scene switching does not exhaust WebGL context limit', async () => {
     const { page, frame, errors } = await openAnimationPage();
 
@@ -2686,7 +3430,7 @@ test('cycle scenes waits for a half-typed scene name and a hidden page, not for 
     await page.close();
 });
 
-test('cycle scenes: a second settings UI in the same page does not double the rate', async () => {
+test('cycle scenes: a close-settings-window without a pop-out replaces the embedded UI and does not double the rate', async () => {
     await seedLocalStorage({
         selectedScene: JSON.stringify(sceneNames.SeventiesScene),
         cycleScenes: 'true',
@@ -2694,17 +3438,21 @@ test('cycle scenes: a second settings UI in the same page does not double the ra
     });
     const { page, frame, errors } = await openAnimationPage();
     await countSceneBuilds(page);
-    // close-settings-window without a pop-out builds a second embedded UI next to the first (base bug)
+    // close-settings-window without a pop-out (as after a visualizer reload) rebuilds the embedded UI in place.
+    // The one-countdown-per-page guard in settingsUserInterface.ts (cycleTimerOwner) is now untested
+    // defence-in-depth: no path builds a second settings UI in one page any more, and the class is bundled
+    // into the sandbox chunk, out of a test's reach.
     await postToSandbox(page, { target: 'animation', action: 'close-settings-window' });
-    await expect(frame.locator('.dg.main')).toHaveCount(2);
+    await page.waitForTimeout(500);
+    await expect(frame.locator('.dg.main')).toHaveCount(1);
 
     const windowMs = CYCLE_TEST_MS * 4;
     const before = await scenesBuilt(page);
     await page.waitForTimeout(windowMs);
     const builds = (await scenesBuilt(page)) - before;
     // One countdown: at most one build per interval (+1 in flight); two would build about twice as many
-    expect(builds, 'scene builds with two settings UIs').toBeGreaterThanOrEqual(2);
-    expect(builds, 'scene builds with two settings UIs').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
+    expect(builds, 'scene builds after the rebuild').toBeGreaterThanOrEqual(2);
+    expect(builds, 'scene builds after the rebuild').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 1);
 
     expectNoUnexpectedErrors(errors);
     await page.close();
@@ -3305,20 +4053,37 @@ test.describe('capture source live switching', () => {
     // In this describe because fullscreen goes through the offscreen document, which only the action creates
     test('F and double-click toggle fullscreen through the same path as the panel button', async () => {
         const { seedPage, page, errors } = await openViaAction();
-        const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
-        expect(await isFullscreen()).toBe(false);
+        // document.fullscreenElement flips as soon as fullscreen is granted; the switch ends on the next
+        // frame, where fullscreenchange fires. Mouse input sent in between can be dropped before it reaches
+        // the page (a double-click there did nothing in ~4% of runs). So wait for that fullscreenchange.
+        await page.evaluate(() => {
+            const w = window as unknown as { __fullscreenSettled: boolean };
+            w.__fullscreenSettled = false;
+            document.addEventListener('fullscreenchange', () => {
+                w.__fullscreenSettled = document.fullscreenElement !== null;
+            });
+        });
+        /** true/false once the switch has finished, 'switching' before its fullscreenchange */
+        const fullscreenState = () =>
+            page.evaluate(() => {
+                const now = document.fullscreenElement !== null;
+                return (window as unknown as { __fullscreenSettled: boolean }).__fullscreenSettled === now
+                    ? now
+                    : 'switching';
+            });
+        expect(await fullscreenState()).toBe(false);
 
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.keyboard.press('f');
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         // The first mouse input to this action-opened window can get lost in the test browser: move first
         await page.mouse.move(790, 440);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(true);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(true);
         await page.mouse.dblclick(800, 450);
-        await expect.poll(isFullscreen, { timeout: 10_000 }).toBe(false);
+        await expect.poll(fullscreenState, { timeout: 10_000 }).toBe(false);
 
         expectNoUnexpectedErrors(errors);
         await page.close();
