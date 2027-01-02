@@ -1,9 +1,10 @@
-// Update from a released version to this build, as store users get it: their settings must survive
-// and the updated extension must run without errors. Per release tag: build it from source
+// Update from a released version to this build: the user's settings must survive and the updated
+// extension must run without errors. Per release tag: build it from source
 // (scripts/build-release-tag.sh, cached in node_modules/.cache/release-builds/), load it from a fixed
 // directory in a fresh profile, set state through its own settings panel, close the browser, put this
 // build in the same directory (same extension id, same storage), reopen the profile and check.
-// Run with playwright.real.config.ts (see TESTING.md).
+// Close to a store update, not the same: see TESTING.md. Needs bash, jq and tar (Linux, macOS).
+// Run with playwright.real.config.ts, project real-upgrade.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,8 +26,8 @@ import {
     watchBackgroundErrors,
 } from './realChrome';
 
-/** Versions users update from. The store serves 12.2.3 and 12.2.2; 12.2.4 is the next upload.
- *  Add each release here when it ships. */
+/** Versions users update from: the store serves 12.2.3, some users may still run 12.2.2, and 12.2.4
+ *  is the next upload. Keep the versions users still run; add each release when it ships. */
 const RELEASES = ['v12.2.2', 'v12.2.3', 'v12.2.4'];
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -103,23 +104,76 @@ async function storedSettings(page: Page): Promise<Record<string, unknown>> {
     return Object.fromEntries(Object.entries(raw).map(([key, value]) => [key, JSON.parse(value)]));
 }
 
-/** Init script: record, in the sandbox, each scene switch the embedded panel sends (scene + settings). */
+type SandboxHooks = { __sceneSwitches: SceneSwitch[]; __holdSceneBuilds: boolean };
+
+/** Init script: record, in the sandbox, each scene switch the embedded panel sends (scene + settings).
+ *  While __holdSceneBuilds is set, the switch (and the settings push 12.2.x sends with it) stops here,
+ *  before the app's listeners: the panel rebuilds for the scene, the scene is not built. */
 function recordSceneSwitches() {
     if (!location.pathname.endsWith('/sandbox.html')) return;
-    const w = window as unknown as { __sceneSwitches: unknown[] };
+    const w = window as unknown as SandboxHooks;
     w.__sceneSwitches = [];
+    w.__holdSceneBuilds = false;
     window.addEventListener('set-scene', (e) => {
         const { sceneName, sceneSettings } = (e as CustomEvent).detail.event;
         w.__sceneSwitches.push(JSON.parse(JSON.stringify({ sceneName, sceneSettings })));
+        if (w.__holdSceneBuilds) e.stopImmediatePropagation();
+    });
+    window.addEventListener('set-scene-settings', (e) => {
+        if (w.__holdSceneBuilds) e.stopImmediatePropagation();
     });
 }
 
 type SceneSwitch = { sceneName: string; sceneSettings: Record<string, unknown> };
 type SavedPreset = { baseScene: string; settings: Record<string, unknown> };
 async function lastSceneSwitch(page: Page): Promise<SceneSwitch | undefined> {
-    return sandboxFrame(page).evaluate(() =>
-        (window as unknown as { __sceneSwitches: SceneSwitch[] }).__sceneSwitches.at(-1),
-    );
+    return sandboxFrame(page).evaluate(() => (window as unknown as SandboxHooks).__sceneSwitches.at(-1));
+}
+
+/** Scene -> setting name -> type of its default value */
+type SettingsShapes = Record<string, Record<string, string>>;
+
+/** Every built-in scene's default settings (what the panel gets from createDefaultSettings()), as
+ *  setting names and value types. Picks each scene in the panel's scene dropdown (a change event, as
+ *  a pick sends) with scene builds held, so no scene is built, then the entry selected before again,
+ *  which leaves the stored selection as it was. One task in the sandbox: a round trip per scene is
+ *  slow while a scene renders. */
+async function defaultSettingsShapes(page: Page): Promise<SettingsShapes> {
+    return sandboxFrame(page).evaluate(() => {
+        const w = window as unknown as SandboxHooks;
+        const row = Array.from(document.querySelectorAll('.dg li.cr')).find(
+            (r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene',
+        );
+        const select = row?.querySelector('select');
+        if (!select) throw new Error('no Select Scene dropdown');
+        const current = select.value;
+        const pick = (value: string) => {
+            select.value = value;
+            select.dispatchEvent(new Event('change'));
+        };
+        const scenes = Array.from(select.options, (o) => o.value).filter((v) => !v.startsWith('custom:'));
+        const shapes: Record<string, Record<string, string>> = {};
+        w.__holdSceneBuilds = true;
+        try {
+            for (const scene of scenes) {
+                // Picking the selected entry sends no change: move off it first
+                if (scene === select.value) pick(scenes.find((other) => other !== scene) as string);
+                pick(scene);
+                const last = w.__sceneSwitches.at(-1);
+                if (last?.sceneName !== scene) throw new Error(`picking ${scene} sent ${last?.sceneName}`);
+                shapes[scene] = Object.fromEntries(
+                    Object.entries(last.sceneSettings).map(([key, value]) => [
+                        key,
+                        Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value,
+                    ]),
+                );
+            }
+            pick(current);
+        } finally {
+            w.__holdSceneBuilds = false;
+        }
+        return shapes;
+    });
 }
 
 /** The source of the script the extension's service worker runs, read with the debugger (a browser
@@ -212,6 +266,7 @@ for (const tag of RELEASES) {
             const oldId = b.extensionId;
             const oldSw = await b.sw();
             expect(await oldSw.evaluate(() => chrome.runtime.getManifest().version)).toBe(tag.slice(1));
+            await b.ctx.addInitScript(recordSceneSwitches);
             let tone = await openTonePage(b, tones, 440, b.ctx.pages()[0]);
             let visualizer = await waitForVisualizer(b, () => clickIcon(b as ExtensionBrowser, tone.page));
             let panel = visualizer.frameLocator('#theFrame');
@@ -238,6 +293,8 @@ for (const tag of RELEASES) {
 
             // Back to the custom Butterchurn: the scene the user had open when the update came
             await selectScene(panel, `custom:${MY_BUTTERCHURN}`);
+            // Every scene's default settings in this version, for the comparison after the update
+            const oldShapes = await defaultSettingsShapes(visualizer);
 
             // What the old version saved: the changes above, as it wrote them
             const saved = await storedSettings(visualizer);
@@ -262,8 +319,9 @@ for (const tag of RELEASES) {
             b = await launch();
             expect(b.extensionId, 'same extension id').toBe(oldId);
             // Started on replaced files, Chrome keeps the service worker it registered for the old
-            // version. A store update unloads the old version and loads the new one, which registers the
-            // new worker: Extensions.loadUnpacked on the same directory does the same (same id and storage).
+            // version. Extensions.loadUnpacked on the same directory unloads the old version and loads the
+            // new one, which registers the new worker (same id and storage). Unlike a store update,
+            // onInstalled then reports the new version as previousVersion (see TESTING.md).
             const newWorker = b.ctx.waitForEvent('serviceworker', { timeout: 15_000 });
             const cdp = await b.ctx.browser()?.newBrowserCDPSession();
             if (!cdp) throw new Error('no Browser for this context');
@@ -310,10 +368,14 @@ for (const tag of RELEASES) {
             await expect
                 .poll(() => lastSceneSwitch(visualizer), { message: 'the scene built with the saved settings' })
                 .toMatchObject({ sceneName: sceneNames.Butterchurn, sceneSettings: savedScene(MY_BUTTERCHURN) });
-            // New since 12.2.4: Butterchurn favourites, none stored for an updated user
-            await expect(guiRow(panel, /^Favourites$/).locator('input')).toHaveValue('0');
             await expect(guiRow(panel, LABEL.showFps).locator('input[type=checkbox]')).toBeChecked();
             await expect(panel.locator('#fps-overlay')).toBeVisible();
+            // Settings new since 12.2.4 start at their defaults for an updated user
+            await expect(guiRow(panel, /^Cycle scenes$/).locator('input[type=checkbox]')).not.toBeChecked();
+            await expect(guiRow(panel, /^Seconds per scene$/).locator('input')).toHaveValue('60');
+            await expect(guiRow(panel, /^Auto-hide controls$/).locator('input[type=checkbox]')).not.toBeChecked();
+            await expect(guiRow(panel, /^Only Favourites$/).locator('input[type=checkbox]')).not.toBeChecked();
+            await expect(guiRow(panel, /^Favourites$/).locator('input')).toHaveValue('0');
 
             // Nothing the old version saved was dropped or changed by opening the new one
             expect(await storedSettings(visualizer), 'saved settings after the update').toMatchObject(saved);
@@ -347,6 +409,18 @@ for (const tag of RELEASES) {
             await expect(guiRow(popup, LABEL.topColor).locator('input')).toHaveValue(BARS_CHANGES.topColor);
             await popup.close();
             await expect(panel.locator('.dg.main')).toHaveCount(1);
+
+            // Default settings: same names and value types for every scene the old version had. A
+            // rename, type change or new setting would break users' custom scenes of that scene (a
+            // setting missing from a stored custom scene throws in dat.gui), for the scenes above too
+            const newShapes = await defaultSettingsShapes(visualizer);
+            expect(Object.keys(newShapes), 'scenes still there').toEqual(
+                expect.arrayContaining(Object.keys(oldShapes)),
+            );
+            expect(
+                Object.fromEntries(Object.keys(oldShapes).map((scene) => [scene, newShapes[scene]])),
+                `default settings (names and types) vs ${tag}`,
+            ).toEqual(oldShapes);
 
             await visualizer.close();
             await background.flush();
