@@ -68,6 +68,45 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 - **Looks**: the suite checks that scenes draw and react, not that they look right.
 - **Partial scene settings**: an app hazard, not covered. `SceneManager.setScene` skips `updateSettings()` for `{}` (WebGL scenes then draw black); `SceneManager.updateSettings` passes `{}` or a partial object on as the scene's whole settings, leaving fields undefined; a stored preset missing a field throws in dat.gui. Tests send full settings, as the settings UI does.
 
+## Manual checks and their automation
+
+Each release is also tested by hand in Chrome. This maps those checks to tests; the names below are fragments for `-g`.
+**Yes**: a test asserts the outcome (a faked trigger is named under Gap). **Partly**: some of the check is not asserted.
+
+Planned work that closes gaps (draft PRs):
+- **Real capture**: real tab capture via CDP `Extensions.triggerAction` on a page playing a tone; asserts audio arrives and `getCapturedTabs` goes active, then stopped.
+- **Windows/macOS job**: nightly, not required; no GPU (WARP on Windows); audio frames/s per scene against a baseline build.
+- **Real worker idle**: a local script that starts Chrome without DevTools on the worker, so it really idles after 30 s.
+- **Mic, upgrade, minimize**: mic from a WAV file; upgrade from the store version on the same profile; real minimize under a window manager (Linux).
+
+| Check | Covered by | Gap |
+|---|---|---|
+| Icon on a music tab: visuals react; closing the window stops capture | Partly: `closing the window after a service-worker restart stops capture` (mic only) | Tab capture never starts in tests → Real capture |
+| Butterchurn Cycle Presets off, then on: cycling resumes | Yes: `preset cycling resumes` | Toggled by a settings message, not the checkbox |
+| Reset Settings and pop-out open/close, 10×: smooth, memory flat | Partly: `do not leak dat.gui listen loops` | Memory and smoothness: by hand |
+| GPU crash during a WebGL scene: it comes back once | Yes: `recovers from a lost` (2), `repeated WebGL context loss` | One context lost via `WEBGL_lose_context`; a real GPU-process crash: by hand |
+| No WebGL: a notice; 2D scenes still draw | Yes: `without WebGL` | WebGL removed by a stub; the real setting: by hand |
+| Upgrade keeps the selected custom scene, no errors | Partly: `scene selection persists`, `custom preset round-trip`, `stale custom preset`, `malformed settings` | Only storage this build wrote → Mic, upgrade, minimize |
+| Icon on a second music tab moves capture; still one window | Partly: `moves capture there`, `double action click` | Stub stream: old capture ending, no gap or double audio → Real capture |
+| Captured tab closed: notice; icon on another tab moves capture, notice goes | Partly: `captured track ended`, `click-to-move capture re-enables` | Tab close faked; notice going not asserted → Real capture |
+| After the worker idled, icon on a music tab still captures it | Partly, needs PR #69: `after a service-worker restart, a click on another tab captures it` (2) | Worker stopped by CDP, not idle → Real worker idle |
+| Mic: visuals react; unplugged → notice, back to Tab; picking it again works | Yes: `Tab→Mic switch through`, `mic track ends`, `microphone permission failure` | Fake device, prompt auto-accepted, unplug faked; real unplug: by hand |
+| Silent tab: "No sound yet" after ~5 s, goes on sound | Yes: `no sound yet` (4) | Frames sent by the test; PR #59 adds one through offscreen's analyser |
+| Keys F, ←/→, N, double-click; ignored after a slider click; work on a focused dropdown and after closing a notice | Yes: `keys:` (3), `F and double-click`, `F and N on a focused dropdown`, `clicking the audio notice` | Esc leaving fullscreen (Chrome's own) |
+| Favourites: Only Favourites cycles just them; N picks from them | Partly: `butterchurn favourites` (6) | N with favourites on |
+| Pop-out: open/close keeps the preset; double click opens one; shows the playing preset; reload, then close, leaves one panel | Yes: `opening and closing the settings pop-out`, `opens one pop-out`, `while the pop-out loads`, `visualizer reload while the pop-out is open` | |
+| Auto-hide: panel and cursor go after 3 s, come back on mouse move | Yes: `auto-hide controls` | Tested outside fullscreen; the feature doesn't depend on it |
+| Cycle scenes: switches on a timer; none while minimized | Yes: `cycle scenes: moves to the next`, `a hidden page` | Minimize faked → Mic, upgrade, minimize |
+| No GPU: all 21 scenes react, audio not lagging, FPS no lower than the last release | Partly: `every scene builds one canvas` (SwiftShader) | Audio rate and FPS not compared → Windows/macOS job |
+| Count sliders apply at once | Yes: `embedded panel:` (5), `pop-out: a count slider` | |
+| Narrow window: notice clear of the settings panel; × closes it | Yes: `does not cover the settings panel`, `in a tiny window` | |
+| Hidden window: audio drops to 1 Hz, full rate within ~1 s of restore, CPU drops | Partly, needs PR #58: `audio send rate follows rendering` (3) | Minimize faked → Mic, upgrade, minimize; CPU, and covered windows on Windows: by hand |
+| Worker keeps running through 5 min visible and 5 min minimized | Partly, needs PR #59: `keep-alive instead`, `keep-alive wakes it again` | DevTools keep the test worker alive → Real worker idle |
+| Closing the window stops capture and the keep-alive | Partly, needs PR #59: `closing the window stops capture and the keep-alive` (mic only) | Tab capture → Real capture |
+| CPU on ChromaWave vs the previous build | No | By hand |
+
+Still by hand at release (~15 min): how it looks and sounds; a real GPU (own PC, Mac); a window covered by another on Windows; a real mic unplug; CPU and memory in Chrome's Task Manager; `chrome://gpucrash`; the hardware-acceleration-off setting; the store update in branded Chrome.
+
 ## Retries and failure artifacts
 
 `retries: 1` with `failOnFlakyTests: true`: a test that passes only on retry still fails the run, and the report labels it flaky. A retry runs in a fresh browser, so a bug that only shows after many scene switches can pass there; read flaky reports, do not dismiss them.
