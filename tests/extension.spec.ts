@@ -27,7 +27,9 @@ const PER_SCENE_TIMEOUT = 30_000;
 const BUTTERCHURN_TIMEOUT = 90_000;
 // Cross-OS workflow only (unset on Linux CI): WARP on a GPU-less Windows runner reads WebGL back slower than
 // SwiftShader; DancingHorizon's step took 30-31 s there while the scene rendered at ~25 fps.
-const SCENE_TIMEOUT_SCALE = Number(process.env.E2E_SCENE_TIMEOUT_SCALE) || 1;
+const requestedScale = Number(process.env.E2E_SCENE_TIMEOUT_SCALE);
+// Only ever lengthens the timeouts: unset, junk, or values below 1 keep the Linux CI timeouts.
+const SCENE_TIMEOUT_SCALE = Number.isFinite(requestedScale) && requestedScale >= 1 ? requestedScale : 1;
 
 function sceneTimeout(sceneName: string): number {
     return (sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT) * SCENE_TIMEOUT_SCALE;
