@@ -13,7 +13,7 @@
 //      REPS (3)  DUR ms (5000)  SETTLE ms (6000)  SCENES (comma list, default: every scene in the dropdown)
 //      OUTDIR (crossos-results/throughput)  EXPECT_BACKEND (passed to the judge for the re-measure decision)
 //      KEEP_UNSAFE_SWIFTSHADER=1 keeps Playwright's --enable-unsafe-swiftshader (default: dropped, as users run)
-//      USER_FLAGS=1 also drops Playwright's background-throttling and field-trial switches
+//      DROP_SWITCHES="--a,--b" also drops these of Playwright's default Chromium switches
 //      BUSY="<build>:<ms>[:<scene>,...]" busy-waits <ms> per rendered frame in those scenes of that build (a test
 //      of the guard itself: a slower render loop)
 // Writes <OUTDIR>/sessions.json (and one JSON per session). crossos/throughput-compare.mjs prints the verdict.
@@ -40,11 +40,11 @@ const SETTLE = +(process.env.SETTLE || 6000);
 const ONLY = (process.env.SCENES || '').split(',').filter(Boolean);
 const [busyBuild, busyMs, busyScenes] = (process.env.BUSY || '').split(':');
 const BUSY = busyBuild ? { build: busyBuild, ms: +busyMs, scenes: (busyScenes || '').split(',').filter(Boolean) } : null;
-// Playwright switches a user's Chrome does not have, which keep a hidden or occluded window at full speed.
-const USER_FLAGS = ['--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-field-trial-config'];
+// Do not drop --disable-field-trial-config on Windows: Chromium then applies its testing field trials, the backend
+// turned from d3d11-warp into plain d3d11 and the WebGL scenes built no canvas (trial run 53294653721).
 const ignoreDefaultArgs = [
     ...(process.env.KEEP_UNSAFE_SWIFTSHADER === '1' ? [] : ['--enable-unsafe-swiftshader']),
-    ...(process.env.USER_FLAGS === '1' ? USER_FLAGS : []),
+    ...(process.env.DROP_SWITCHES || '').split(',').filter(Boolean),
 ];
 // Butterchurn picks a random preset per build; measure one fixed preset, cycling off, no blending.
 const BUTTERCHURN_PRESET = process.env.BUTTERCHURN_PRESET || '_Geiss - Artifact 01';
