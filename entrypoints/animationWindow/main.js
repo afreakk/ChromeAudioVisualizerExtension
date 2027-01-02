@@ -72,14 +72,22 @@ chrome.runtime
 // First-run hint: capture works but the tab (or mic input) plays nothing yet (the user hasn't pressed play, or
 // started from a page with no sound). Decided per frame on capture timestamps, not by a timer, so a
 // main thread blocked by a slow scene build can't show it ahead of queued frames with sound. Shown
-// at most once per capture source; after the first sound the check stops, so later quiet parts or pauses
-// can't show it.
+// at most once per capture (each new capture: source switch, capture moved to another tab, restart);
+// after the first sound the check stops, so later quiet parts or pauses can't show it.
 const NO_SOUND_HINT_MS = 5000;
 let soundHeard = false;
 let noSoundHintShown = false;
 let firstSilentFrameTime = null;
-// Frames captured before the last source switch (still in flight from the old source) are ignored
+// Frames captured before the last new capture (still in flight from the old one) are ignored
 let ignoreFramesBefore = 0;
+
+/** Start the "No sound yet" check over for a new capture. */
+function restartNoSoundCheck() {
+    soundHeard = false;
+    noSoundHintShown = false;
+    firstSilentFrameTime = null;
+    ignoreFramesBefore = Date.now();
+}
 
 // The capture source background runs, for the hint's text. The window always opens on Tab; background
 // says which source runs in every restart-capture ack (each dropdown change, success or failure), in
@@ -93,10 +101,7 @@ function setActiveSource(value) {
     const next = value === captureSource.microphone ? captureSource.microphone : captureSource.tab;
     if (next === activeSource) return;
     activeSource = next;
-    soundHeard = false;
-    noSoundHintShown = false;
-    firstSilentFrameTime = null;
-    ignoreFramesBefore = Date.now();
+    restartNoSoundCheck();
     hideAudioNotice(audioProblem.noSoundYet);
 }
 
@@ -154,7 +159,9 @@ chrome.runtime.onMessage.addListener((message) => {
         showAudioNotice(message.problem);
         return;
     }
+    // Offscreen started a capture (first one, capture moved to another tab, restart): it gets its own check
     if (message.target === messageTarget.animation && message.action === messageAction.audioStarted) {
+        restartNoSoundCheck();
         hideAudioNotice();
         return;
     }

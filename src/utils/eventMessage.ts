@@ -30,6 +30,8 @@ export enum messageAction {
     captureEnded = 'capture-ended',
     captureSourceChanged = 'capture-source-changed',
     keepAlive = 'keep-alive',
+    getButterchurnPreset = 'get-butterchurn-preset',
+    butterchurnPresetPlaying = 'butterchurn-preset-playing',
 }
 /** Why the visualizer has no audio; the animation window shows a notice for each (audioNotice.ts). */
 export enum audioProblem {

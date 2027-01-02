@@ -22,6 +22,7 @@ export default defineBackground(() => {
     let streaming = false;
     let animationWindowId: number | null = null;
     let settingsWindowId: number | null = null;
+    let settingsWindowOpening = false;
     let tabId: number | null = null;
     let activeCaptureSource: captureSource = captureSource.tab;
     let priorCaptureSource: captureSource = captureSource.tab;
@@ -428,7 +429,39 @@ export default defineBackground(() => {
         }
 
         if (message.action === messageAction.openSettingsWindow) {
+            // One pop-out: a double click sends a second request while the first is handled, and a click
+            // can land before the embedded panel is removed.
+            if (settingsWindowOpening) return;
+            settingsWindowOpening = true;
             (async () => {
+                const openId = settingsWindowId;
+                if (openId !== null) {
+                    try {
+                        const open = await chrome.windows.get(openId);
+                        // Restore a minimized pop-out; a maximized one stays maximized
+                        await chrome.windows.update(
+                            openId,
+                            open.state === 'minimized' ? { state: 'normal', focused: true } : { focused: true },
+                        );
+                        // The embedded panel goes while the pop-out is open (a visualizer reload brings it back)
+                        chrome.runtime
+                            .sendMessage(
+                                new SettingsWindowEvent(
+                                    messageTarget.animation,
+                                    messageAction.openSettingsWindow,
+                                ).toMessage(),
+                            )
+                            .catch(() => {});
+                        return;
+                    } catch (error) {
+                        // Gone without background noticing: open a new one rather than leave the button dead
+                        // biome-ignore lint/suspicious/noConsole: focus failures should be visible in extension logs
+                        console.warn('Could not focus the settings window; opening a new one:', error);
+                        if (settingsWindowId === openId) settingsWindowId = null;
+                        // If it still exists, close it: untracked, it would outlive the visualizer
+                        await chrome.windows.remove(openId).catch(() => {});
+                    }
+                }
                 const urlSource = restartInFlight ? priorCaptureSource : activeCaptureSource;
                 const params = new URLSearchParams({ source: urlSource });
                 // The running scene and its settings, for the pop-out to show instead of rebuilding the scene
@@ -458,7 +491,9 @@ export default defineBackground(() => {
                     messageAction.openSettingsWindow,
                 );
                 chrome.runtime.sendMessage(closeSettingsInAnimation.toMessage());
-            })();
+            })().finally(() => {
+                settingsWindowOpening = false;
+            });
             return;
         }
     });
