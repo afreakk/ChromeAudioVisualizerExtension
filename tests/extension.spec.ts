@@ -5988,8 +5988,15 @@ test.describe('audio send rate follows rendering', () => {
         await page.setViewportSize({ width: 1600, height: 900 });
         const frame = page.frameLocator('#theFrame');
         await frame.locator('canvas').first().waitFor({ state: 'attached' });
-        const ack = await page.evaluate(
-            () =>
+        expect((await restartOnMicrophone(page, 'rate-test')).success).toBe(true);
+        return { seedPage, page, frame, errors, sw, sandbox: getSandboxFrame(page) };
+    }
+
+    /** Restart capture on the fake mic, as a Capture source dropdown change does (stop-stream, then a
+     *  new stream), and wait for background's ack. */
+    async function restartOnMicrophone(page: Page, nonce: string) {
+        return page.evaluate(
+            (nonce) =>
                 new Promise<{ success?: boolean }>((resolve) => {
                     chrome.runtime.onMessage.addListener(function listener(m: { action?: string; success?: boolean }) {
                         if (m?.action !== 'restart-capture-ack') return;
@@ -5999,13 +6006,12 @@ test.describe('audio send rate follows rendering', () => {
                     chrome.runtime.sendMessage({
                         target: 'background',
                         action: 'restart-capture',
-                        nonce: 'rate-test',
+                        nonce,
                         source: 'microphone',
                     });
                 }),
+            nonce,
         );
-        expect(ack.success).toBe(true);
-        return { seedPage, page, frame, errors, sw, sandbox: getSandboxFrame(page) };
     }
 
     /** Record the arrival time of every audio message in `target` (a listener on the audio
@@ -6139,6 +6145,44 @@ test.describe('audio send rate follows rendering', () => {
         await sleep(1500);
         const firstHalfSecond = await audioRate(sandbox, restoredAt, restoredAt + 500);
         expect(firstHalfSecond, 'audio/s at the scene in the first 0.5 s after restore').toBeGreaterThanOrEqual(15);
+        const restoredRate = await audioRate(sandbox, restoredAt + 500, restoredAt + 1500);
+        expect(restoredRate, 'audio/s at the scene 0.5-1.5 s after restore').toBeGreaterThanOrEqual(25);
+
+        expectNoUnexpectedErrors(errors);
+        await page.close();
+        await seedPage.close();
+    });
+
+    test('a capture restart while the window is minimized keeps audio at 1 Hz; restore brings full rate at once', async () => {
+        // Offscreen goes back to its default rate on every stop-stream, so the next window starts at full
+        // rate. A source switch while the window is minimized (e.g. from the pop-out) restarts capture the
+        // same way: the sandbox, still not rendering, must bring it back to 1 Hz.
+        const { seedPage, page, errors, sandbox } = await openCapturingWindow();
+        await pauseRendering(sandbox);
+        await recordAudioArrivals(sandbox, 'postMessage');
+        // Wait until the 1 Hz rate is on: two messages ~1 s apart
+        await expect
+            .poll(
+                () =>
+                    sandbox.evaluate(() => {
+                        const t = (window as unknown as { __audioAt: number[] }).__audioAt;
+                        return t.length >= 2 ? t[t.length - 1] - t[t.length - 2] : 0;
+                    }),
+                { timeout: 10_000 },
+            )
+            .toBeGreaterThan(500);
+
+        expect((await restartOnMicrophone(page, 'hidden-restart')).success).toBe(true);
+        await sleep(1500);
+        const from = Date.now();
+        await sleep(4000);
+        const hiddenRate = await audioRate(sandbox, from, Date.now());
+        expect(hiddenRate, 'audio/s at the scene while minimized, after the capture restart').toBeLessThanOrEqual(2);
+        expect(hiddenRate).toBeGreaterThanOrEqual(0.5);
+
+        await resumeRendering(sandbox);
+        const restoredAt = Date.now();
+        await sleep(1500);
         const restoredRate = await audioRate(sandbox, restoredAt + 500, restoredAt + 1500);
         expect(restoredRate, 'audio/s at the scene 0.5-1.5 s after restore').toBeGreaterThanOrEqual(25);
 

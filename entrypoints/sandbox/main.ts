@@ -135,6 +135,7 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
         case messageAction.updateAudioData: {
             const audioDataMessage = message as MessageEvent<AudioDataEvent>;
             sceneManager.updateAudioData(audioDataMessage.data.audioData);
+            keepLowAudioRate();
             break;
         }
 
@@ -379,18 +380,33 @@ let lastRenderError = '';
 // second instead of at the frame rate, and for the real rate again on the first rendered frame.
 let lastRenderAt = performance.now();
 let lowRateRequested = false;
+let lowRateRequestedAt = 0;
+let lastAudioAt = 0;
 function postFps(fps: number) {
     window.sandboxEventMessageHolder?.source?.postMessage(
         new SetFpsEvent(messageTarget.offscreen, messageAction.setFps, fps).toMessage(),
         { targetOrigin: window.sandboxEventMessageHolder.origin },
     );
 }
+function requestLowRate() {
+    lowRateRequested = true;
+    lowRateRequestedAt = performance.now();
+    postFps(1);
+}
 setInterval(() => {
     if (!lowRateRequested && performance.now() - lastRenderAt > 1000 && window.sandboxEventMessageHolder?.source) {
-        lowRateRequested = true;
-        postFps(1);
+        requestLowRate();
     }
 }, 500);
+// Offscreen goes back to full rate on every stop-stream, so a capture restart (source switch) while
+// nothing renders brings fast audio again: ask for 1 Hz once more (at most once a second). Only while
+// no frame renders; the first frame asks for the real rate, as above.
+function keepLowAudioRate() {
+    const now = performance.now();
+    const gap = now - lastAudioAt;
+    lastAudioAt = now;
+    if (lowRateRequested && gap < 500 && now - lowRateRequestedAt > 1000) requestLowRate();
+}
 
 function render() {
     // Re-arm first so nothing thrown below can stop the loop
