@@ -7,7 +7,12 @@ import fs from 'node:fs';
 import { judge, LIMITS, median } from './throughput-judge.mjs';
 
 const sessions = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const { problems, warnings, rows, refs, hasExtra } = judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '' });
+const changedScenes = fs
+    .readFileSync(new URL('./scene-changes.txt', import.meta.url), 'utf8')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+const { problems, warnings, rows, refs, hasExtra } = judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '', changedScenes });
 
 const f1 = (x) => (x === null || x === undefined ? '-' : x.toFixed(1));
 const pct = (x) => (x === null || x === undefined ? '-' : `${Math.round(x * 100)}%`);
@@ -29,9 +34,9 @@ const win = any.window;
 const lines = [
     `### Audio throughput guard: ${problems.length ? 'FAIL' : 'pass'}`,
     '',
-    `${describe('candidate')} vs ${refs.map((r) => describe(r.name)).join(' and ')}; ${measured.filter((s) => s.build === 'candidate').length} sessions each${hasExtra ? ' (3, plus 2 because something failed)' : ''} after one discarded warm-up, ${any.durMs / 1000} s per scene.`,
+    `${describe('candidate')} vs ${refs.map((r) => describe(r.name)).join(' and ')}; ${measured.filter((s) => s.build === 'candidate').length} sessions each${hasExtra ? ' (3, plus 2 because a check failed or a candidate session was off)' : ''} after one discarded warm-up, ${any.durMs / 1000} s per scene.`,
     `Chromium ${any.browserVersion ?? '?'}, backend \`${any.backend?.glImplementationParts ?? '?'}\`${win ? `, window ${win.inner.join('x')} at devicePixelRatio ${win.dpr} on a ${win.screen.join('x')} screen` : ''}.`,
-    `Fails when fresh-audio frames/s fall below ${pct(LIMITS.lightFail)} of a reference in light scenes (reference at least ${LIMITS.light} audio frames/s) or ${pct(LIMITS.heavyFail)} in heavy ones (warns below ${pct(LIMITS.heavyWarn)}), when audio frames/s rise above ${pct(LIMITS.high)} of the baseline together with duplicate frames, and when any build renders under ${LIMITS.minRender} fps; a difference counts from max(2, 10% of the reference) frames/s. A drop in audio frames/s alone, or a rise without duplicates, warns. The anchor is judged on drops in fresh-audio frames/s only. When anything fails, every build gets 2 more sessions and the verdict is the median of all 5; a scene that failed in the first 3 must fail the same check over all 5.`,
+    `Fails when fresh-audio frames/s fall below ${pct(LIMITS.lightFail)} of a reference in light scenes (reference at least ${LIMITS.light} audio frames/s) or ${pct(LIMITS.heavyFail)} in heavy ones (warns below ${pct(LIMITS.heavyWarn)}): in the median, or in ${LIMITS.minSessions} candidate sessions while no reference session is; when ${LIMITS.minSessions} candidate sessions have duplicate audio frames and no baseline session has any; when audio frames/s rise above ${pct(LIMITS.high)} of the baseline with more duplicates; and when a build's median render rate is under ${LIMITS.minRender} fps. A difference counts from max(2, 10% of the reference) frames/s. A drop in audio frames/s alone, or a rise without duplicates, warns. The anchor is judged on drops in fresh-audio frames/s only. When a check fails or a single candidate session is off, every build gets 2 more sessions and the verdict uses all 5; a scene that failed in the first 3 must fail the same check over all 5.`,
     '',
 ];
 for (const ref of refs) {

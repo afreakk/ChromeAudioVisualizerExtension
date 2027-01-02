@@ -213,24 +213,35 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # prep <name> <ref>: on failure, says which build failed (and why, for the canary) in the log and summary.
+          prep() {
+            local name=$1 ref=$2 rc=0 what
+            if [ "$name" = canary ]; then
+              ALLOW_SHA=1 bash crossos/prepare-build.sh guard/candidate "$ref" || rc=$?
+            else
+              bash crossos/prepare-build.sh "guard/$name" "$ref" || rc=$?
+            fi
+            [ "$rc" = 0 ] && return 0
+            if [ "$name" = canary ] && [ "$rc" = 3 ]; then
+              what="canary ref unavailable: ${ref:0:7} (release/12.3.0) cannot be fetched (release/12.3.0 deleted?)"
+            else
+              what="$name build failed ($ref, exit $rc)"
+            fi
+            echo "::error::$what"
+            printf '### Audio throughput guard: **FAIL**\n\n%s; nothing was measured. TESTING.md, "Audio throughput guard".\n' "$what" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          prep baseline "$BASELINE_REF"
           builds=baseline=guard/baseline/chrome-mv3
-          bash crossos/prepare-build.sh guard/baseline "$BASELINE_REF"
           if [ "$ANCHOR_REF" != "$BASELINE_REF" ]; then
-            bash crossos/prepare-build.sh guard/anchor "$ANCHOR_REF"
+            prep anchor "$ANCHOR_REF"
             builds=$builds,anchor=guard/anchor/chrome-mv3
           fi
           if [ -n "$CANARY" ]; then
-            rc=0
-            ALLOW_SHA=1 bash crossos/prepare-build.sh guard/candidate "$CANARY_REF" || rc=$?
-            if [ "$rc" != 0 ]; then
-              what="canary ref unavailable: ${CANARY_REF:0:7} (release/12.3.0) $([ "$rc" = 3 ] && echo 'cannot be fetched; was release/12.3.0 deleted?' || echo 'did not build')"
-              echo "::error::$what"
-              printf '### Canary: **FAIL**\n\n%s. The guard was not tested. TESTING.md, "Canary".\n' "$what" >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
+            prep canary "$CANARY_REF"
             builds=$builds,candidate=guard/candidate/chrome-mv3
           elif [ -n "$CANDIDATE_REF" ]; then
-            bash crossos/prepare-build.sh guard/candidate "$CANDIDATE_REF"
+            prep candidate "$CANDIDATE_REF"
             builds=$builds,candidate=guard/candidate/chrome-mv3
           else
             builds=$builds,candidate=.output/chrome-mv3

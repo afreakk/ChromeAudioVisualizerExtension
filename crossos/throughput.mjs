@@ -6,9 +6,9 @@
 // One session = one fresh browser profile, one build: open the visualizer the way the toolbar button does, switch
 // capture to the (fake) microphone, then pick every scene in the settings UI and measure for DUR ms, in the frame the
 // scene renders in: distinct audio frames/s, render fps (distinct requestAnimationFrame timestamps) and rendered frames
-// that had fresh audio. One short warm-up session (discarded), then 3 sessions per build, the build that goes first
-// alternating per round (A B, B A, A B). If anything fails (crossos/throughput-judge.mjs), 2 more sessions per build
-// the same way, and the verdict uses all 5.
+// that had fresh audio. One short warm-up session (discarded), then 3 sessions per build in a rotating order (A B C,
+// B C A, C A B; with 2 builds A B, A B), so no build has two sessions in a row. If a check fails or a single candidate
+// session is off (crossos/throughput-judge.mjs), 2 more sessions per build the same way; the verdict uses all 5.
 //
 // Env: BUILDS="baseline=<chrome-mv3 dir>,candidate=<dir>[,anchor=<dir>]" (names: crossos/throughput-judge.mjs)
 //      REPS (3)  DUR ms (5000)  SETTLE ms (6000)  SCENES (comma list, default: every scene in the dropdown)
@@ -16,8 +16,8 @@
 //      MIN_INNER="1500x800": fail a session whose window is smaller (the screen was not set to 1920x1080)
 //      KEEP_UNSAFE_SWIFTSHADER=1 keeps Playwright's --enable-unsafe-swiftshader (default: dropped, as users run)
 //      DROP_SWITCHES="--a,--b" also drops these of Playwright's default Chromium switches
-//      BUSY="<build>:<ms>[:<scene>,...]" busy-waits <ms> per rendered frame in those scenes of that build (a test
-//      of the guard itself: a slower render loop)
+//      BUSY="<build>:<ms>[:<scene>,...[:<session>,...]]" busy-waits <ms> per rendered frame in those scenes of that
+//      build, in those sessions only (0-based: 0-2 main, 3-4 extra; default all): a test of the guard itself
 // Writes <OUTDIR>/sessions.json (and one JSON per session). crossos/throughput-compare.mjs prints the verdict.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -40,8 +40,9 @@ const DUR = +(process.env.DUR || 5000);
 // by it, so a scene needs a few seconds after the switch before its audio rate is steady.
 const SETTLE = +(process.env.SETTLE || 6000);
 const ONLY = (process.env.SCENES || '').split(',').filter(Boolean);
-const [busyBuild, busyMs, busyScenes] = (process.env.BUSY || '').split(':');
-const BUSY = busyBuild ? { build: busyBuild, ms: +busyMs, scenes: (busyScenes || '').split(',').filter(Boolean) } : null;
+const [busyBuild, busyMs, busyScenes, busyReps] = (process.env.BUSY || '').split(':');
+const list = (x) => (x || '').split(',').filter(Boolean);
+const BUSY = busyBuild ? { build: busyBuild, ms: +busyMs, scenes: list(busyScenes), reps: list(busyReps).map(Number) } : null;
 // Do not drop --disable-field-trial-config on Windows: Chromium then applies its testing field trials, the backend
 // turned from d3d11-warp into plain d3d11 and the WebGL scenes built no canvas (trial run 53294653721).
 const ignoreDefaultArgs = [
@@ -238,7 +239,14 @@ async function session(build, rep, { round = 'main', only = ONLY, settle = SETTL
                     if (!r.butterchurn.found) throw new Error(`preset ${BUTTERCHURN_PRESET} not in the dropdown`);
                     if (r.butterchurn.cycle === true) throw new Error('could not turn preset cycling off');
                 }
-                busy = BUSY && BUSY.build === build.name && (!BUSY.scenes.length || BUSY.scenes.includes(scene)) ? BUSY.ms : 0;
+                busy =
+                    BUSY &&
+                    BUSY.build === build.name &&
+                    round !== 'warmup' &&
+                    (!BUSY.scenes.length || BUSY.scenes.includes(scene)) &&
+                    (!BUSY.reps.length || BUSY.reps.includes(rep))
+                        ? BUSY.ms
+                        : 0;
                 if (busy) {
                     r.busyMs = busy;
                     await setBusy(anim, busy);
@@ -332,11 +340,16 @@ async function run(build, rep, opts) {
 }
 // The first browser start on a fresh runner is slower (cold disk cache, first scan of the files): a short pass
 // through every scene, not judged.
-await run(BUILDS[0], 0, { round: 'warmup', settle: 1500, dur: 1000 });
-const order = (rep) => (rep % 2 === 0 ? BUILDS : [...BUILDS].reverse());
+// Rotate by one per round with 3 builds (A B C | B C A | C A B); with 2, rotating would put B twice in a row (A B | B A).
+const order = (rep) => {
+    const k = BUILDS.length > 2 ? rep % BUILDS.length : 0;
+    return [...BUILDS.slice(k), ...BUILDS.slice(0, k)];
+};
+// The warm-up uses the build that goes last in round 0, so the first measured session follows another build.
+await run(order(0).at(-1), 0, { round: 'warmup', settle: 1500, dur: 1000 });
 for (let rep = 0; rep < REPS; rep++) for (const build of order(rep)) await run(build, rep, { round: 'main' });
 if (judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '' }).remeasure) {
-    console.log('something failed: 2 more sessions per build');
+    console.log('a check failed or a candidate session was off: 2 more sessions per build');
     for (let rep = REPS; rep < REPS + 2; rep++) for (const build of order(rep)) await run(build, rep, { round: 'extra' });
 }
 fs.writeFileSync(path.join(OUTDIR, 'sessions.json'), JSON.stringify(sessions, null, 1));
