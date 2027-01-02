@@ -43,7 +43,7 @@ concurrency:
 jobs:
   smoke:
     name: smoke (${{ matrix.os }})
-    if: github.event.schedule != '41 4 * * 1'
+    if: github.event_name == 'trial-off' # TEMP trial
     strategy:
       fail-fast: false
       matrix:
@@ -147,16 +147,29 @@ jobs:
   # 12.3.0 regression class. On the weekly canary schedule it measures 12.3.0 instead, which must fail.
   # TESTING.md: "Audio throughput guard".
   throughput-guard:
-    name: ${{ github.event.schedule == '41 4 * * 1' && 'throughput guard canary (12.3.0 must fail)' || 'audio throughput guard (windows-latest, WARP)' }}
+    name: trial ${{ matrix.t.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        t:
+          - { name: aa-a, candidate: v12.2.2, busy: '', canary: '', canary_ref: '' }
+          - { name: aa-b, candidate: v12.2.2 }
+          - { name: aa-c, candidate: v12.2.2 }
+          - { name: neg-a, candidate: release/12.3.0 }
+          - { name: neg-canary, canary: '1' }
+          - { name: busy35, candidate: v12.2.2, busy: 'candidate:35:Butterchurn,CosmicAurora,DancingHorizon' }
+          - { name: head }
+          - { name: canary-gone, canary: '1', canary_ref: 'ffffffffffffffffffffffffffffffffffffffff' }
     runs-on: windows-latest
     # ~40 min with 3 builds; up to ~65 when something fails and every build gets 2 more sessions.
     timeout-minutes: 95
     env:
       ANCHOR_REF: v12.2.4
-      CANARY: ${{ github.event.schedule == '41 4 * * 1' && '1' || '' }}
+      CANARY: ${{ matrix.t.canary || '' }}
+      BUSY: ${{ matrix.t.busy || '' }}
       # release/12.3.0, pulled from the store: rendering in the window starved audio on PCs without a GPU. Fetched by SHA
       # (no tag); if release/12.3.0 is deleted the canary reports "canary ref unavailable".
-      CANARY_REF: 1e14aeb7677d53236cc57502fcdc26735a3a76a8
+      CANARY_REF: ${{ matrix.t.canary_ref || '1e14aeb7677d53236cc57502fcdc26735a3a76a8' }}
       GH_REPO: ${{ github.repository }}
     defaults:
       run:
@@ -167,7 +180,7 @@ jobs:
       # this token anyway; pre-releases are not what users run).
       - name: Check the refs
         env:
-          IN_CANDIDATE: ${{ inputs.candidate_ref }}
+          IN_CANDIDATE: ${{ matrix.t.candidate || inputs.candidate_ref }}
           IN_BASELINE: ${{ inputs.baseline_ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -263,7 +276,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: throughput-${{ github.run_attempt }}
+          name: throughput-${{ matrix.t.name }}-${{ github.run_attempt }}
           path: crossos-results/
           if-no-files-found: ignore
           retention-days: 14
