@@ -497,17 +497,24 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
             '--remote-debugging-port=0',
             '--no-default-browser-check',
             '--password-store=basic',
-            // WebGL without a GPU, as Playwright's launch gives the other tests (CI has no GPU)
+            // As Playwright launches Chrome for the other tests: Ubuntu 24.04's AppArmor rules stop
+            // Chrome's sandbox from starting, and without a GPU WebGL needs SwiftShader
+            '--no-sandbox',
             '--enable-unsafe-swiftshader',
             ...extensionArgs(),
             ...extraArgs,
             'about:blank',
         ],
-        { stdio: 'ignore' },
+        { stdio: ['ignore', 'ignore', 'pipe'] },
     );
+    // The end of Chrome's log, to explain a failed start; read continuously so the pipe never fills
+    let log = '';
+    proc.stderr?.on('data', (d) => {
+        log = (log + String(d)).slice(-4000);
+    });
     const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
     let port: string | undefined;
-    for (let i = 0; i < 100 && port === undefined; i++) {
+    for (let i = 0; i < 200 && port === undefined; i++) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         try {
             port = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0];
@@ -522,7 +529,7 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
     };
     if (port === undefined) {
         await close();
-        throw new Error('Chrome did not open its DevTools port');
+        throw new Error(`Chrome did not open its DevTools port. Its log ends:\n${log}`);
     }
     const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
     const ctx = browser.contexts()[0];
