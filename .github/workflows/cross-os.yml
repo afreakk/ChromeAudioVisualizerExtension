@@ -8,13 +8,19 @@ on:
     - cron: '17 3 * * *' # nightly, 03:17 UTC
   push:
     tags: ['v*']
+    branches: ['release/**']
   workflow_dispatch:
-  # Only when this workflow or its harness changes, so a PR that edits them tests itself.
+  # PRs that change the extension or this workflow's harness run the smoke (the full suite is nightly/manual).
   pull_request:
     paths:
       - .github/workflows/cross-os.yml
       - playwright.crossos.config.ts
       - crossos/**
+      - entrypoints/**
+      - src/**
+      - package.json
+      - pnpm-lock.yaml
+      - wxt.config.*
 
 permissions:
   contents: read
@@ -37,6 +43,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # pnpm version comes from package.json's packageManager field.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -75,10 +83,10 @@ jobs:
 
   # The whole Linux E2E suite, unchanged (Playwright's default flags), on Windows and macOS. Informational:
   # OS differences fail here without failing the workflow; the job summary lists counts and first error lines.
-  # Nightly, manual and on PRs; not on release tags (smoke and the throughput guard cover those).
+  # Nightly and manual only (~15-20 min per OS); PRs and release pushes get the smoke.
   full-suite:
     name: full suite (${{ matrix.os }}, informational)
-    if: github.event_name != 'push'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -91,6 +99,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
