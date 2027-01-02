@@ -1,5 +1,6 @@
 // Helpers for the real-Chrome tests (playwright.real.config.ts): a real icon click, real tab audio, and
 // background error checks. No Linux-only paths here, so the same tests can run on Windows and macOS.
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -81,6 +82,27 @@ function startOnScene(scene: string) {
 
 export type ExtensionBrowser = { ctx: BrowserContext; extensionId: string; sw: () => Promise<Worker> };
 
+/** Find the extension's service worker. Chrome can run other extensions' workers too (its component
+ *  extensions, when Chrome is not launched by Playwright), so the worker is picked by manifest name. */
+async function findExtension(ctx: BrowserContext): Promise<Pick<ExtensionBrowser, 'extensionId' | 'sw'>> {
+    const manifest = JSON.parse(fs.readFileSync(path.join(EXTENSION_PATH, 'manifest.json'), 'utf8'));
+    let extensionId: string | undefined;
+    for (let i = 0; i < 100 && extensionId === undefined; i++) {
+        for (const w of ctx.serviceWorkers()) {
+            if (!w.url().startsWith('chrome-extension://')) continue;
+            const name = await w.evaluate(() => chrome.runtime.getManifest().name).catch(() => null);
+            if (name === manifest.name) extensionId = w.url().split('/')[2];
+        }
+        if (extensionId === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (extensionId === undefined) throw new Error(`no service worker for the ${manifest.name} extension`);
+    const prefix = `chrome-extension://${extensionId}/`;
+    const sw = async () =>
+        ctx.serviceWorkers().find((w) => w.url().startsWith(prefix)) ??
+        (await ctx.waitForEvent('serviceworker', { predicate: (w) => w.url().startsWith(prefix) }));
+    return { extensionId, sw };
+}
+
 /** A fresh browser profile with the built extension loaded, headed (extensions need a window). */
 export async function launchWithExtension(extraArgs: string[] = []): Promise<ExtensionBrowser> {
     const ctx = await chromium.launchPersistentContext('', {
@@ -88,11 +110,19 @@ export async function launchWithExtension(extraArgs: string[] = []): Promise<Ext
         // Real window sizes, no viewport emulation
         viewport: null,
         args: [...extensionArgs(), ...extraArgs],
+        // Cross-OS workflow (as in tests/extension.spec.ts): launch without Playwright's
+        // --enable-unsafe-swiftshader, as users' Chrome runs, so a GPU-less Windows runner renders
+        // WebGL with WARP instead of SwiftShader
+        ignoreDefaultArgs:
+            process.env.E2E_DROP_UNSAFE_SWIFTSHADER === '1' ? ['--enable-unsafe-swiftshader'] : undefined,
     });
-    await ctx.addInitScript(startOnScene, START_SCENE);
-    const sw = async () => ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
-    const extensionId = (await sw()).url().split('/')[2];
-    return { ctx, extensionId, sw };
+    try {
+        await ctx.addInitScript(startOnScene, START_SCENE);
+        return { ctx, ...(await findExtension(ctx)) };
+    } catch (error) {
+        await ctx.close().catch(() => {});
+        throw error;
+    }
 }
 
 /** Ids of the tabs in normal browser windows. Tab URLs and titles need the "tabs" permission, which
@@ -237,11 +267,13 @@ export async function expectSceneHearsTone(page: Page, tone: TonePage): Promise<
         .poll(
             async () => {
                 const a = await sceneAudio(page);
-                return Math.abs(a.peakBin - expected) <= 2 && a.peakValue >= 100 && a.loudBins <= 12;
+                const heard = Math.abs(a.peakBin - expected) <= 2 && a.peakValue >= 100 && a.loudBins <= 12;
+                // On failure the report shows the last reading
+                return heard ? 'tone heard' : JSON.stringify(a);
             },
             { message: desc, timeout: 15_000 },
         )
-        .toBe(true);
+        .toBe('tone heard');
     const before = (await sceneAudio(page)).frames;
     await page.waitForTimeout(1000);
     const after = await sceneAudio(page);

@@ -66,9 +66,13 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 
 A second config, `playwright.real.config.ts`, runs tests that start capture the way a user does. CI runs them in the non-required **Real Chrome** workflow; on pull requests each test runs 5 times (flake burn-in).
 
+The tests play sound. This runs them on a private Xvfb display with Chrome cut off from PulseAudio/PipeWire (an empty `XDG_RUNTIME_DIR`), so no window opens on your desktop and nothing plays. Needs `xvfb-run` (Ubuntu: `xvfb`; Nix: `nix shell nixpkgs#xvfb-run`):
+
 ```bash
 pnpm run build
-nix develop --command npx playwright test -c playwright.real.config.ts
+env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develop --command \
+  xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+  npx playwright test -c playwright.real.config.ts
 ```
 
 - **Icon click**: CDP `Extensions.triggerAction` on the page's tab target (needs `--enable-unsafe-extension-debugging`). Chrome grants activeTab and fires `action.onClicked`, as for a real click.
@@ -76,14 +80,14 @@ nix develop --command npx playwright test -c playwright.real.config.ts
 - **Audio**: the test serves pages that play a sine (440 Hz, 1000 Hz). A test passes only if the scene receives that tone: its loudest frequency bin is within 2 bins of the tone's.
 - **Capture state**: `chrome.tabCapture.getCapturedTabs()` from the service worker.
 - Each test launches its own browser. Service-worker and offscreen errors fail the test; none are allowed.
-- The tests play sound. Locally, run them under Xvfb with `XDG_RUNTIME_DIR` pointing at an empty directory, so Chrome cannot reach PulseAudio/PipeWire.
+- **Decoy tab**: the icon and Ctrl+Q tests first open another tab playing 1000 Hz. Offscreen's stream recovery captures the first audible tab it finds, so without the decoy a build that never captured the clicked tab would still pass.
 
 | Test | Fails when |
 |------|-----------|
-| icon click captures the tab | the tone does not reach the scene, the tab is not `active` in `getCapturedTabs`, a notice shows, or closing the visualizer leaves the tab captured |
+| icon click captures the clicked tab | the clicked tab's 440 Hz does not reach the scene (the decoy's 1000 Hz does not count), anything but the clicked tab is captured, a notice shows, or closing the visualizer leaves it captured |
 | icon click on another tab moves the capture | the second tab's tone does not reach the scene, the first tab stays captured, or a second visualizer window opens |
-| closing the captured tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving |
-| Ctrl+Q shortcut | the shortcut does not open the visualizer or capture the tab |
+| closing the captured tab, then an icon click on another tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving; then the click does not capture the other tab, its tone does not reach the scene, the notice stays, or a second window opens |
+| Ctrl+Q shortcut | the shortcut does not open the visualizer, or it captures anything but the tab it was pressed in (decoy as above) |
 
 ## What cannot be tested this way
 
