@@ -33,6 +33,7 @@ web-ext.config.ts
 test-results/
 tests/screenshots/
 playwright-report/
+crossos-results/
 
 # Agent working files (the task runner writes these at the repo root)
 /*tasks.md
