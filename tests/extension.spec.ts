@@ -1724,15 +1724,24 @@ test('butterchurn stereo audio path builds, draws and logs no errors', async () 
     await withTimeout(async () => {
         await switchScene(page, frame, sceneNames.Butterchurn);
         expect(await frame.locator('canvas').count()).toBe(1);
+        // The UI picks a random preset, and some go black for seconds under this audio ("Geiss - Spiral
+        // Artifact": 0 lit samples from ~4 s to its next cycle), so a check could read black. Play one
+        // that stays lit (measured: 43690 or more of 45000 lit for 40 s), with no preset cycle.
+        const preset = 'cope + martin - mother-of-pearl';
+        await postToSandbox(page, {
+            target: 'animation',
+            action: 'set-scene-settings',
+            sceneSettings: { preset, blendLength: 0, cycleSeconds: 20, cyclePresets: false },
+        });
 
         // Production-shaped stereo DTOs (1024 bins, distinct L/R)
-        // Blends in from black over 5 s (blendLength), so a dark preset may need that long
+        // A preset builds up from black over its first frames
         const first = await pumpUntilDrawn(page, frame, 'butterchurn', 5);
         expect(first.type).toBe('webgl2');
         expect(first.contextLost).toBe(false);
         expect(first.glError).toBe(0);
         expect(first.preserveDrawingBuffer).toBe(true);
-        expect(first.nonBlack, `preset "${await butterchurnPreset(frame)}"`).toBeGreaterThan(0);
+        expect(first.nonBlack, `preset "${preset}"`).toBeGreaterThan(0);
 
         // Sustained stereo audio
         await pumpAudioFrames(page, 30, 'butterchurn', 30);
@@ -2842,6 +2851,24 @@ async function clickGuiButton(target: Page | Frame, label: string) {
     await target.locator('.dg li.cr.function').filter({ hasText: label }).dispatchEvent('click');
 }
 
+/** Open the settings pop-out page directly, then wait for the visualizer's answer to the pop-out's
+ *  question for the playing preset. The pop-out shows that answer unless the user has touched the window,
+ *  and these tests never do: an answer that arrives late (busy visualizer, CI) would undo a cycle they
+ *  fake. The answer also comes after the visualizer got the pop-out's own set-scene. */
+async function gotoSettingsWindowAnswered(popup: Page) {
+    await popup.addInitScript(() => {
+        chrome.runtime.onMessage.addListener((m: { action?: string }) => {
+            if (m?.action === 'butterchurn-preset-playing') {
+                (window as unknown as { __presetAnswered: boolean }).__presetAnswered = true;
+            }
+        });
+    });
+    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await expect
+        .poll(() => popup.evaluate(() => (window as unknown as { __presetAnswered?: boolean }).__presetAnswered))
+        .toBe(true);
+}
+
 /** Pretend Butterchurn auto-cycled to `preset`, and wait until the dropdown in `target` shows it. */
 async function expectDropdownFollowsCycle(target: Page | Frame, preset: string) {
     await target.evaluate((p) => {
@@ -2880,7 +2907,7 @@ test('settings rebuilds do not leak dat.gui listen loops; preset dropdowns still
     // The pop-out settings window builds the same panel.
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
-    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    await gotoSettingsWindowAnswered(popup);
     await expect(popup.locator('.dg li.cr').filter({ hasText: /^Preset/ })).toHaveCount(1);
     await trackDetachedSelectWrites(popup);
     for (let i = 0; i < REBUILDS; i++) {
@@ -3117,8 +3144,9 @@ test('a late answer with the playing preset does not undo a preset picked in the
     const sandbox = getSandboxFrame(page);
     await cycleButterchurnByHand(sandbox);
     const before = await guiValue(sandbox, 'Preset');
-    // Hold the sandbox's preset messages in the visualizer page, as a busy visualizer delays them.
-    // Capture phase: runs before the page's own listener, which forwards them to the pop-out.
+    // Keep a copy of the sandbox's preset messages in the visualizer page, to replay as a late answer.
+    // This does not hold them back: in this Chromium, window 'message' listeners fire in the order they
+    // were added, capture ones too, so the page's own listener has already forwarded each to the pop-out.
     await page.evaluate(() => {
         const w = window as unknown as { __held: unknown[]; __hold: boolean };
         w.__held = [];
@@ -3145,15 +3173,20 @@ test('a late answer with the playing preset does not undo a preset picked in the
     // The sandbox has answered the pop-out's question with the preset playing now
     await expect.poll(() => page.evaluate(() => (window as unknown as { __held: unknown[] }).__held.length)).toBe(1);
 
-    // The user picks another preset with the keyboard, then leaves the dropdown
+    // The user picks another preset with the keyboard, then leaves the dropdown. ArrowDown does nothing
+    // on the last of the 100 presets, which the random start preset is in 1 run of 100.
     await presetSelect.focus();
-    await popup.keyboard.press('ArrowDown');
+    const onLast = await presetSelect.evaluate((s) => {
+        const select = s as HTMLSelectElement;
+        return select.selectedIndex === select.options.length - 1;
+    });
+    await popup.keyboard.press(onLast ? 'ArrowUp' : 'ArrowDown');
     const picked = await presetSelect.inputValue();
     expect(picked).not.toBe(before);
     await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
     await page.waitForTimeout(500);
 
-    // Only now the answer arrives: the pop-out keeps the pick
+    // The answer arrives again, now late: the page forwards the replayed copy, and the pop-out keeps the pick
     await page.evaluate(() => {
         const w = window as unknown as { __held: unknown[]; __hold: boolean };
         w.__hold = false;
@@ -3630,12 +3663,15 @@ test('cycle scenes runs in one settings UI only: the pop-out window while open, 
     const withPopup = await buildsDuringWindow();
     expect(withPopup, 'scene builds while the pop-out is open').toBeGreaterThanOrEqual(2);
     expect(withPopup, 'scene builds while the pop-out is open').toBeLessThanOrEqual(windowMs / CYCLE_TEST_MS + 2);
-    const shownInPopup = await popup
-        .locator('.dg li.cr')
-        .filter({ hasText: 'Select Scene' })
-        .locator('select')
-        .inputValue();
-    expect(await storedSetting(page, 'selectedScene')).toBe(JSON.stringify(shownInPopup));
+    // The window ends within ~15 ms of a cycle tick, so read the pop-out's dropdown and the saved scene
+    // in one task: two reads could straddle the tick that saves the next scene
+    const { shownInPopup, stored } = await popup.evaluate(() => ({
+        shownInPopup: Array.from(document.querySelectorAll('.dg li.cr'))
+            .find((r) => r.querySelector('.property-name')?.textContent?.trim() === 'Select Scene')
+            ?.querySelector('select')?.value,
+        stored: localStorage.getItem('audio-visualizer-settings-selectedScene'),
+    }));
+    expect(stored).toBe(JSON.stringify(shownInPopup));
 
     // Closing the pop-out brings the embedded UI back, which takes over cycling alone
     await popup.close();
@@ -4096,6 +4132,10 @@ test.describe('capture source live switching', () => {
         await seed.evaluate((k) => localStorage.setItem(k, JSON.stringify('Butterchurn')), key);
         try {
             const { seedPage, page, frame, errors } = await openViaAction();
+            // Only N may change the preset: Butterchurn's own 20 s preset cycle can land on the preset
+            // this test expects N to leave (1 in 99 per cycle), or stand in for an N that did nothing.
+            // A checkbox click() in the page, not a mouse click, which would keep the keys on the panel.
+            await setGuiValue(getSandboxFrame(page), 'Cycle Presets', false);
             const isFullscreen = () => page.evaluate(() => document.fullscreenElement !== null);
             const focusSelect = (label: string) =>
                 frame.locator('body').evaluate((_body, l) => {
@@ -5733,7 +5773,8 @@ test('butterchurn favourites set in the pop-out settings window drive the runnin
     const { page, errors } = await openAnimationPage(context, extensionId, sceneNames.Butterchurn);
     const popup = await context.newPage();
     const popupErrors = collectErrors(popup);
-    await popup.goto(`chrome-extension://${extensionId}/settingsWindow.html`);
+    // After the pop-out's own set-scene, which rebuilds the scene with cycling on
+    await gotoSettingsWindowAnswered(popup);
     await expect(favouritesCount(popup)).toHaveValue('0');
     await stopPresetCycling(page);
 
