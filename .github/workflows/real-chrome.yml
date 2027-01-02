@@ -49,7 +49,9 @@ jobs:
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"
           npx playwright test -c playwright.real.config.ts --project=real-chrome --forbid-only
           --repeat-each="$REPEAT_EACH"
-      # Once per run, no burn-in: each release tested costs about a minute here, plus its build
+      # Once per run, no burn-in: each release tested costs about a minute here, plus its build. Own
+      # output directory: Playwright empties its output directory at start, which would delete the
+      # step above's failure artifacts
       - name: Upgrade from released versions
         if: ${{ !cancelled() }}
         timeout-minutes: 15
@@ -57,11 +59,14 @@ jobs:
           nix develop --command
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"
           npx playwright test -c playwright.real.config.ts --project=real-upgrade --forbid-only
+          --output=test-results-upgrade
       - name: Upload Playwright artifacts
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: real-chrome-artifacts-${{ github.run_attempt }}
-          path: test-results/
+          path: |
+            test-results/
+            test-results-upgrade/
           if-no-files-found: ignore
           retention-days: 14

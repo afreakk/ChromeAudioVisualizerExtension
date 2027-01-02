@@ -295,6 +295,13 @@ for (const tag of RELEASES) {
             await selectScene(panel, `custom:${MY_BUTTERCHURN}`);
             // Every scene's default settings in this version, for the comparison after the update
             const oldShapes = await defaultSettingsShapes(visualizer);
+            // The walk's ~22 selectedScene writes reach localStorage through postMessages to this page.
+            // It picks only built-in scenes, then this one: wait until this one is stored
+            await expect
+                .poll(async () => (await storedSettings(visualizer))['audio-visualizer-settings-selectedScene'], {
+                    message: 'the scene walk restored the selected scene',
+                })
+                .toBe(`custom:${MY_BUTTERCHURN}`);
 
             // What the old version saved: the changes above, as it wrote them
             const saved = await storedSettings(visualizer);
