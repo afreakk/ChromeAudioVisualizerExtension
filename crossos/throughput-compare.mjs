@@ -8,9 +8,9 @@
 //   Env: BASELINE (baseline), CANDIDATE (candidate), THRESHOLD, MIN_DROP, MIN_BASELINE, EXPECT_BACKEND
 import fs from 'node:fs';
 
-// From run-to-run noise on windows-latest (2027-01-02, 6 jobs x 21 scenes): v12.2.4 against itself gave
-// candidate/baseline 0.97-1.07; this branch against v12.2.4 0.97-1.03 except one DancingHorizon at 0.81.
-// 12.3.0 fell to 0.35-0.55 on Butterchurn, ChromaWave and CosmicAurora. See TESTING.md "Audio throughput guard".
+// From run-to-run noise on windows-latest (2027-01-02, 21 scenes per job): v12.2.4 against itself (4 jobs) gave
+// candidate/baseline 0.97-1.07; this branch against v12.2.4 (4 jobs) 0.97-1.03 except one DancingHorizon at 0.81.
+// 12.3.0 fell to 0.44-0.58 on Butterchurn and CosmicAurora (2 jobs). See TESTING.md "Audio throughput guard".
 const THRESHOLD = +(process.env.THRESHOLD || 0.7);
 const MIN_DROP = +(process.env.MIN_DROP || 4);
 const MIN_BASELINE = +(process.env.MIN_BASELINE || 20);
