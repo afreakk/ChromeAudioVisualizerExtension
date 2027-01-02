@@ -12,9 +12,10 @@
 // candidate sessions are below the line and no reference session is. Duplicate audio frames mean the offscreen
 // document runs two capture loops (the harness now waits for audio and checks for one loop before the first scene).
 
-// Noise on windows-latest (WARP, 1920x1080, 2027-01-02): in 1,581 candidate scene-sessions of A/A and head jobs one
-// session fell below the line (AudioTerrain, light, 0.84), never two in one scene and job; 3 of 1,581 reference
-// sessions fell below their own median's line; none of 6,643 12.2.x scene-sessions had a duplicate audio frame.
+// Noise on windows-latest (WARP, 1920x1080, 2027-01-02): in 1,959 candidate scene-sessions of A/A and head jobs one
+// session fell below the line (AudioTerrain, light, 0.84), never two in one scene and job; 3 of 1,959 reference
+// sessions fell below their own median's line; none of 6,643 12.2.x scene-sessions had a duplicate audio frame, and
+// with one capture loop checked none of 2,856 scene-sessions in any build (12.3.0 included).
 // Per-scene medians: 0.95-1.07. See TESTING.md "Audio throughput guard".
 export const LIMITS = {
     light: 45, // a scene whose reference median is at least this many audio frames/s is light
