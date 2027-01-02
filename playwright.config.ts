@@ -2,6 +2,8 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
+  // Real-Chrome tests have their own config (playwright.real.config.ts) and CI job
+  testIgnore: ['real/**'],
   timeout: 120_000,
   expect: {
     timeout: 10_000,
