@@ -146,7 +146,8 @@ jobs:
   throughput-guard:
     name: ${{ github.event.schedule == '41 4 * * 1' && 'throughput guard canary (12.3.0 must fail)' || 'audio throughput guard (windows-latest, WARP)' }}
     runs-on: windows-latest
-    timeout-minutes: 75
+    # ~30 min; up to ~50 once baseline_ref moves past the anchor (3 builds) and scenes are re-measured.
+    timeout-minutes: 85
     env:
       ANCHOR_REF: v12.2.4
       CANARY: ${{ github.event.schedule == '41 4 * * 1' && '1' || '' }}
@@ -211,11 +212,18 @@ jobs:
           echo "BUILDS=$builds" >> "$GITHUB_ENV"
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --no-shell chromium
+      # The window asks for 1600x900; the runner's default 1024x768 screen shrank it to 1008x681, a lighter load
+      # than on users' screens.
+      - name: Screen 1920x1080, as most users have
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
       - name: Measure (one warm-up, then the builds alternate, 3 sessions each)
-        timeout-minutes: 55
+        timeout-minutes: 65
         env:
           OUTDIR: crossos-results/throughput
           EXPECT_BACKEND: d3d11-warp
+          # Playwright switches that keep hidden or occluded windows at full speed; a user's Chrome has none of them.
+          DROP_SWITCHES: --disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows
         run: node crossos/throughput.mjs
       - name: Compare
         if: ${{ !cancelled() }}
