@@ -82,7 +82,7 @@ env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develo
 - Each test launches its own browser. Service-worker and offscreen errors fail the test; none are allowed.
 - **Decoy tab**: the icon and Ctrl+Q tests first open another tab playing 1000 Hz. Offscreen's stream recovery captures the first audible tab it finds, so without the decoy a build that never captured the clicked tab would still pass.
 - **Microphone**: Chrome's fake capture device plays a WAV the test writes (1000 Hz) as the microphone (`--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav>`). The mic permission is granted, then revoked, with CDP `Browser.setPermission` (held by one CDP session: CDP drops the override when the session detaches). Don't add `--use-fake-ui-for-media-stream`: with it, tab capture silently captures nothing.
-- **Minimize** (Linux only): the test launches Chrome itself and attaches with `connectOverCDP({ noDefaults: true })`, and starts openbox on its display. Under `launchPersistentContext`, Playwright's flags and focus emulation keep a minimized window rendering. Opt-in with `REAL_CHROME_OPENBOX=1`, only on a private Xvfb: on a desktop display openbox would take over window management. Locally: `nix shell --inputs-from . nixpkgs#openbox`.
+- **Minimize** (Linux only): the test launches Chrome itself and attaches with `connectOverCDP({ noDefaults: true })`, and starts openbox on its display. Under `launchPersistentContext`, Playwright's flags and focus emulation keep a minimized window rendering. Opt-in with `REAL_CHROME_OPENBOX=1`, only on a private Xvfb: on a desktop display openbox would take over window management. Without it the test skips locally and fails on CI. Locally: add `REAL_CHROME_OPENBOX=1` to the `env` in the command above, with openbox on PATH (`nix shell --inputs-from . nixpkgs#openbox`).
 
 | Test | Fails when |
 |------|-----------|
@@ -92,7 +92,8 @@ env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develo
 | Ctrl+Q shortcut | the shortcut does not open the visualizer, or it captures anything but the tab it was pressed in (decoy as above) |
 | picking Microphone | the WAV's tone does not reach the scene, or the tab stays captured |
 | revoking the mic permission | no "Microphone / system audio stopped" notice, the dropdown stays on Microphone, or audio keeps arriving. Stands in for an unplug; a real unplug was not tried (it can end the track another way, or not at all when the OS switches inputs) |
-| minimized visualizer | it keeps rendering (rAF or 2D draw calls) or stays visible while minimized, the capture stops, or an icon click does not bring it back rendering. On openbox focusing a window also restores it, so this does not check background's own restore step |
+| minimized visualizer | it keeps rendering (rAF or 2D draw calls) or stays visible while minimized, the capture stops, or an icon click does not bring it back rendering. A spy on `chrome.windows.update` in the service worker checks that background restores it (`state: 'normal'`): openbox alone would restore it on focus |
+| cycle scenes while minimized | cycle scenes (every 2 s) does not switch while the visualizer shows, switches while it is minimized, or does not switch again after an icon click restores it |
 
 ## What cannot be tested this way
 

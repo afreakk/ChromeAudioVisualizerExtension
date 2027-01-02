@@ -1,12 +1,21 @@
 // Helpers for the real-Chrome tests (playwright.real.config.ts): a real icon click, real tab audio, and
-// background error checks. No Linux-only paths here, so the same tests can run on Windows and macOS.
+// background error checks. No OS-specific paths; only startOpenbox (and the minimize test that uses it)
+// is Linux/X11-only. The rest is meant to run on Windows and macOS too.
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type BrowserContext, chromium, expect, type Frame, type Page, type Worker } from '@playwright/test';
+import {
+    type Browser,
+    type BrowserContext,
+    chromium,
+    expect,
+    type Frame,
+    type Page,
+    type Worker,
+} from '@playwright/test';
 import { sceneNames } from '@/src/scene/sceneNames';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -507,10 +516,15 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
             '--remote-debugging-port=0',
             '--no-default-browser-check',
             '--password-store=basic',
-            // As Playwright launches Chrome for the other tests: Ubuntu 24.04's AppArmor rules stop
-            // Chrome's sandbox from starting, and without a GPU WebGL needs SwiftShader
+            // As Playwright launches Chrome for the other tests: no background traffic, component
+            // updates or crash uploads from a test browser
+            '--disable-background-networking',
+            '--disable-component-update',
+            '--disable-breakpad',
+            // Also as Playwright does: Ubuntu 24.04's AppArmor rules stop Chrome's sandbox from starting
             '--no-sandbox',
-            '--enable-unsafe-swiftshader',
+            // Without a GPU, WebGL needs SwiftShader (dropped like launchWithExtension does for Windows)
+            ...(process.env.E2E_DROP_UNSAFE_SWIFTSHADER === '1' ? [] : ['--enable-unsafe-swiftshader']),
             ...extensionArgs(),
             ...extraArgs,
             'about:blank',
@@ -522,9 +536,12 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
     proc.stderr?.on('data', (d) => {
         log = (log + String(d)).slice(-4000);
     });
-    const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
+    const stop = async () => {
+        await stopProcess(proc);
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5 });
+    };
     let port: string | undefined;
-    for (let i = 0; i < 200 && port === undefined; i++) {
+    for (let i = 0; i < 200 && port === undefined && proc.exitCode === null; i++) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         try {
             port = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0];
@@ -532,26 +549,39 @@ export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChro
             // Not written yet
         }
     }
-    const close = async () => {
-        proc.kill();
-        await exited;
-        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5 });
-    };
     if (port === undefined) {
-        await close();
+        await stop();
         throw new Error(`Chrome did not open its DevTools port. Its log ends:\n${log}`);
     }
-    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
-    const ctx = browser.contexts()[0];
-    await ctx.addInitScript(startOnScene, START_SCENE);
-    return {
-        ctx,
-        ...(await findExtension(ctx)),
-        close: async () => {
-            await browser.close().catch(() => {});
-            await close();
-        },
-    };
+    let browser: Browser | undefined;
+    try {
+        browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
+        const ctx = browser.contexts()[0];
+        await ctx.addInitScript(startOnScene, START_SCENE);
+        const connected = browser;
+        return {
+            ctx,
+            ...(await findExtension(ctx)),
+            close: async () => {
+                await connected.close().catch(() => {});
+                await stop();
+            },
+        };
+    } catch (error) {
+        await browser?.close().catch(() => {});
+        await stop();
+        throw error;
+    }
+}
+
+/** Stop a child process: SIGTERM, and SIGKILL if it still runs 5 s later. */
+export async function stopProcess(proc: ChildProcess): Promise<void> {
+    if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+    const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
+    proc.kill('SIGTERM');
+    const timer = setTimeout(() => proc.kill('SIGKILL'), 5000);
+    await exited;
+    clearTimeout(timer);
 }
 
 /** Start openbox on $DISPLAY, a window manager to minimize windows through (Xvfb has none). Opt-in
@@ -594,4 +624,64 @@ export async function visualizerWindowState(b: ExtensionBrowser): Promise<{ id: 
         if (id === undefined) throw new Error('no visualizer window');
         return { id, state: (await chrome.windows.get(id)).state ?? 'unknown' };
     }, url);
+}
+
+/** Record the chrome.windows.update calls the service worker makes from now on (see windowUpdates). */
+export async function spyOnWindowUpdates(b: ExtensionBrowser): Promise<void> {
+    const sw = await b.sw();
+    await sw.evaluate(() => {
+        type Update = (id: number, info: object) => Promise<unknown>;
+        const g = globalThis as unknown as { __windowUpdates: { id: number; info: object }[]; __realUpdate?: Update };
+        const windows = chrome.windows as unknown as { update: Update };
+        g.__windowUpdates = [];
+        g.__realUpdate ??= windows.update.bind(chrome.windows);
+        const real = g.__realUpdate;
+        windows.update = (id, info) => {
+            g.__windowUpdates.push({ id, info });
+            return real(id, info);
+        };
+    });
+}
+
+export async function windowUpdates(b: ExtensionBrowser): Promise<{ id: number; info: object }[]> {
+    const sw = await b.sw();
+    return sw.evaluate(
+        () => (globalThis as unknown as { __windowUpdates: { id: number; info: object }[] }).__windowUpdates,
+    );
+}
+
+/** Write extension settings (localStorage, shared by the extension's pages) before the visualizer opens,
+ *  from the options page. */
+export async function seedSettings(b: ExtensionBrowser, entries: Record<string, string>): Promise<void> {
+    const page = await b.ctx.newPage();
+    try {
+        await page.goto(`chrome-extension://${b.extensionId}/options.html`);
+        await page.evaluate((e) => {
+            for (const [key, value] of Object.entries(e))
+                localStorage.setItem(`audio-visualizer-settings-${key}`, value);
+        }, entries);
+    } finally {
+        await page.close();
+    }
+}
+
+/** Count scene switches in the visualizer from now on: set-scene events from the embedded settings panel
+ *  (what scene cycling sends), and set-scene messages (from the pop-out). */
+export async function recordSceneSwitches(page: Page): Promise<void> {
+    await sandboxFrame(page).evaluate(() => {
+        const w = window as unknown as { __sceneSwitches: number };
+        w.__sceneSwitches = 0;
+        window.addEventListener('set-scene', () => w.__sceneSwitches++, true);
+        window.addEventListener(
+            'message',
+            (e: MessageEvent) => {
+                if (e.data?.action === 'set-scene') w.__sceneSwitches++;
+            },
+            true,
+        );
+    });
+}
+
+export async function sceneSwitches(page: Page): Promise<number> {
+    return sandboxFrame(page).evaluate(() => (window as unknown as { __sceneSwitches: number }).__sceneSwitches);
 }

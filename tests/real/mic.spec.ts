@@ -32,8 +32,11 @@ const MIC_HZ = 1000;
 
 let tones: ToneServer;
 let micWav: string;
+/** The running test's browser. */
 let b: ExtensionBrowser;
-let background: BackgroundErrors;
+/** Set once this test's browser launched, for afterEach to close (unset if beforeEach failed). */
+let launched: ExtensionBrowser | undefined;
+let background: BackgroundErrors | undefined;
 let pageErrors: string[];
 /** Holds the microphone permission override: CDP drops it when the session that set it detaches. */
 let permissions: CDPSession;
@@ -49,25 +52,32 @@ test.afterAll(async () => {
 });
 
 test.beforeEach(async () => {
+    launched = undefined;
+    background = undefined;
+    pageErrors = [];
     // Not --use-fake-ui-for-media-stream: with it, tab capture silently captures nothing.
-    b = await launchWithExtension([
+    b = launched = await launchWithExtension([
         '--use-fake-device-for-media-stream',
         `--use-file-for-fake-audio-capture=${micWav}`,
     ]);
     background = await watchBackgroundErrors(b);
-    pageErrors = [];
     const browser = b.ctx.browser();
     if (!browser) throw new Error('no Browser for this context');
     permissions = await browser.newBrowserCDPSession();
 });
 
 test.afterEach(async () => {
+    if (!launched) return;
+    const browser = launched;
+    launched = undefined;
     try {
-        await background.flush();
-        expect(background.errors, 'service worker / offscreen document errors').toEqual([]);
+        if (background) {
+            await background.flush();
+            expect(background.errors, 'service worker / offscreen document errors').toEqual([]);
+        }
         expect(pageErrors, 'visualizer page errors').toEqual([]);
     } finally {
-        await b.ctx.close();
+        await browser.ctx.close();
     }
 });
 
