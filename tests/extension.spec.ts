@@ -25,9 +25,12 @@ const PER_SCENE_TIMEOUT = 30_000;
 // slow runner, and up to 5 reads while a dark preset blends in. Its step took up to 35 s in 10 CI
 // runs, so it gets 90 s before it counts as hung.
 const BUTTERCHURN_TIMEOUT = 90_000;
+// Cross-OS workflow only (unset on Linux CI): WARP on a GPU-less Windows runner reads WebGL back slower than
+// SwiftShader; DancingHorizon's step took 30-31 s there while the scene rendered at ~25 fps.
+const SCENE_TIMEOUT_SCALE = Number(process.env.E2E_SCENE_TIMEOUT_SCALE) || 1;
 
 function sceneTimeout(sceneName: string): number {
-    return sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT;
+    return (sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT) * SCENE_TIMEOUT_SCALE;
 }
 
 /** Run an async function with a timeout. Rejects with 'timed out' if exceeded; the abandoned call's

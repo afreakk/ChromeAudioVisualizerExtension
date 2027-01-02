@@ -53,12 +53,14 @@ jobs:
         run: node crossos/gpu-dump.mjs crossos-results/gpu | tee -a "$GITHUB_STEP_SUMMARY"
       # Step timeout below the job timeout so a hang fails the step and the upload still runs.
       # Without Playwright's --enable-unsafe-swiftshader, as users run: Windows then renders WebGL with WARP
-      # (with the flag it uses SwiftShader); macOS uses its Metal device either way.
+      # (with the flag it uses SwiftShader); macOS uses its Metal device either way. WARP reads WebGL back
+      # slower, so the sweep's per-scene hang timeouts are doubled.
       - name: Smoke (extension loads, window opens, every scene with synthetic audio)
         if: ${{ !cancelled() }}
         timeout-minutes: 25
         env:
           E2E_DROP_UNSAFE_SWIFTSHADER: '1'
+          E2E_SCENE_TIMEOUT_SCALE: '2'
         run: pnpm exec playwright test --config playwright.crossos.config.ts --forbid-only
       - name: Summary
         if: always()
@@ -71,10 +73,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The whole Linux E2E suite, unchanged (Playwright's default flags), on Windows and macOS. Informational: known OS differences
-  # fail here without failing the workflow; read the job summary for counts and first error lines.
+  # The whole Linux E2E suite, unchanged (Playwright's default flags), on Windows and macOS. Informational:
+  # OS differences fail here without failing the workflow; the job summary lists counts and first error lines.
+  # Nightly, manual and on PRs; not on release tags (smoke and the throughput guard cover those).
   full-suite:
     name: full suite (${{ matrix.os }}, informational)
+    if: github.event_name != 'push'
     continue-on-error: true
     strategy:
       fail-fast: false

@@ -74,6 +74,15 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 
 Retries run on CI only, and only the retry is traced (`trace: 'on-first-retry'`): tracing doubled the sweep on CI. On failure, `test-results/` holds screenshots, the collected page errors, screenshots of the scenes that failed the sweep, and the retry's trace (`npx playwright show-trace <trace.zip>`). A failure that passes on retry has no trace. CI uploads it as an artifact. Locally there are no retries, so no trace; add `--trace on` to get one.
 
+## Cross-OS workflow (Windows, macOS)
+
+`.github/workflows/cross-os.yml`, not a required check. Runs nightly, on `v*` tags, by hand (Actions → Cross-OS → Run workflow), and on PRs that change it, `playwright.crossos.config.ts` or `crossos/`.
+
+- **Browser**: Playwright's bundled Chromium (`pnpm exec playwright install chromium`, the build the pinned `@playwright/test` expects), because branded Chrome 137+ ignores `--load-extension`. No Nix on these runners.
+- **GPU**: the runners have none. Launched as users run (without `--enable-unsafe-swiftshader`), Windows renders WebGL with WARP (software Direct3D 11, `angle=d3d11-warp`) and macOS with the VM's Metal device (`Apple Paravirtual device`). With Playwright's default flags Windows uses SwiftShader instead. The job summary shows the backend for both launch modes; the artifact has the full chrome://gpu page with the browser's command line (`gpu/gpu-*.txt`) and a screenshot.
+- **smoke**: `playwright.crossos.config.ts` runs three tests of `tests/extension.spec.ts` (extension loads, window opens, the sweep through every scene with synthetic audio) with `E2E_DROP_UNSAFE_SWIFTSHADER=1`, so Windows renders with WARP, and `E2E_SCENE_TIMEOUT_SCALE=2`, because WARP reads WebGL back slower (DancingHorizon's step took 30-31 s of its 30 s). Red means a real failure on that OS; the artifact has the failing scenes' screenshots.
+- **full suite** (informational; nightly, manual and on PRs, not on tags): the unchanged Linux suite with Playwright's default flags. It can fail without failing the workflow; its job summary lists the counts and the first error line of each failed test. First runs (2027-01-02): Windows 104/104 passed; macOS 102 passed, 1 failed, 1 flaky, both test-side: ArrowDown on a focused `<select>` opens the menu on macOS instead of changing the value (the pop-out preset test), and the service-worker-restart capture test counted 9 audio frames in a second where it wants more than 10.
+
 ## Adding a scene
 
 Register it (see CLAUDE.md). The sweep reads `sceneNames`, so a new scene is tested automatically: it must build one canvas, draw something within a second of audio, keep changing while audio plays, react to audio, and log no errors.
