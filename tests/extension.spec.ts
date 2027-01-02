@@ -1724,15 +1724,24 @@ test('butterchurn stereo audio path builds, draws and logs no errors', async () 
     await withTimeout(async () => {
         await switchScene(page, frame, sceneNames.Butterchurn);
         expect(await frame.locator('canvas').count()).toBe(1);
+        // The UI picks a random preset, and some go black for seconds under this audio ("Geiss - Spiral
+        // Artifact": 0 lit samples from ~4 s to its next cycle), so a check could read black. Play one
+        // that stays lit (measured: 43690 or more of 45000 lit for 40 s), with no preset cycle.
+        const preset = 'cope + martin - mother-of-pearl';
+        await postToSandbox(page, {
+            target: 'animation',
+            action: 'set-scene-settings',
+            sceneSettings: { preset, blendLength: 0, cycleSeconds: 20, cyclePresets: false },
+        });
 
         // Production-shaped stereo DTOs (1024 bins, distinct L/R)
-        // Blends in from black over 5 s (blendLength), so a dark preset may need that long
+        // A preset builds up from black over its first frames
         const first = await pumpUntilDrawn(page, frame, 'butterchurn', 5);
         expect(first.type).toBe('webgl2');
         expect(first.contextLost).toBe(false);
         expect(first.glError).toBe(0);
         expect(first.preserveDrawingBuffer).toBe(true);
-        expect(first.nonBlack, `preset "${await butterchurnPreset(frame)}"`).toBeGreaterThan(0);
+        expect(first.nonBlack, `preset "${preset}"`).toBeGreaterThan(0);
 
         // Sustained stereo audio
         await pumpAudioFrames(page, 30, 'butterchurn', 30);
