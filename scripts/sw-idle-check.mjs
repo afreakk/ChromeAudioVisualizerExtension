@@ -17,7 +17,7 @@
 //   nix develop --command nix shell nixpkgs#xvfb nixpkgs#openbox nixpkgs#xdotool nixpkgs#wmctrl nixpkgs#xprop \
 //       --command nice -n19 node scripts/sw-idle-check.mjs [--ext .output/chrome-mv3] [--visible 300] [--minimized 300]
 //
-// Exit code: 0 PASS, 1 FAIL, 2 the harness itself failed.
+// Exit code: 0 PASS, 1 FAIL, 2 no verdict: bad arguments, no build, a missing tool, or the harness failed.
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -26,24 +26,33 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
-const { values: opt } = parseArgs({
-    options: {
-        ext: { type: 'string', default: '.output/chrome-mv3' },
-        visible: { type: 'string', default: '300' }, // seconds the visualizer window stays visible
-        minimized: { type: 'string', default: '300' }, // then seconds minimized, then it is closed
-        'after-close': { type: 'string', default: '45' }, // seconds watched after the close
-        'stop-deadline': { type: 'string', default: '10' }, // capture must stop this soon after the close
-        trigger: { type: 'string', default: 'xdotool' }, // xdotool | cdp-key
-        silent: { type: 'boolean', default: false }, // tone page plays silence (music paused)
-        'real-audio': { type: 'boolean', default: false }, // let Chrome play to the system's sound device
-        chrome: { type: 'string' },
-        display: { type: 'string' }, // private X display number; default: first free from 99
-        json: { type: 'string' }, // write the full timeline here
-        label: { type: 'string', default: '' },
-        'keep-profile': { type: 'boolean', default: false },
-        help: { type: 'boolean', default: false },
-    },
-});
+function usageError(msg) {
+    console.error(`sw-idle-check: ${msg} (--help for usage)`);
+    process.exit(2); // 1 means FAIL
+}
+let opt;
+try {
+    ({ values: opt } = parseArgs({
+        options: {
+            ext: { type: 'string', default: '.output/chrome-mv3' },
+            visible: { type: 'string', default: '300' }, // seconds the visualizer window stays visible
+            minimized: { type: 'string', default: '300' }, // then seconds minimized, then it is closed
+            'after-close': { type: 'string', default: '45' }, // seconds watched after the close
+            'stop-deadline': { type: 'string', default: '10' }, // capture must stop this soon after the close
+            trigger: { type: 'string', default: 'xdotool' }, // xdotool | cdp-key
+            silent: { type: 'boolean', default: false }, // tone page plays silence (music paused)
+            'real-audio': { type: 'boolean', default: false }, // let Chrome play to the system's sound device
+            chrome: { type: 'string' },
+            display: { type: 'string' }, // private X display number; default: first free from 99
+            json: { type: 'string' }, // write the full timeline here
+            label: { type: 'string', default: '' },
+            'keep-profile': { type: 'boolean', default: false },
+            help: { type: 'boolean', default: false },
+        },
+    }));
+} catch (e) {
+    usageError(e.message);
+}
 if (opt.help) {
     console.log(
         fs
@@ -54,18 +63,19 @@ if (opt.help) {
     );
     process.exit(0);
 }
-const secs = (name) => {
+const secs = (name, min = 0) => {
     const v = Number(opt[name]);
-    if (!Number.isFinite(v) || v < 0) throw new Error(`--${name} must be a number of seconds`);
+    if (!Number.isFinite(v) || v < min) usageError(`--${name} must be a number of seconds, at least ${min}`);
     return v * 1000;
 };
-const VISIBLE_MS = secs('visible');
-const MINIMIZED_MS = secs('minimized');
+// Each phase needs at least one 5 s audio poll
+const VISIBLE_MS = secs('visible', 10);
+const MINIMIZED_MS = secs('minimized', 10);
 const AFTER_CLOSE_MS = secs('after-close');
 const STOP_DEADLINE_MS = secs('stop-deadline');
-if (!['xdotool', 'cdp-key'].includes(opt.trigger)) throw new Error('--trigger must be xdotool or cdp-key');
+if (!['xdotool', 'cdp-key'].includes(opt.trigger)) usageError('--trigger must be xdotool or cdp-key');
 const EXT = path.resolve(opt.ext);
-if (!fs.existsSync(path.join(EXT, 'manifest.json'))) throw new Error(`No built extension at ${EXT} (pnpm run build)`);
+if (!fs.existsSync(path.join(EXT, 'manifest.json'))) usageError(`no built extension at ${EXT} (pnpm run build)`);
 // An unpacked extension's id: sha256 of its absolute path, first 32 hex digits mapped 0-f -> a-p.
 // Chrome runs service workers of its own component extensions too, so match this id exactly.
 const EXT_ID = [...crypto.createHash('sha256').update(fs.realpathSync(EXT)).digest('hex').slice(0, 32)]
@@ -87,23 +97,45 @@ function log(msg) {
 const children = [];
 const sockets = [];
 let udd = null;
+let chromeTmp = null; // Chrome's TMPDIR: its org.chromium.Chromium.* singleton directory goes here
 let chromeLog = null;
 let server = null;
-async function cleanup() {
-    for (const s of sockets) s.close();
-    for (const c of children.reverse()) {
-        if (c.exitCode === null && c.signalCode === null) c.kill('SIGTERM');
-    }
-    await sleep(1500);
-    for (const c of children) {
-        if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
-    }
-    server?.close();
-    if (udd && !opt['keep-profile']) fs.rmSync(udd, { recursive: true, force: true, maxRetries: 5 });
-}
-for (const sig of ['SIGINT', 'SIGTERM']) {
+let xvfbDisplay = null; // { n, pid }
+let cleaning = null;
+const cleanup = () => {
+    cleaning ??= (async () => {
+        for (const s of sockets) s.close();
+        for (const c of [...children].reverse()) {
+            if (c.exitCode === null && c.signalCode === null) c.kill('SIGTERM');
+        }
+        await sleep(1500);
+        for (const c of children) {
+            if (c.exitCode === null && c.signalCode === null) c.kill('SIGKILL');
+        }
+        await sleep(200);
+        server?.close();
+        // A killed Xvfb leaves its lock file and socket; remove them if they are still ours
+        if (xvfbDisplay) {
+            const lock = `/tmp/.X${xvfbDisplay.n}-lock`;
+            try {
+                if (Number(fs.readFileSync(lock, 'utf8').trim()) === xvfbDisplay.pid) {
+                    fs.rmSync(lock, { force: true });
+                    fs.rmSync(`/tmp/.X11-unix/X${xvfbDisplay.n}`, { force: true });
+                }
+            } catch {}
+        }
+        if (chromeTmp) fs.rmSync(chromeTmp, { recursive: true, force: true, maxRetries: 5 });
+        if (udd && !opt['keep-profile']) fs.rmSync(udd, { recursive: true, force: true, maxRetries: 5 });
+    })();
+    return cleaning;
+};
+// A closed terminal sends SIGHUP and then fails writes to it: clean up anyway
+for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, async () => {
-        console.log(`\n${sig}: cleaning up`);
+        try {
+            console.log(`\n${sig}: cleaning up`);
+        } catch {}
         await cleanup();
         process.exit(2);
     });
@@ -125,10 +157,17 @@ function findChrome() {
 
 // ---- private X display: never the user's ----
 let xenv = null;
-const x = (cmd, args) =>
-    execFileSync(cmd, args, { env: xenv, stdio: ['ignore', 'pipe', 'pipe'] })
+const x = (cmd, args) => {
+    if (!xenv) throw new Error(`${cmd} called before the private display was up`);
+    return execFileSync(cmd, args, {
+        env: xenv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 10_000,
+        killSignal: 'SIGKILL',
+    })
         .toString()
         .trim();
+};
 async function startDisplay() {
     const candidates = opt.display ? [Number(opt.display)] : Array.from({ length: 100 }, (_, i) => 99 + i);
     for (const n of candidates) {
@@ -146,7 +185,10 @@ async function startDisplay() {
                 lockPid = Number(fs.readFileSync(`/tmp/.X${n}-lock`, 'utf8').trim());
             } catch {}
             if (lockPid === xvfb.pid && fs.existsSync(`/tmp/.X11-unix/X${n}`)) {
-                xenv = { ...process.env, DISPLAY: `:${n}` };
+                xvfbDisplay = { n, pid: xvfb.pid };
+                // Only the private X display: no inherited Wayland session to fall back to
+                const { WAYLAND_DISPLAY: _wayland, ...inherited } = process.env;
+                xenv = { ...inherited, DISPLAY: `:${n}` };
                 const wm = spawn('openbox', ['--sm-disable'], { env: xenv, stdio: 'ignore' });
                 children.push(wm);
                 for (let j = 0; j < 50; j++) {
@@ -241,7 +283,10 @@ const rel = (t) => {
 };
 
 const sw = { id: null, samples: 0, transitions: [] }; // from /json/list
+const swPolledAt = []; // times of successful /json/list polls
 const attach = { checks: 0, attached: 0, firstAttachedAt: null };
+const attachCheckedAt = [];
+const pollFailures = []; // { name, t, phase, msg }
 const bg = { id: undefined, transitions: [] }; // BACKGROUND context from chrome.runtime.getContexts (probe page)
 const audio = []; // 5 s buckets from the visualizer window
 const capture = { status: null, transitions: [] };
@@ -250,6 +295,7 @@ async function pollWorker() {
     const list = await getJson('/json/list');
     const t = list.find((x) => x.type === 'service_worker' && x.url === SW_URL);
     sw.samples++;
+    swPolledAt.push(now());
     const id = t?.id ?? null;
     if (id !== sw.id) {
         sw.transitions.push({ t: now(), phase, id });
@@ -266,6 +312,7 @@ async function pollAttached(browser) {
     const t = targetInfos.find((x) => x.type === 'service_worker' && x.url === SW_URL);
     if (!t) return;
     attach.checks++;
+    attachCheckedAt.push(now());
     if (t.attached) {
         attach.attached++;
         if (attach.firstAttachedAt === null) {
@@ -337,13 +384,15 @@ function every(ms, fn, name) {
     let stopped = false;
     let lastErr = '';
     const id = setInterval(async () => {
-        if (busy || stopped) return;
+        if (busy || stopped || cleaning) return;
         busy = true;
         try {
             await fn();
             lastErr = '';
         } catch (e) {
-            if (!stopped && e.message !== lastErr) log(`(${name} poll failed: ${e.message})`);
+            if (stopped || cleaning) return;
+            pollFailures.push({ name, t: now(), phase, msg: e.message });
+            if (e.message !== lastErr) log(`(${name} poll failed: ${e.message})`);
             lastErr = e.message;
         } finally {
             busy = false;
@@ -393,6 +442,7 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
         `--load-extension=${EXT}`,
         '--autoplay-policy=no-user-gesture-required', // the tone page starts without a click
         '--enable-unsafe-swiftshader', // WebGL without a GPU, as users with a GPU have it
+        '--ozone-platform=x11', // the private X display, never a Wayland session
         '--window-position=0,0',
         '--window-size=1280,800',
     ];
@@ -405,8 +455,10 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
         Object.assign(audioEnv, { ALSA_CONFIG_PATH: alsaConf, PULSE_SERVER: 'unix:/nonexistent-sw-idle-check' });
     }
     chromeLog = path.join(udd, 'chrome-stderr.log');
-    // Chrome puts its singleton socket under TMPDIR; a long one (nested nix shells) exceeds the socket path limit
-    const env = { ...xenv, ...audioEnv, ...(os.tmpdir().length > 40 ? { TMPDIR: '/tmp' } : {}) };
+    // Chrome puts its singleton socket in a directory under TMPDIR and may leave it behind. Give it a short one
+    // of its own (a long path, as in nested nix shells, exceeds the socket path limit) and remove it after.
+    chromeTmp = fs.mkdtempSync(path.join(os.tmpdir().length > 40 ? '/tmp' : os.tmpdir(), 'swic-'));
+    const env = { ...xenv, ...audioEnv, TMPDIR: chromeTmp };
     const chrome = spawn(chromeBin, [...args, toneUrl], {
         env,
         stdio: ['ignore', 'ignore', fs.openSync(chromeLog, 'w')],
@@ -566,6 +618,42 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
           : `stayed alive while the window was open (in /json/list at every 250 ms poll from open to close; background context id unchanged)`;
     if (gone.length || changed.length || bgLost.length) failures.push('worker stopped while the visualizer was open');
 
+    // Every poll the verdict rests on must have run: a phase with too few polls, or failed polls, is a FAIL
+    const coverage = [];
+    for (const name of ['visible', 'minimized']) {
+        const p = phases.find((q) => q.name === name);
+        const len = p.end - p.start;
+        const inP = (t) => t >= p.start && t < p.end;
+        const polls = swPolledAt.filter(inP);
+        let maxGap = 0;
+        let last = p.start;
+        for (const t of [...polls, p.end]) {
+            maxGap = Math.max(maxGap, t - last);
+            last = t;
+        }
+        const wantPolls = Math.floor(len / 250);
+        if (polls.length < wantPolls * 0.8 || maxGap > 2000) {
+            failures.push(
+                `worker polled ${polls.length} of ~${wantPolls} times in ${name}, longest gap ${fmt(maxGap)}`,
+            );
+        }
+        const buckets = audio.filter((a) => a.phase === name).length;
+        const wantBuckets = Math.max(1, Math.floor(len / 5000) - 1);
+        if (buckets < wantBuckets) failures.push(`${buckets} of ~${wantBuckets} audio polls ran in ${name}`);
+        const checks = attachCheckedAt.filter(inP).length;
+        const wantChecks = Math.floor(len / 2000) - 1;
+        if (!gone.length && checks < wantChecks)
+            failures.push(`${checks} of ~${wantChecks} attach checks ran in ${name}`);
+        coverage.push(
+            `${name} ${polls.length} worker polls (longest gap ${fmt(maxGap)}), ${buckets} audio, ${checks} attach`,
+        );
+    }
+    const openFailures = pollFailures.filter((f) => f.phase === 'visible' || f.phase === 'minimized');
+    if (openFailures.length) {
+        const byName = Object.entries(Object.groupBy(openFailures, (f) => f.name)).map(([n, l]) => `${n} ${l.length}`);
+        failures.push(`${openFailures.length} polls failed while the window was open (${byName.join(', ')})`);
+    }
+
     const audioLines = [];
     for (const name of ['visible', 'minimized']) {
         const b = audio.filter((a) => a.phase === name);
@@ -605,6 +693,7 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
         `chrome:   ${version.Browser}, phases visible ${opt.visible} s, minimized ${opt.minimized} s, watched ${opt['after-close']} s after close${silent ? ', SILENT tab' : ''}`,
     );
     console.log(`worker:   ${workerLine}`);
+    console.log(`polls:    ${coverage.join('; ')}; ${openFailures.length} failed while open`);
     console.log(`audio:    ${audioLines.join('\n          ')}`);
     console.log(`capture:  ${captureLine}`);
     console.log(
@@ -626,6 +715,7 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
                     phases,
                     events,
                     worker: sw,
+                    pollFailures,
                     backgroundContext: bg,
                     attach,
                     audio,
