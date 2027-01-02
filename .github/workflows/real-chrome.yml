@@ -1,6 +1,7 @@
 name: Real Chrome
 # Tests that drive real Chrome the way a user does (tests/real/, playwright.real.config.ts): a real
-# icon click, real tab audio. Not a required check: it informs, it does not block merges.
+# icon click, real tab audio, an update from released versions. Not a required check: it informs, it
+# does not block merges.
 on:
   push:
     branches: [wxt-and-manifest-v3]
@@ -23,6 +24,9 @@ jobs:
       REPEAT_EACH: ${{ github.event_name == 'pull_request' && '5' || '1' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The upgrade test (tests/real/upgrade.spec.ts) builds released versions from their tags
+      - name: Fetch release tags
+        run: git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
       # pnpm version comes from package.json's packageManager field.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

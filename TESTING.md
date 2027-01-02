@@ -84,6 +84,11 @@ nix develop --command npx playwright test -c playwright.real.config.ts
 | icon click on another tab moves the capture | the second tab's tone does not reach the scene, the first tab stays captured, or a second visualizer window opens |
 | closing the captured tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving |
 | Ctrl+Q shortcut | the shortcut does not open the visualizer or capture the tab |
+| update from v12.2.2 / v12.2.3 / v12.2.4 | after the update to this build, the visualizer does not open on the same custom scene with the same settings (in the panel and in the scene), Show FPS is off, a saved value was dropped or changed, the pop-out does not show the second custom scene's settings, or any page, sandbox, pop-out or service-worker error |
+
+**Upgrade test** (`tests/real/upgrade.spec.ts`): per release tag in `RELEASES`, it builds the tag from source with `scripts/build-release-tag.sh` (the tag's lockfile, `pnpm install --frozen-lockfile`, cached in `node_modules/.cache/release-builds/`; needs the tag locally), loads it from a fixed directory in a fresh profile and sets state through that version's panel: Show FPS on, two custom scenes (changed settings persist only in custom scenes): Butterchurn with another preset and changed blend/cycle settings; SynthBars with a slider and a colour changed; the custom Butterchurn selected. Then it closes the browser, copies this build into the same directory (same extension id and localStorage) and reopens the profile.
+- Started on replaced files, Chrome keeps running the service worker it registered for the old version. A store update unloads the old version and loads the new one; the test does the same with CDP `Extensions.loadUnpacked` on the directory, then checks that the worker runs this build's `background.js` (debugger source).
+- Add each new release to `RELEASES` when it ships.
 
 ## What cannot be tested this way
 

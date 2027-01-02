@@ -58,13 +58,13 @@ export async function startToneServer(): Promise<ToneServer> {
 // ---------------------------------------------------------------------------------------------
 
 /** Chrome flags shared by every real-Chrome test. */
-export function extensionArgs(): string[] {
+export function extensionArgs(extensionPath = EXTENSION_PATH): string[] {
     return [
-        `--disable-extensions-except=${EXTENSION_PATH}`,
-        `--load-extension=${EXTENSION_PATH}`,
+        `--disable-extensions-except=${extensionPath}`,
+        `--load-extension=${extensionPath}`,
         '--no-first-run',
         '--disable-default-apps',
-        // Lets CDP's Extensions domain (Extensions.triggerAction) act on the extension
+        // Lets CDP's Extensions domain (Extensions.triggerAction, Extensions.loadUnpacked) act on the extension
         '--enable-unsafe-extension-debugging',
         // Tone pages start playing without a click
         '--autoplay-policy=no-user-gesture-required',
@@ -81,15 +81,28 @@ function startOnScene(scene: string) {
 
 export type ExtensionBrowser = { ctx: BrowserContext; extensionId: string; sw: () => Promise<Worker> };
 
-/** A fresh browser profile with the built extension loaded, headed (extensions need a window). */
-export async function launchWithExtension(extraArgs: string[] = []): Promise<ExtensionBrowser> {
-    const ctx = await chromium.launchPersistentContext('', {
+export type LaunchOptions = {
+    /** Unpacked extension to load (default: the build in .output/chrome-mv3). */
+    extensionPath?: string;
+    /** Profile directory to open, kept after close (default: a fresh temporary one). */
+    userDataDir?: string;
+    /** Scene the visualizer starts on when none is stored (default: START_SCENE); null leaves the
+     *  app's own default. */
+    startScene?: string | null;
+};
+
+/** A browser with the extension loaded, headed (extensions need a window). */
+export async function launchWithExtension(
+    extraArgs: string[] = [],
+    { extensionPath, userDataDir = '', startScene = START_SCENE }: LaunchOptions = {},
+): Promise<ExtensionBrowser> {
+    const ctx = await chromium.launchPersistentContext(userDataDir, {
         headless: false,
         // Real window sizes, no viewport emulation
         viewport: null,
-        args: [...extensionArgs(), ...extraArgs],
+        args: [...extensionArgs(extensionPath), ...extraArgs],
     });
-    await ctx.addInitScript(startOnScene, START_SCENE);
+    if (startScene !== null) await ctx.addInitScript(startOnScene, startScene);
     const sw = async () => ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
     const extensionId = (await sw()).url().split('/')[2];
     return { ctx, extensionId, sw };
@@ -173,9 +186,21 @@ export function isVisualizer(p: Page): boolean {
     return p.url().includes('/animationWindow.html');
 }
 
-/** Wait for the visualizer window `open` opens, and for its settings panel and first scene canvas. */
-export async function waitForVisualizer(b: ExtensionBrowser, open: () => Promise<void>): Promise<Page> {
-    const opened = b.ctx.waitForEvent('page', { predicate: isVisualizer, timeout: 15_000 });
+/** Wait for the visualizer window `open` opens, and for its settings panel and first scene canvas.
+ *  `onPage` gets the page as soon as it exists, e.g. to record its errors from the start. */
+export async function waitForVisualizer(
+    b: ExtensionBrowser,
+    open: () => Promise<void>,
+    onPage?: (page: Page) => void,
+): Promise<Page> {
+    const opened = b.ctx.waitForEvent('page', {
+        predicate: (p) => {
+            if (!isVisualizer(p)) return false;
+            onPage?.(p);
+            return true;
+        },
+        timeout: 15_000,
+    });
     await open();
     const page = await opened;
     const frame = page.frameLocator('#theFrame');
@@ -184,7 +209,7 @@ export async function waitForVisualizer(b: ExtensionBrowser, open: () => Promise
     return page;
 }
 
-function sandboxFrame(page: Page): Frame {
+export function sandboxFrame(page: Page): Frame {
     const sandbox = page.frames().find((f) => f.url().endsWith('/sandbox.html'));
     if (!sandbox) throw new Error('sandbox frame not found');
     return sandbox;
