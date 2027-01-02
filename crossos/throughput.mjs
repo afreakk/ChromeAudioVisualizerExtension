@@ -172,14 +172,28 @@ async function cdpTo(udd, match) {
                 ws.onmessage = (ev) => {
                     const msg = JSON.parse(ev.data);
                     if (msg.id && pending.has(msg.id)) {
-                        pending.get(msg.id)(msg);
+                        pending.get(msg.id).res(msg);
                         pending.delete(msg.id);
                     }
                 };
+                // A closed document or a stuck call fails the session instead of hanging it until the job timeout.
+                ws.onclose = () => {
+                    for (const p of pending.values()) p.rej(new Error(`DevTools connection to ${match} closed`));
+                    pending.clear();
+                };
                 const send = (method, params = {}) =>
-                    new Promise((res) => {
+                    new Promise((res, rej) => {
                         const i2 = ++id;
-                        pending.set(i2, res);
+                        const timer = setTimeout(() => {
+                            pending.delete(i2);
+                            rej(new Error(`${method} on ${match}: no answer in 10 s`));
+                        }, 10000);
+                        const done = (f) => (v) => {
+                            clearTimeout(timer);
+                            f(v);
+                        };
+                        pending.set(i2, { res: done(res), rej: done(rej) });
+                        if (ws.readyState !== WebSocket.OPEN) return pending.get(i2).rej(new Error(`DevTools connection to ${match} closed`));
                         ws.send(JSON.stringify({ id: i2, method, params }));
                     });
                 const evaluate = async (expression) => (await send('Runtime.evaluate', { expression, returnByValue: true })).result?.result?.value;
