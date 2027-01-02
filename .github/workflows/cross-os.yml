@@ -6,11 +6,20 @@ name: Cross-OS
 on:
   schedule:
     - cron: '17 3 * * *' # nightly, 03:17 UTC
+    - cron: '41 4 * * 1' # weekly canary (throughput-guard on 12.3.0, must fail), Mondays 04:41 UTC; nothing else runs
   push:
     tags: ['v*']
     branches: ['release/**']
   workflow_dispatch:
-  # PRs that change the extension or this workflow's harness run the smoke (the full suite is nightly/manual).
+    inputs:
+      candidate_ref:
+        description: 'Throughput guard: tag or branch to measure (empty = the commit the run is for)'
+        default: ''
+      baseline_ref:
+        description: 'Throughput guard: tag or branch to compare with (empty = the latest published release)'
+        default: ''
+  # PRs that change the extension or this workflow's harness run the smoke and the throughput guard (the full suite
+  # is nightly/manual).
   pull_request:
     paths:
       - .github/workflows/cross-os.yml
@@ -25,13 +34,16 @@ on:
 permissions:
   contents: read
 
+# The weekly canary gets its own group: on Mondays it would otherwise queue behind the nightly and could be replaced by
+# a newer run in the group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.schedule == '41 4 * * 1' && '-canary' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   smoke:
     name: smoke (${{ matrix.os }})
+    if: github.event.schedule != '41 4 * * 1'
     strategy:
       fail-fast: false
       matrix:
@@ -86,7 +98,7 @@ jobs:
   # Nightly and manual only (~15-20 min per OS); PRs and release pushes get the smoke.
   full-suite:
     name: full suite (${{ matrix.os }}, informational)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'schedule' && github.event.schedule != '41 4 * * 1') || github.event_name == 'workflow_dispatch'
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -126,5 +138,143 @@ jobs:
           path: |
             crossos-results/
             test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Audio reaching each scene and rendered frames with fresh audio, with real capture (fake microphone), on Windows
+  # without --enable-unsafe-swiftshader, so Chrome renders with WARP like a user's PC without a GPU. The candidate is
+  # compared in the same job with the baseline (the latest published release) and the fixed v12.2.4 anchor. Catches the
+  # 12.3.0 regression class. On the weekly canary schedule it measures 12.3.0 instead, which must fail.
+  # TESTING.md: "Audio throughput guard".
+  throughput-guard:
+    name: ${{ github.event.schedule == '41 4 * * 1' && 'throughput guard canary (12.3.0 must fail)' || 'audio throughput guard (windows-latest, WARP)' }}
+    runs-on: windows-latest
+    # 3 builds: ~40 min; ~63 when something fails and every build gets 2 more sessions (trials, 2027-01-02).
+    timeout-minutes: 110
+    env:
+      ANCHOR_REF: v12.2.4
+      CANARY: ${{ github.event.schedule == '41 4 * * 1' && '1' || '' }}
+      # release/12.3.0, pulled from the store: rendering in the window starved audio on PCs without a GPU. Fetched by SHA
+      # (no tag); if release/12.3.0 is deleted the canary reports "canary ref unavailable".
+      CANARY_REF: 1e14aeb7677d53236cc57502fcdc26735a3a76a8
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Hand-typed refs reach git and checkout only after this: a tag or branch name that exists here.
+      # No baseline_ref (every automatic run): the newest v* tag whose release is published (drafts are invisible to
+      # this token anyway; pre-releases are not what users run).
+      - name: Check the refs
+        env:
+          IN_CANDIDATE: ${{ inputs.candidate_ref }}
+          IN_BASELINE: ${{ inputs.baseline_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          check() {
+            local name=$1 ref=$2
+            [ -z "$ref" ] && return 0
+            if ! [[ $ref =~ ^[A-Za-z0-9._/-]+$ ]] || [[ $ref == -* || $ref == refs/* || $ref == pull/* || $ref == *..* ]]; then
+              echo "::error::$name must be the name of a tag or branch of this repo"
+              return 1
+            fi
+            if ! git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$ref" "refs/heads/$ref" >/dev/null; then
+              echo "::error::$name: no tag or branch named $ref in this repo"
+              return 1
+            fi
+          }
+          check candidate_ref "$IN_CANDIDATE"
+          check baseline_ref "$IN_BASELINE"
+          baseline=$IN_BASELINE
+          if [ -z "$baseline" ]; then
+            baseline=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName,publishedAt \
+              --jq '[.[] | select(.tagName | test("^v[0-9][A-Za-z0-9._-]*$"))] | sort_by(.publishedAt) | last | .tagName // empty')
+            if [ -z "$baseline" ]; then
+              echo "::error::no published v* release to use as the baseline"
+              exit 1
+            fi
+            check "latest published release" "$baseline"
+          fi
+          candidate=$IN_CANDIDATE
+          if [ -n "$CANARY" ]; then candidate=$CANARY_REF; fi
+          { echo "CANDIDATE_REF=$candidate"; echo "BASELINE_REF=$baseline"; } >> "$GITHUB_ENV"
+          echo "candidate: ${candidate:-this commit}, baseline: $baseline, anchor: $ANCHOR_REF"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      # No dependency cache, as in release.yml: builds judged here must not restore state written by other runs.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # The root checkout provides the harness (and is the candidate unless a candidate ref is set).
+      - run: pnpm install --frozen-lockfile && pnpm run build
+      - name: Baseline, anchor and candidate builds (release zip if published, else from source)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # prep <name> <ref>: on failure, says which build failed (and why, for the canary) in the log and summary.
+          prep() {
+            local name=$1 ref=$2 rc=0 what
+            if [ "$name" = canary ]; then
+              ALLOW_SHA=1 bash crossos/prepare-build.sh guard/candidate "$ref" || rc=$?
+            else
+              bash crossos/prepare-build.sh "guard/$name" "$ref" || rc=$?
+            fi
+            [ "$rc" = 0 ] && return 0
+            if [ "$name" = canary ] && [ "$rc" = 3 ]; then
+              what="canary ref unavailable: ${ref:0:7} (release/12.3.0) cannot be fetched (release/12.3.0 deleted?)"
+            else
+              what="$name build failed ($ref, exit $rc)"
+            fi
+            echo "::error::$what"
+            printf '### Audio throughput guard: **FAIL**\n\n%s; nothing was measured. TESTING.md, "Audio throughput guard".\n' "$what" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          prep baseline "$BASELINE_REF"
+          builds=baseline=guard/baseline/chrome-mv3
+          if [ "$ANCHOR_REF" != "$BASELINE_REF" ]; then
+            prep anchor "$ANCHOR_REF"
+            builds=$builds,anchor=guard/anchor/chrome-mv3
+          fi
+          if [ -n "$CANARY" ]; then
+            prep canary "$CANARY_REF"
+            builds=$builds,candidate=guard/candidate/chrome-mv3
+          elif [ -n "$CANDIDATE_REF" ]; then
+            prep candidate "$CANDIDATE_REF"
+            builds=$builds,candidate=guard/candidate/chrome-mv3
+          else
+            builds=$builds,candidate=.output/chrome-mv3
+          fi
+          echo "BUILDS=$builds" >> "$GITHUB_ENV"
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --no-shell chromium
+      # The window asks for 1600x900; the runner's default 1024x768 screen shrank it to 1008x681, a lighter load
+      # than on users' screens.
+      - name: Screen 1920x1080, as most users have
+        shell: pwsh
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+      - name: Measure (one warm-up, 3 sessions per build, 2 more each if anything fails)
+        timeout-minutes: 90
+        env:
+          OUTDIR: crossos-results/throughput
+          EXPECT_BACKEND: d3d11-warp
+          # Fails every session if the screen stayed at 1024x768 (Set-DisplayResolution failing without an error).
+          MIN_INNER: 1500x800
+          # Playwright switches that keep hidden or occluded windows at full speed; a user's Chrome has none of them.
+          DROP_SWITCHES: --disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows
+        run: node crossos/throughput.mjs
+      - name: Compare
+        if: ${{ !cancelled() && hashFiles('crossos-results/throughput/sessions.json') != '' }}
+        env:
+          EXPECT_BACKEND: d3d11-warp
+        run: |
+          echo "Candidate: ${CANDIDATE_REF:-$GITHUB_SHA}, baseline: $BASELINE_REF, anchor: $ANCHOR_REF" >> "$GITHUB_STEP_SUMMARY"
+          node crossos/throughput-compare.mjs crossos-results/throughput/sessions.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: throughput-${{ github.run_attempt }}
+          path: crossos-results/
           if-no-files-found: ignore
           retention-days: 14

@@ -1,0 +1,4 @@
+# Scenes removed, renamed or given a different number of canvases on purpose, one name per line (as in the scene
+# dropdown). The throughput guard then only warns when such a scene is missing from the candidate, or has another
+# canvas count, than in the baseline (the latest published release); unlisted differences fail. Add the name in the
+# PR that makes the change; remove it once a release with the change is published.
