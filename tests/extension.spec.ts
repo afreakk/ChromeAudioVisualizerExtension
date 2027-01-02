@@ -3144,8 +3144,9 @@ test('a late answer with the playing preset does not undo a preset picked in the
     const sandbox = getSandboxFrame(page);
     await cycleButterchurnByHand(sandbox);
     const before = await guiValue(sandbox, 'Preset');
-    // Hold the sandbox's preset messages in the visualizer page, as a busy visualizer delays them.
-    // Capture phase: runs before the page's own listener, which forwards them to the pop-out.
+    // Keep a copy of the sandbox's preset messages in the visualizer page, to replay as a late answer.
+    // This does not hold them back: in this Chromium, window 'message' listeners fire in the order they
+    // were added, capture ones too, so the page's own listener has already forwarded each to the pop-out.
     await page.evaluate(() => {
         const w = window as unknown as { __held: unknown[]; __hold: boolean };
         w.__held = [];
@@ -3185,7 +3186,7 @@ test('a late answer with the playing preset does not undo a preset picked in the
     await presetSelect.evaluate((select) => (select as HTMLSelectElement).blur());
     await page.waitForTimeout(500);
 
-    // Only now the answer arrives: the pop-out keeps the pick
+    // The answer arrives again, now late: the page forwards the replayed copy, and the pop-out keeps the pick
     await page.evaluate(() => {
         const w = window as unknown as { __held: unknown[]; __hold: boolean };
         w.__hold = false;
