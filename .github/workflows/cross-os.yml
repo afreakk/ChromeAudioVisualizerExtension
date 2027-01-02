@@ -149,25 +149,17 @@ jobs:
       fail-fast: false
       matrix:
         t:
-          - { name: neg-a, candidate: release/12.3.0, display: '1080' }
-          - { name: neg-b, candidate: release/12.3.0, display: '1080' }
-          - { name: neg-c, candidate: release/12.3.0, display: '1080' }
-          - { name: aa-a, candidate: v12.2.4, display: '1080' }
-          - { name: aa-b, candidate: v12.2.4, display: '1080' }
-          - { name: aa-c, candidate: v12.2.4, display: '1080' }
-          - { name: head, display: '1080' }
-          - { name: neg-768, candidate: release/12.3.0, display: '' }
-          - { name: busy, candidate: v12.2.4, display: '1080', busy: 'candidate:35:Butterchurn,CosmicAurora,DancingHorizon' }
-          - { name: uf-neg, candidate: release/12.3.0, display: '1080', user_flags: '1' }
-          - { name: uf-aa, candidate: v12.2.4, display: '1080', user_flags: '1' }
-          - { name: canary, display: '1080', canary: '1' }
-          - { name: zip-anchor, baseline: v12.2.2, display: '1080', scenes: 'SunFlower,Butterchurn,CosmicAurora', reps: '1' }
+          - { name: busy70-a, candidate: v12.2.4, display: '1080', busy: 'candidate:70:Butterchurn,CosmicAurora,DancingHorizon', baseline: '', scenes: '', reps: '3', canary: '' }
+          - { name: busy70-b, candidate: v12.2.4, display: '1080', busy: 'candidate:70:Butterchurn,CosmicAurora,DancingHorizon' }
+          - { name: bg-aa-a, candidate: v12.2.4, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
+          - { name: bg-aa-b, candidate: v12.2.4, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
+          - { name: bg-neg, candidate: release/12.3.0, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
     runs-on: windows-latest
     timeout-minutes: 75
     env:
       ANCHOR_REF: v12.2.4
       CANARY: ${{ matrix.t.canary || '' }}
-      USER_FLAGS: ${{ matrix.t.user_flags || '' }}
+      DROP_SWITCHES: ${{ matrix.t.drop || '' }}
       BUSY: ${{ matrix.t.busy || '' }}
       SCENES: ${{ matrix.t.scenes || '' }}
       REPS: ${{ matrix.t.reps || '3' }}
