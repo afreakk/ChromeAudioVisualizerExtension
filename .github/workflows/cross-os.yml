@@ -41,7 +41,7 @@ concurrency:
 jobs:
   smoke:
     name: smoke (${{ matrix.os }})
-    if: github.event_name == 'trial-off' # TEMP trial
+    if: github.event.schedule != '41 4 * * 1'
     strategy:
       fail-fast: false
       matrix:
@@ -144,25 +144,12 @@ jobs:
   # compared with the baseline (and the fixed v12.2.4 anchor) in the same job. Catches the 12.3.0 regression class.
   # On the weekly canary schedule it measures 12.3.0 instead, which must fail. TESTING.md: "Audio throughput guard".
   throughput-guard:
-    name: trial ${{ matrix.t.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        t:
-          - { name: busy70-a, candidate: v12.2.4, display: '1080', busy: 'candidate:70:Butterchurn,CosmicAurora,DancingHorizon', baseline: '', scenes: '', reps: '3', canary: '' }
-          - { name: busy70-b, candidate: v12.2.4, display: '1080', busy: 'candidate:70:Butterchurn,CosmicAurora,DancingHorizon' }
-          - { name: bg-aa-a, candidate: v12.2.4, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
-          - { name: bg-aa-b, candidate: v12.2.4, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
-          - { name: bg-neg, candidate: release/12.3.0, display: '1080', drop: '--disable-renderer-backgrounding,--disable-background-timer-throttling,--disable-backgrounding-occluded-windows' }
+    name: ${{ github.event.schedule == '41 4 * * 1' && 'throughput guard canary (12.3.0 must fail)' || 'audio throughput guard (windows-latest, WARP)' }}
     runs-on: windows-latest
     timeout-minutes: 75
     env:
       ANCHOR_REF: v12.2.4
-      CANARY: ${{ matrix.t.canary || '' }}
-      DROP_SWITCHES: ${{ matrix.t.drop || '' }}
-      BUSY: ${{ matrix.t.busy || '' }}
-      SCENES: ${{ matrix.t.scenes || '' }}
-      REPS: ${{ matrix.t.reps || '3' }}
+      CANARY: ${{ github.event.schedule == '41 4 * * 1' && '1' || '' }}
       # release/12.3.0, pulled from the store: rendering in the window starved audio on PCs without a GPU.
       CANARY_REF: 1e14aeb7677d53236cc57502fcdc26735a3a76a8
     defaults:
@@ -172,8 +159,8 @@ jobs:
       # Hand-typed refs reach git and checkout only after this: a tag or branch name that exists here.
       - name: Check the refs
         env:
-          IN_CANDIDATE: ${{ matrix.t.candidate || inputs.candidate_ref }}
-          IN_BASELINE: ${{ matrix.t.baseline || inputs.baseline_ref }}
+          IN_CANDIDATE: ${{ inputs.candidate_ref }}
+          IN_BASELINE: ${{ inputs.baseline_ref }}
         run: |
           check() {
             local name=$1 ref=$2
@@ -224,13 +211,6 @@ jobs:
           echo "BUILDS=$builds" >> "$GITHUB_ENV"
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --no-shell chromium
-      - name: Screen 1920x1080 (trial)
-        if: matrix.t.display == '1080'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Set-DisplayResolution -Width 1920 -Height 1080 -Force
-          Get-CimInstance Win32_VideoController | Format-List Name, CurrentHorizontalResolution, CurrentVerticalResolution
       - name: Measure (one warm-up, then the builds alternate, 3 sessions each)
         timeout-minutes: 55
         env:
@@ -247,7 +227,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: throughput-${{ matrix.t.name }}-${{ github.run_attempt }}
+          name: throughput-${{ github.run_attempt }}
           path: crossos-results/
           if-no-files-found: ignore
           retention-days: 14
