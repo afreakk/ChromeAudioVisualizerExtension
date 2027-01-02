@@ -64,7 +64,7 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 
 ## Real-Chrome tests (`tests/real/`)
 
-A second config, `playwright.real.config.ts`, runs tests that start capture the way a user does. CI runs them in the non-required **Real Chrome** workflow; on pull requests each test runs 5 times (flake burn-in).
+A second config, `playwright.real.config.ts`, runs tests that start capture the way a user does. CI runs them in the non-required **Real Chrome** workflow; on pull requests each test runs 5 times (flake burn-in), except the upgrade test, which runs once.
 
 The tests play sound. This runs them on a private Xvfb display with Chrome cut off from PulseAudio/PipeWire (an empty `XDG_RUNTIME_DIR`), so no window opens on your desktop and nothing plays. Needs `xvfb-run` (Ubuntu: `xvfb`; Nix: `nix shell nixpkgs#xvfb-run`):
 
@@ -88,6 +88,14 @@ env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develo
 | icon click on another tab moves the capture | the second tab's tone does not reach the scene, the first tab stays captured, or a second visualizer window opens |
 | closing the captured tab, then an icon click on another tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving; then the click does not capture the other tab, its tone does not reach the scene, the notice stays, or a second window opens |
 | Ctrl+Q shortcut | the shortcut does not open the visualizer, or it captures anything but the tab it was pressed in (decoy as above) |
+| update from v12.2.2 / v12.2.3 / v12.2.4 | after the update to this build, the visualizer does not open on the same custom scene with the same settings (in the panel and in the scene), Show FPS is off, a saved value was dropped or changed, a setting new since 12.2.4 (Cycle scenes, Seconds per scene, Auto-hide controls, Only Favourites, Favourites) is not at its default, the pop-out does not show the second custom scene's settings, any scene's default settings differ in names or value types from the old version's, or any page, sandbox, pop-out or service-worker error |
+
+**Upgrade test** (`tests/real/upgrade.spec.ts`, project `real-upgrade`): per release tag in `RELEASES`, it builds the tag from source with `scripts/build-release-tag.sh` (the tag's lockfile, `pnpm install --frozen-lockfile`, cached in `node_modules/.cache/release-builds/<tag>-<commit>`; needs the tag locally), loads it from a fixed directory in a fresh profile and sets state through that version's panel: Show FPS on, two custom scenes (changed settings persist only in custom scenes): Butterchurn with another preset and changed blend/cycle settings; SynthBars with a slider and a colour changed; the custom Butterchurn selected. Then it closes the browser, copies this build into the same directory (same extension id and localStorage) and reopens the profile.
+- Started on replaced files, Chrome keeps running the service worker it registered for the old version. The test applies the update with CDP `Extensions.loadUnpacked` on the directory (Chrome unloads the old version and loads the new one), then checks that the worker runs this build's `background.js` (debugger source).
+- Not the same as a store update: after `Extensions.loadUnpacked`, `runtime.onInstalled` fires with reason `update` but `previousVersion` is the new version; a store update passes the old one. No version has an `onInstalled` listener today, but a migration keyed on `previousVersion` would not be tested here.
+- Default settings of all scenes: each version's panel is stepped through every scene with scene builds held (an init script stops the switch before the app sees it), and the names and value types of the defaults must match head's. This covers users' custom scenes of the 19 scenes the test does not set up.
+- `RELEASES`: keep the versions users still run (the store serves 12.2.3; some users may still run 12.2.2) and add each release when it ships. Each costs about a minute in CI, where the upgrade test runs once per run, outside the 5x burn-in.
+- Needs bash, jq and tar for the release builds: Linux and macOS only.
 
 ## What cannot be tested this way
 

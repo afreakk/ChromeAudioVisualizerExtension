@@ -19,6 +19,16 @@ export default defineConfig({
     projects: [
         {
             name: 'real-chrome',
+            testIgnore: 'upgrade.spec.ts',
+            use: {
+                browserName: 'chromium',
+            },
+        },
+        // Its own project: CI runs it once per run, not in the 5x flake burn-in (each release tested
+        // takes about a minute)
+        {
+            name: 'real-upgrade',
+            testMatch: 'upgrade.spec.ts',
             use: {
                 browserName: 'chromium',
             },
