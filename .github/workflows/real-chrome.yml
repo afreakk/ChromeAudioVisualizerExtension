@@ -36,8 +36,14 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Fetch Nix devShell (Playwright browsers)
         run: nix develop --command true
+      # The window manager tests/real/minimize.spec.ts minimizes the visualizer through (Xvfb has none)
+      - name: Install openbox
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends openbox
       - name: Real-Chrome tests
         timeout-minutes: 20
+        env:
+          # Lets the minimize test start openbox on xvfb-run's private display
+          REAL_CHROME_OPENBOX: '1'
         run: >-
           nix develop --command
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24"

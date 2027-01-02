@@ -1,6 +1,9 @@
 // Helpers for the real-Chrome tests (playwright.real.config.ts): a real icon click, real tab audio, and
 // background error checks. No Linux-only paths here, so the same tests can run on Windows and macOS.
+import { type ChildProcess, spawn } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type BrowserContext, chromium, expect, type Frame, type Page, type Worker } from '@playwright/test';
@@ -81,6 +84,27 @@ function startOnScene(scene: string) {
 
 export type ExtensionBrowser = { ctx: BrowserContext; extensionId: string; sw: () => Promise<Worker> };
 
+/** Find the extension's service worker. Chrome can run other extensions' workers too (its component
+ *  extensions, when Chrome is not launched by Playwright), so the worker is picked by manifest name. */
+async function findExtension(ctx: BrowserContext): Promise<Pick<ExtensionBrowser, 'extensionId' | 'sw'>> {
+    const manifest = JSON.parse(fs.readFileSync(path.join(EXTENSION_PATH, 'manifest.json'), 'utf8'));
+    let extensionId: string | undefined;
+    for (let i = 0; i < 100 && extensionId === undefined; i++) {
+        for (const w of ctx.serviceWorkers()) {
+            if (!w.url().startsWith('chrome-extension://')) continue;
+            const name = await w.evaluate(() => chrome.runtime.getManifest().name).catch(() => null);
+            if (name === manifest.name) extensionId = w.url().split('/')[2];
+        }
+        if (extensionId === undefined) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (extensionId === undefined) throw new Error(`no service worker for the ${manifest.name} extension`);
+    const prefix = `chrome-extension://${extensionId}/`;
+    const sw = async () =>
+        ctx.serviceWorkers().find((w) => w.url().startsWith(prefix)) ??
+        (await ctx.waitForEvent('serviceworker', { predicate: (w) => w.url().startsWith(prefix) }));
+    return { extensionId, sw };
+}
+
 /** A fresh browser profile with the built extension loaded, headed (extensions need a window). */
 export async function launchWithExtension(extraArgs: string[] = []): Promise<ExtensionBrowser> {
     const ctx = await chromium.launchPersistentContext('', {
@@ -90,9 +114,7 @@ export async function launchWithExtension(extraArgs: string[] = []): Promise<Ext
         args: [...extensionArgs(), ...extraArgs],
     });
     await ctx.addInitScript(startOnScene, START_SCENE);
-    const sw = async () => ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
-    const extensionId = (await sw()).url().split('/')[2];
-    return { ctx, extensionId, sw };
+    return { ctx, ...(await findExtension(ctx)) };
 }
 
 /** Ids of the tabs in normal browser windows. Tab URLs and titles need the "tabs" permission, which
@@ -104,7 +126,9 @@ async function normalTabIds(b: ExtensionBrowser): Promise<number[]> {
     );
 }
 
-export type TonePage = { page: Page; tabId: number; hz: number; sampleRate: number };
+/** A sine at `hz`, and the sample rate of the browser's default AudioContext (to find its bin). */
+export type Tone = { hz: number; sampleRate: number };
+export type TonePage = Tone & { page: Page; tabId: number };
 
 /** Open a tab that plays a `hz` sine, and learn its chrome.tabs id. `page` reuses the initial tab. */
 export async function openTonePage(b: ExtensionBrowser, tones: ToneServer, hz: number, page?: Page): Promise<TonePage> {
@@ -224,24 +248,26 @@ export async function sceneAudio(page: Page): Promise<SceneAudio> {
 
 /** The frequency bin a tone lands in. The offscreen AudioContext and the tone page's both run at the
  *  browser's default output rate. */
-export function toneBin(tone: TonePage): number {
+export function toneBin(tone: Tone): number {
     return (tone.hz * FFT_SIZE) / tone.sampleRate;
 }
 
 /** Assert the scene is receiving `tone` from the real capture: frames keep coming, and the loudest bin
  *  is the tone's, clearly above silence, with the energy in a few bins. */
-export async function expectSceneHearsTone(page: Page, tone: TonePage): Promise<void> {
+export async function expectSceneHearsTone(page: Page, tone: Tone): Promise<void> {
     const expected = toneBin(tone);
     const desc = `scene audio carries the ${tone.hz} Hz tone (bin ~${expected.toFixed(1)})`;
     await expect
         .poll(
             async () => {
                 const a = await sceneAudio(page);
-                return Math.abs(a.peakBin - expected) <= 2 && a.peakValue >= 100 && a.loudBins <= 12;
+                const heard = Math.abs(a.peakBin - expected) <= 2 && a.peakValue >= 100 && a.loudBins <= 12;
+                // On failure the report shows the last reading
+                return heard ? 'tone heard' : JSON.stringify(a);
             },
             { message: desc, timeout: 15_000 },
         )
-        .toBe(true);
+        .toBe('tone heard');
     const before = (await sceneAudio(page)).frames;
     await page.waitForTimeout(1000);
     const after = await sceneAudio(page);
@@ -373,4 +399,171 @@ export async function watchBackgroundErrors(b: ExtensionBrowser): Promise<Backgr
             await Promise.all([...names.keys()].map((s) => sendTo(s, 'Runtime.evaluate', { expression: '0' })));
         },
     };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Microphone from a file, settings panel, rendering rate
+// ---------------------------------------------------------------------------------------------
+
+/** Write a 2 s mono 48 kHz 16-bit WAV of a `hz` sine, for --use-file-for-fake-audio-capture (Chrome
+ *  loops it). Returns its path, in a new temporary directory. */
+export function writeToneWav(hz: number): string {
+    const rate = 48_000;
+    const samples = rate * 2;
+    const buf = Buffer.alloc(44 + samples * 2);
+    buf.write('RIFF', 0);
+    buf.writeUInt32LE(36 + samples * 2, 4);
+    buf.write('WAVEfmt ', 8);
+    buf.writeUInt32LE(16, 16); // fmt chunk size
+    buf.writeUInt16LE(1, 20); // PCM
+    buf.writeUInt16LE(1, 22); // mono
+    buf.writeUInt32LE(rate, 24);
+    buf.writeUInt32LE(rate * 2, 28); // bytes per second
+    buf.writeUInt16LE(2, 32); // bytes per frame
+    buf.writeUInt16LE(16, 34); // bits per sample
+    buf.write('data', 36);
+    buf.writeUInt32LE(samples * 2, 40);
+    for (let i = 0; i < samples; i++) {
+        buf.writeInt16LE(Math.round(16_000 * Math.sin((2 * Math.PI * hz * i) / rate)), 44 + i * 2);
+    }
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'real-chrome-wav-')), `tone-${hz}.wav`);
+    fs.writeFileSync(file, buf);
+    return file;
+}
+
+/** The settings panel's "Capture source" dropdown in the visualizer. */
+export function captureSourceSelect(page: Page) {
+    return page.frameLocator('#theFrame').locator('.dg li.cr', { hasText: 'Capture source' }).locator('select');
+}
+
+export type SceneRendering = { rafPerSecond: number; drawsPerSecond: number; visibility: string };
+
+/** How much the scene renders over `ms`: rAF callbacks per second in the sandbox (where the scene's
+ *  render loop runs), the scene's 2D drawing calls per second (clearRect, fillRect, fill, drawImage:
+ *  what a 2D scene calls every frame), and the sandbox's visibility. */
+export async function sceneRendering(page: Page, ms = 2000): Promise<SceneRendering> {
+    const sandbox = sandboxFrame(page);
+    const counts = () =>
+        sandbox.evaluate(() => {
+            const w = window as unknown as { __render?: { raf: number; draws: number } };
+            if (w.__render === undefined) {
+                const render = { raf: 0, draws: 0 };
+                w.__render = render;
+                const tick = () => {
+                    render.raf++;
+                    requestAnimationFrame(tick);
+                };
+                requestAnimationFrame(tick);
+                const proto = CanvasRenderingContext2D.prototype as unknown as Record<
+                    string,
+                    (...a: unknown[]) => unknown
+                >;
+                for (const name of ['clearRect', 'fillRect', 'fill', 'drawImage']) {
+                    const original = proto[name];
+                    proto[name] = function (this: unknown, ...args: unknown[]) {
+                        render.draws++;
+                        return original.apply(this, args);
+                    };
+                }
+            }
+            return { ...w.__render };
+        });
+    const before = await counts();
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    const after = await counts();
+    return {
+        rafPerSecond: ((after.raf - before.raf) * 1000) / ms,
+        drawsPerSecond: ((after.draws - before.draws) * 1000) / ms,
+        visibility: await sandbox.evaluate(() => document.visibilityState),
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chrome launched by the test itself
+// ---------------------------------------------------------------------------------------------
+
+export type OwnChrome = ExtensionBrowser & { close: () => Promise<void> };
+
+/** Launch Chrome as a plain process and attach Playwright over CDP with noDefaults. Unlike
+ *  launchPersistentContext, Chrome then runs without Playwright's flags (which keep occluded and
+ *  background windows rendering) and without focus emulation (which keeps every page "visible"), so a
+ *  minimized window really goes hidden. */
+export async function launchOwnChrome(extraArgs: string[] = []): Promise<OwnChrome> {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'real-chrome-profile-'));
+    const proc = spawn(
+        chromium.executablePath(),
+        [
+            `--user-data-dir=${userDataDir}`,
+            '--remote-debugging-port=0',
+            '--no-default-browser-check',
+            '--password-store=basic',
+            // WebGL without a GPU, as Playwright's launch gives the other tests (CI has no GPU)
+            '--enable-unsafe-swiftshader',
+            ...extensionArgs(),
+            ...extraArgs,
+            'about:blank',
+        ],
+        { stdio: 'ignore' },
+    );
+    const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
+    let port: string | undefined;
+    for (let i = 0; i < 100 && port === undefined; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        try {
+            port = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0];
+        } catch {
+            // Not written yet
+        }
+    }
+    const close = async () => {
+        proc.kill();
+        await exited;
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5 });
+    };
+    if (port === undefined) {
+        await close();
+        throw new Error('Chrome did not open its DevTools port');
+    }
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { noDefaults: true });
+    const ctx = browser.contexts()[0];
+    await ctx.addInitScript(startOnScene, START_SCENE);
+    return {
+        ctx,
+        ...(await findExtension(ctx)),
+        close: async () => {
+            await browser.close().catch(() => {});
+            await close();
+        },
+    };
+}
+
+/** Start openbox on $DISPLAY, a window manager to minimize windows through (Xvfb has none). Opt-in
+ *  with REAL_CHROME_OPENBOX=1, and only on a private Xvfb display: on a desktop it would take over
+ *  window management. Resolves once openbox has claimed the display. */
+export async function startOpenbox(): Promise<ChildProcess> {
+    const wm = spawn('openbox', ['--sm-disable'], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    wm.stderr?.on('data', (d) => {
+        stderr += String(d);
+    });
+    const failed = new Promise<string>((resolve) => {
+        wm.once('error', (e) => resolve(`openbox did not start: ${e.message}`));
+        wm.once('exit', (code) => resolve(`openbox exited (${code}): ${stderr.trim()}`));
+    });
+    // openbox keeps running once it manages the display; give it a moment to fail instead
+    const outcome = await Promise.race([failed, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))]);
+    if (outcome !== null) throw new Error(outcome);
+    return wm;
+}
+
+/** The visualizer's window id and state, from the extension's view. */
+export async function visualizerWindowState(b: ExtensionBrowser): Promise<{ id: number; state: string }> {
+    const sw = await b.sw();
+    const url = `chrome-extension://${b.extensionId}/animationWindow.html`;
+    return sw.evaluate(async (u) => {
+        const contexts = await chrome.runtime.getContexts({ contextTypes: [chrome.runtime.ContextType.TAB] });
+        const id = contexts.find((c) => c.documentUrl?.startsWith(u))?.windowId;
+        if (id === undefined) throw new Error('no visualizer window');
+        return { id, state: (await chrome.windows.get(id)).state ?? 'unknown' };
+    }, url);
 }
