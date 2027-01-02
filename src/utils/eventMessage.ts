@@ -29,6 +29,7 @@ export enum messageAction {
     getAudioProblem = 'get-audio-problem',
     captureEnded = 'capture-ended',
     captureSourceChanged = 'capture-source-changed',
+    keepAlive = 'keep-alive',
     getButterchurnPreset = 'get-butterchurn-preset',
     butterchurnPresetPlaying = 'butterchurn-preset-playing',
 }
@@ -41,6 +42,15 @@ export enum audioProblem {
     // Not a capture error: nothing but silence since the window opened (animationWindow/main.js)
     noSoundYet = 'no-sound-yet',
 }
+/**
+ * Per-frame audio goes offscreen → animation window over this BroadcastChannel, not chrome.runtime:
+ * a runtime message is dispatched through the browser process to every extension context (the
+ * service worker included) and opens a message channel each time. Offscreen posts the analyser
+ * Uint8Arrays; the animation window converts them to number[] before relaying to the sandbox.
+ * Offscreen sends a 1 Hz `keepAlive` runtime message to background instead, so the service worker
+ * keeps getting events while capture runs.
+ */
+export const audioChannelName = 'cave-audio';
 export enum streamType {
     butterChurn = 'butterChurn',
     normal = 'singleChannel',

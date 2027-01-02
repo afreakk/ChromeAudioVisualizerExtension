@@ -32,8 +32,13 @@ See [TESTING.md](TESTING.md) for full details. Tests use Playwright to load the 
 
 ```
 Tab Audio → background.ts → offscreenWindow (audio processing)
-                         → sandbox (scene rendering via postMessage)
+offscreenWindow → BroadcastChannel 'cave-audio' → animationWindow → postMessage → sandbox
 ```
+
+Per-frame audio does **not** use `chrome.runtime`: offscreen posts `Uint8Array`s on the
+BroadcastChannel, and the animation window converts them to `number[]` before relaying. Control
+messages stay on `chrome.runtime`. While capturing, offscreen sends background a 1 Hz `keep-alive`
+runtime message so the service worker (whose window/stream state is in memory only) is not idled out.
 
 Audio data sent as `NormalAudioDataDto` or `ButterChurnAudioDataDto` with `timeByteArray` (0-255 values).
 

@@ -1,14 +1,12 @@
 import {
-    AudioDataEvent,
     AudioProblemEvent,
+    audioChannelName,
     audioProblem,
-    ButterChurnAudioDataDto,
     captureSource,
     GenericEvent,
     InitiateStreamEvent,
     messageAction,
     messageTarget,
-    NormalAudioDataDto,
     type SetFpsEvent,
     type StartStreamEvent,
     streamType,
@@ -34,15 +32,22 @@ const butterChurnDataArray = new Uint8Array(numSamplesButterChurn);
 const butterChurnDataArrayL = new Uint8Array(numSamplesButterChurn);
 const butterChurnDataArrayR = new Uint8Array(numSamplesButterChurn);
 
-// Pre-allocated plain arrays for message serialization (avoids Array.from() per frame)
-const normalPlainArray: number[] = new Array(numSamplesNormal / 4).fill(0);
-const butterChurnPlainArray: number[] = new Array(numSamplesButterChurn).fill(0);
-const butterChurnPlainArrayL: number[] = new Array(numSamplesButterChurn).fill(0);
-const butterChurnPlainArrayR: number[] = new Array(numSamplesButterChurn).fill(0);
+// Audio frames go to the animation window over a BroadcastChannel (see audioChannelName). postMessage
+// copies the arrays synchronously, so the buffers above can be reused for the next frame.
+const audioChannel = new BroadcastChannel(audioChannelName);
+// Last 1 Hz keep-alive sent to background (see sendKeepAlive)
+let lastKeepAlive = 0;
 
-function copyToPlainArray(src: Uint8Array, dst: number[]): void {
-    for (let i = 0; i < src.length; i++) {
-        dst[i] = src[i];
+/** Wakes the service worker's idle timer once a second while capture runs. The 60 Hz runtime audio
+ *  stream used to do this; background keeps its window/stream state only in memory, so it must not
+ *  be shut down mid-session (closing the window would then not stop capture). */
+function sendKeepAlive(now: number): void {
+    if (now - lastKeepAlive < 1000) return;
+    lastKeepAlive = now;
+    try {
+        chrome.runtime.sendMessage({ target: messageTarget.background, action: messageAction.keepAlive });
+    } catch (_e) {
+        // Receiving end may not exist
     }
 }
 
@@ -60,6 +65,16 @@ let lastCaptureSource: captureSource = captureSource.tab;
 let captureInterval = 17; // Default 60fps (1000/60 ≈ 17ms)
 let targetFps = 60;
 let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let captureTick: (() => void) | null = null;
+let captureScheduledAt = 0;
+
+// Apply a new capture interval to the pending capture at once, measured from when it was scheduled:
+// a window coming back from 1 Hz must not wait out the rest of a 1 s timer.
+function rescheduleCapture(): void {
+    if (captureTimeoutId === null || captureTick === null) return;
+    clearTimeout(captureTimeoutId);
+    captureTimeoutId = setTimeout(captureTick, Math.max(0, captureScheduledAt + captureInterval - performance.now()));
+}
 
 // Stream recovery backoff
 const MAX_STREAM_RETRIES = 5;
@@ -170,6 +185,10 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // reopen the mic through the retry and recovery paths: each window starts on Tab.
             lastCaptureSource = captureSource.tab;
             stopStream();
+            // This document outlives the window (closed, or capture restarted): the next window must
+            // start at the default rate, not at a minimized window's 1 Hz
+            captureInterval = 17;
+            targetFps = 60;
             break;
         }
         case messageAction.setFps: {
@@ -177,8 +196,12 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             targetFps = fpsMessage.fps;
             // Calculate capture interval from FPS (with small buffer to ensure fresh data)
             captureInterval = Math.round(1000 / targetFps);
-            // Clamp to reasonable range (8ms = 120fps max, 33ms = 30fps min)
-            captureInterval = Math.max(8, Math.min(33, captureInterval));
+            // Clamp to reasonable range (8ms = 120fps max, 33ms = 30fps min). The sandbox asks for 1 fps
+            // while its window renders nothing (minimized, hidden): then send once a second. The keep-alive
+            // rides on this loop and skips ticks under 1000 ms apart, so it reaches the service worker
+            // every 1-2 s at this rate, well within its 30 s idle timeout.
+            captureInterval = targetFps <= 1 ? 1000 : Math.max(8, Math.min(33, captureInterval));
+            rescheduleCapture();
             break;
         }
     }
@@ -298,6 +321,7 @@ async function startStream() {
     }
 
     const updateAudioDataEvent = async () => {
+        captureTimeoutId = null; // this capture is no longer pending
         if (!window.captureIsActive) {
             const savedStreamId = initiateStreamId;
             const savedSource = lastCaptureSource;
@@ -316,22 +340,16 @@ async function startStream() {
             }
         }
         const captureTimestamp = Date.now(); // Capture timestamp as early as possible (using Date.now() for cross-context synchronization)
+        sendKeepAlive(captureTimestamp);
 
         if (currentStreamType === streamType.normal && analyserNormal !== null) {
             analyserNormal.getByteFrequencyData(normalDataArray);
 
-            copyToPlainArray(normalDataArray, normalPlainArray);
-            const audioData = new NormalAudioDataDto(normalPlainArray, captureTimestamp);
-            const audioDataMessage = new AudioDataEvent(
-                messageTarget.animation,
-                messageAction.updateAudioData,
-                audioData,
-            );
-            try {
-                chrome.runtime.sendMessage(audioDataMessage.toMessage());
-            } catch (_e) {
-                // Receiving end may not exist if animation window is closed
-            }
+            audioChannel.postMessage({
+                target: messageTarget.animation,
+                action: messageAction.updateAudioData,
+                audioData: { timeByteArray: normalDataArray, timestamp: captureTimestamp },
+            });
         } else if (
             currentStreamType === streamType.butterChurn &&
             analyserButterChurn !== null &&
@@ -342,30 +360,23 @@ async function startStream() {
             analyserButterChurnL.getByteTimeDomainData(butterChurnDataArrayL);
             analyserButterChurnR.getByteTimeDomainData(butterChurnDataArrayR);
 
-            copyToPlainArray(butterChurnDataArray, butterChurnPlainArray);
-            copyToPlainArray(butterChurnDataArrayL, butterChurnPlainArrayL);
-            copyToPlainArray(butterChurnDataArrayR, butterChurnPlainArrayR);
-            const audioData = new ButterChurnAudioDataDto(
-                butterChurnPlainArray,
-                butterChurnPlainArrayL,
-                butterChurnPlainArrayR,
-                captureTimestamp,
-            );
-            const audioDataMessage = new AudioDataEvent(
-                messageTarget.animation,
-                messageAction.updateAudioData,
-                audioData,
-            );
-            try {
-                chrome.runtime.sendMessage(audioDataMessage.toMessage());
-            } catch (_e) {
-                // Receiving end may not exist if animation window is closed
-            }
+            audioChannel.postMessage({
+                target: messageTarget.animation,
+                action: messageAction.updateAudioData,
+                audioData: {
+                    timeByteArray: butterChurnDataArray,
+                    timeByteArrayLeft: butterChurnDataArrayL,
+                    timeByteArrayRight: butterChurnDataArrayR,
+                    timestamp: captureTimestamp,
+                },
+            });
         }
 
         // Dynamic capture rate - matches render FPS
+        captureScheduledAt = performance.now();
         captureTimeoutId = setTimeout(updateAudioDataEvent, captureInterval);
     };
+    captureTick = updateAudioDataEvent;
 
     updateAudioDataEvent();
 }
