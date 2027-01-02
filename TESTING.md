@@ -65,8 +65,36 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 ## What cannot be tested this way
 
 - **Real tab capture**: dispatching `chrome.action.onClicked` from the test does not grant the activeTab invocation `chrome.tabCapture.getMediaStreamId()` needs, so tab streams never start. Microphone capture works with Chromium's fake device.
+- **Service-worker idle**: Playwright attaches DevTools to every service worker, and a worker with DevTools attached never idles. Checked by a local script instead (next section).
 - **Looks**: the suite checks that scenes draw and react, not that they look right.
 - **Partial scene settings**: an app hazard, not covered. `SceneManager.setScene` skips `updateSettings()` for `{}` (WebGL scenes then draw black); `SceneManager.updateSettings` passes `{}` or a partial object on as the scene's whole settings, leaving fields undefined; a stored preset missing a field throws in dat.gui. Tests send full settings, as the settings UI does.
+
+## Service-worker idle check (local, Linux)
+
+Chrome stops an idle extension service worker after about 30 s, and background keeps the capture state in memory. `scripts/sw-idle-check.mjs` launches Chrome for Testing itself on a private Xvfb display with openbox, and never attaches to the worker:
+
+```bash
+pnpm run build
+nix develop --command nix shell nixpkgs#xvfb nixpkgs#openbox nixpkgs#xdotool nixpkgs#wmctrl nixpkgs#xprop \
+    --command nice -n19 node scripts/sw-idle-check.mjs     # ~11 min; --ext <dir> for another build
+```
+
+It presses Ctrl+Q (xdotool) on a tab playing a tone, which starts a tab capture, keeps the visualizer window visible for `--visible` seconds (default 300), minimized for `--minimized` seconds (default 300), then closes it through the window manager. It prints a timeline and `RESULT: PASS`, or `FAIL` (exit 1) when, while the window is open:
+
+- the worker leaves `/json/list` (polled every 250 ms) or restarts;
+- one 5 s audio poll of the window counts no frames, or no frames with sound (`--silent`, a tab playing silence, skips the sound check);
+- the minimized window is not hidden (`document.visibilityState`);
+- a `Target.getTargets` check (every 2 s while the worker runs) shows a DevTools client on the worker;
+- any of these polls failed, or ran too rarely for the phase's length;
+
+or when capture (`chrome.tabCapture.getCapturedTabs()`, read from the options page in a background tab) never became active, or is still active 10 s after the close. Exit 2 means no verdict: bad arguments, no build, a missing tool, or a harness error.
+
+The tone plays to ALSA's null device, not your speakers. `--json <file>` saves the timeline.
+
+- While the window is visible, the sandbox's FPS report (every 2 s, forwarded over `chrome.runtime`) keeps the worker awake by itself. Only the minimized phase tests a keep-alive.
+- A dead worker does not always leave capture running: closing the window after a worker restart still stops it (`stopCaptureIfNoVisualizer`).
+- Tab capture only; the microphone source is not covered.
+- Run so far on Chrome for Testing 159 (the flake's) on Linux only. Branded Chrome, Windows and macOS are not covered.
 
 ## Retries and failure artifacts
 
