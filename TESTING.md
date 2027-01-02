@@ -66,9 +66,13 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 
 A second config, `playwright.real.config.ts`, runs tests that start capture the way a user does. CI runs them in the non-required **Real Chrome** workflow; on pull requests each test runs 5 times (flake burn-in).
 
+The tests play sound. This runs them on a private Xvfb display with Chrome cut off from PulseAudio/PipeWire (an empty `XDG_RUNTIME_DIR`), so no window opens on your desktop and nothing plays. Needs `xvfb-run` (Ubuntu: `xvfb`; Nix: `nix shell nixpkgs#xvfb-run`):
+
 ```bash
 pnpm run build
-nix develop --command npx playwright test -c playwright.real.config.ts
+env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develop --command \
+  xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+  npx playwright test -c playwright.real.config.ts
 ```
 
 - **Icon click**: CDP `Extensions.triggerAction` on the page's tab target (needs `--enable-unsafe-extension-debugging`). Chrome grants activeTab and fires `action.onClicked`, as for a real click.
@@ -76,16 +80,16 @@ nix develop --command npx playwright test -c playwright.real.config.ts
 - **Audio**: the test serves pages that play a sine (440 Hz, 1000 Hz). A test passes only if the scene receives that tone: its loudest frequency bin is within 2 bins of the tone's.
 - **Capture state**: `chrome.tabCapture.getCapturedTabs()` from the service worker.
 - Each test launches its own browser. Service-worker and offscreen errors fail the test; none are allowed.
+- **Decoy tab**: the icon and Ctrl+Q tests first open another tab playing 1000 Hz. Offscreen's stream recovery captures the first audible tab it finds, so without the decoy a build that never captured the clicked tab would still pass.
 - **Microphone**: Chrome's fake capture device plays a WAV the test writes (1000 Hz) as the microphone (`--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav>`). The mic permission is granted, then revoked, with CDP `Browser.setPermission` (held by one CDP session: CDP drops the override when the session detaches). Don't add `--use-fake-ui-for-media-stream`: with it, tab capture silently captures nothing.
 - **Minimize** (Linux only): the test launches Chrome itself and attaches with `connectOverCDP({ noDefaults: true })`, and starts openbox on its display. Under `launchPersistentContext`, Playwright's flags and focus emulation keep a minimized window rendering. Opt-in with `REAL_CHROME_OPENBOX=1`, only on a private Xvfb: on a desktop display openbox would take over window management. Locally: `nix shell --inputs-from . nixpkgs#openbox`.
-- The tests play sound. Locally, run them under Xvfb with `XDG_RUNTIME_DIR` pointing at an empty directory, so Chrome cannot reach PulseAudio/PipeWire.
 
 | Test | Fails when |
 |------|-----------|
-| icon click captures the tab | the tone does not reach the scene, the tab is not `active` in `getCapturedTabs`, a notice shows, or closing the visualizer leaves the tab captured |
+| icon click captures the clicked tab | the clicked tab's 440 Hz does not reach the scene (the decoy's 1000 Hz does not count), anything but the clicked tab is captured, a notice shows, or closing the visualizer leaves it captured |
 | icon click on another tab moves the capture | the second tab's tone does not reach the scene, the first tab stays captured, or a second visualizer window opens |
-| closing the captured tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving |
-| Ctrl+Q shortcut | the shortcut does not open the visualizer or capture the tab |
+| closing the captured tab, then an icon click on another tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving; then the click does not capture the other tab, its tone does not reach the scene, the notice stays, or a second window opens |
+| Ctrl+Q shortcut | the shortcut does not open the visualizer, or it captures anything but the tab it was pressed in (decoy as above) |
 | picking Microphone | the WAV's tone does not reach the scene, or the tab stays captured |
 | revoking the mic permission | no "Microphone / system audio stopped" notice, the dropdown stays on Microphone, or audio keeps arriving. Stands in for an unplug; a real unplug was not tried (it can end the track another way, or not at all when the OS switches inputs) |
 | minimized visualizer | it keeps rendering (rAF or 2D draw calls) or stays visible while minimized, the capture stops, or an icon click does not bring it back rendering. On openbox focusing a window also restores it, so this does not check background's own restore step |

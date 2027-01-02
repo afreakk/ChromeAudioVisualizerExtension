@@ -112,9 +112,19 @@ export async function launchWithExtension(extraArgs: string[] = []): Promise<Ext
         // Real window sizes, no viewport emulation
         viewport: null,
         args: [...extensionArgs(), ...extraArgs],
+        // Cross-OS workflow (as in tests/extension.spec.ts): launch without Playwright's
+        // --enable-unsafe-swiftshader, as users' Chrome runs, so a GPU-less Windows runner renders
+        // WebGL with WARP instead of SwiftShader
+        ignoreDefaultArgs:
+            process.env.E2E_DROP_UNSAFE_SWIFTSHADER === '1' ? ['--enable-unsafe-swiftshader'] : undefined,
     });
-    await ctx.addInitScript(startOnScene, START_SCENE);
-    return { ctx, ...(await findExtension(ctx)) };
+    try {
+        await ctx.addInitScript(startOnScene, START_SCENE);
+        return { ctx, ...(await findExtension(ctx)) };
+    } catch (error) {
+        await ctx.close().catch(() => {});
+        throw error;
+    }
 }
 
 /** Ids of the tabs in normal browser windows. Tab URLs and titles need the "tabs" permission, which
