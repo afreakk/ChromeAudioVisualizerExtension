@@ -30,7 +30,8 @@ import {
 const RELEASES = ['v12.2.2', 'v12.2.3', 'v12.2.4'];
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const releaseBuild = (tag: string) => path.join(REPO, 'node_modules/.cache/release-builds', tag);
+/** Tag -> its build directory, filled in beforeAll */
+const releaseBuilds = new Map<string, string>();
 
 // The user's state, set through the old version's panel
 const MY_BUTTERCHURN = 'My Butterchurn';
@@ -175,7 +176,11 @@ test.beforeAll(async () => {
     // First run: builds each release (pnpm install + build, ~1 min each); later runs use the cache
     test.setTimeout(RELEASES.length * 300_000);
     for (const tag of RELEASES) {
-        execFileSync('bash', [path.join(REPO, 'scripts/build-release-tag.sh'), tag], { cwd: REPO, stdio: 'inherit' });
+        const out = execFileSync('bash', [path.join(REPO, 'scripts/build-release-tag.sh'), tag], {
+            cwd: REPO,
+            stdio: ['ignore', 'pipe', 'inherit'],
+        });
+        releaseBuilds.set(tag, out.toString().trim());
     }
     tones = await startToneServer();
 });
@@ -198,16 +203,15 @@ for (const tag of RELEASES) {
         const launch = () => launchWithExtension([], { extensionPath, userDataDir, startScene: null });
         const manifestVersion = (dir: string) =>
             JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).version as string;
+        const releaseBuild = releaseBuilds.get(tag) as string;
         let b: ExtensionBrowser | undefined;
         try {
             // --- The old version: a user sets things up through its panel ---------------------------
-            install(releaseBuild(tag));
+            install(releaseBuild);
             b = await launch();
             const oldId = b.extensionId;
             const oldSw = await b.sw();
-            expect(await oldSw.evaluate(() => chrome.runtime.getManifest().version)).toBe(
-                manifestVersion(releaseBuild(tag)),
-            );
+            expect(await oldSw.evaluate(() => chrome.runtime.getManifest().version)).toBe(tag.slice(1));
             let tone = await openTonePage(b, tones, 440, b.ctx.pages()[0]);
             let visualizer = await waitForVisualizer(b, () => clickIcon(b as ExtensionBrowser, tone.page));
             let panel = visualizer.frameLocator('#theFrame');
@@ -273,7 +277,7 @@ for (const tag of RELEASES) {
             expect(await sw.evaluate(() => chrome.runtime.getManifest().version)).toBe(manifestVersion(EXTENSION_PATH));
             const newBackground = fs.readFileSync(path.join(EXTENSION_PATH, 'background.js'), 'utf8');
             expect(newBackground, 'this build differs from the release').not.toBe(
-                fs.readFileSync(path.join(releaseBuild(tag), 'background.js'), 'utf8'),
+                fs.readFileSync(path.join(releaseBuild, 'background.js'), 'utf8'),
             );
             expect((await runningBackgroundScript(b)) === newBackground, 'worker runs the new background.js').toBe(
                 true,
