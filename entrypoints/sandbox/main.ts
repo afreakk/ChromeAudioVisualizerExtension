@@ -58,6 +58,14 @@ function sceneSwitched(sceneName: string) {
     clearTimeout(contextLossRebuildTimer);
     contextLossRebuildTimer = undefined;
     contextLossRebuilt = false;
+    restartFpsMeasurement();
+}
+
+// Measure the new scene's frame rate, not the old one's: drop old frames and the frame interval
+// that spans the scene build
+function restartFpsMeasurement() {
+    frameTimes.length = 0;
+    lastFrameTime = Number.POSITIVE_INFINITY;
 }
 
 // Consolidated message listener - handles all postMessage events
@@ -127,6 +135,7 @@ window.addEventListener('message', (message: MessageEvent<GenericEvent>) => {
         case messageAction.updateAudioData: {
             const audioDataMessage = message as MessageEvent<AudioDataEvent>;
             sceneManager.updateAudioData(audioDataMessage.data.audioData);
+            keepLowAudioRate();
             break;
         }
 
@@ -291,6 +300,7 @@ document.addEventListener(
 function rebuildAfterContextLoss() {
     const createScene = currentSceneName ? sceneFactoryMap.get(currentSceneName) : undefined;
     if (!createScene) return;
+    restartFpsMeasurement();
     // Current settings, so Butterchurn keeps its preset (preset cycling updates settings.preset in place)
     sceneManager.setScene(createScene(), sceneManager.currentSettings);
 }
@@ -366,10 +376,47 @@ const RENDER_ERROR_LOG_INTERVAL_MS = 5000;
 let lastRenderErrorLogTime = -Infinity;
 let lastRenderError = '';
 
+// rAF stops while the window is minimized, hidden or occluded: then ask offscreen for audio once a
+// second instead of at the frame rate, and for the real rate again on the first rendered frame.
+let lastRenderAt = performance.now();
+let lowRateRequested = false;
+let lowRateRequestedAt = 0;
+let lastAudioAt = 0;
+function postFps(fps: number) {
+    window.sandboxEventMessageHolder?.source?.postMessage(
+        new SetFpsEvent(messageTarget.offscreen, messageAction.setFps, fps).toMessage(),
+        { targetOrigin: window.sandboxEventMessageHolder.origin },
+    );
+}
+function requestLowRate() {
+    lowRateRequested = true;
+    lowRateRequestedAt = performance.now();
+    postFps(1);
+}
+setInterval(() => {
+    if (!lowRateRequested && performance.now() - lastRenderAt > 1000 && window.sandboxEventMessageHolder?.source) {
+        requestLowRate();
+    }
+}, 500);
+// Offscreen goes back to full rate on every stop-stream, so a capture restart (source switch) while
+// nothing renders brings fast audio again: ask for 1 Hz once more (at most once a second). Only while
+// no frame renders; the first frame asks for the real rate, as above.
+function keepLowAudioRate() {
+    const now = performance.now();
+    const gap = now - lastAudioAt;
+    lastAudioAt = now;
+    if (lowRateRequested && gap < 500 && now - lowRateRequestedAt > 1000) requestLowRate();
+}
+
 function render() {
     // Re-arm first so nothing thrown below can stop the loop
     requestAnimationFrame(render);
     const currentFrameTime = performance.now();
+    lastRenderAt = currentFrameTime;
+    if (lowRateRequested) {
+        lowRateRequested = false;
+        postFps(Math.max(30, Math.min(120, currentFps || 60)));
+    }
     try {
         sceneManager.renderScene();
     } catch (error) {
@@ -389,9 +436,9 @@ function render() {
     const frameTime = currentFrameTime - lastFrameTime;
     lastFrameTime = currentFrameTime;
 
-    // Track frame times (skip first frame which might be inaccurate)
-    if (frameTime > 0 && frameTime < 100) {
-        // Sanity check: frame time should be 0-100ms
+    // Track frame times. Slow frames count too, so a machine rendering under 10 fps still reports its
+    // rate. Leave out gaps of 1 s or more (the window was hidden, or a stall).
+    if (frameTime > 0 && frameTime < 1000) {
         frameTimes.push(frameTime);
         if (frameTimes.length > MAX_FRAME_SAMPLES) {
             frameTimes.shift();
@@ -402,8 +449,12 @@ function render() {
     const now = Date.now();
     if (now - lastFpsUpdate >= FPS_UPDATE_INTERVAL && frameTimes.length >= 30) {
         try {
-            // Calculate average frame time from recent frames
-            const avgFrameTime = frameTimes.reduce((a, b) => a + b, 0) / frameTimes.length;
+            // Average frame time from recent frames, leaving out the slowest and fastest 10%, so one
+            // hitch (e.g. a shader compile on a Butterchurn preset change) does not lower the rate
+            const sorted = [...frameTimes].sort((a, b) => a - b);
+            const trim = Math.floor(sorted.length / 10);
+            const kept = sorted.slice(trim, sorted.length - trim);
+            const avgFrameTime = kept.reduce((a, b) => a + b, 0) / kept.length;
             const fps = Math.round(1000 / avgFrameTime);
             currentFps = fps;
 
