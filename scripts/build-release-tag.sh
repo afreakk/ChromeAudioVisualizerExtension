@@ -20,8 +20,17 @@ fi
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
 git -C "$repo" archive "$tag" | tar -x -C "$src"
+# Tags before 12.2.4 have no packageManager pin: build them with the pnpm this repo pins. (In CI,
+# pnpm/action-setup's launcher is pnpm 11 and only switches versions on a pin; pnpm 11 fails the
+# install on the old lockfiles' unapproved build scripts.)
+if [ -z "$(jq -r '.packageManager // empty' "$src/package.json")" ]; then
+    jq --arg pm "$(jq -r .packageManager "$repo/package.json")" '.packageManager = $pm' \
+        "$src/package.json" > "$src/package.json.pinned"
+    mv "$src/package.json.pinned" "$src/package.json"
+fi
 (
     cd "$src"
+    echo "$tag: pnpm $(pnpm --version)"
     pnpm install --frozen-lockfile
     pnpm run build
 )
