@@ -1,0 +1,130 @@
+name: Cross-OS
+# Not a required check. Runs the built extension on GitHub's Windows and macOS runners, which have no
+# real GPU: Windows renders with WARP (software Direct3D), macOS with the VM's virtual Metal GPU.
+# Browser: Playwright's bundled Chromium (Chrome for Testing build), because branded Chrome 137+
+# ignores --load-extension. How to read the results: TESTING.md, "Cross-OS workflow".
+on:
+  schedule:
+    - cron: '17 3 * * *' # nightly, 03:17 UTC
+  push:
+    tags: ['v*']
+    branches: ['release/**']
+  workflow_dispatch:
+  # PRs that change the extension or this workflow's harness run the smoke (the full suite is nightly/manual).
+  pull_request:
+    paths:
+      - .github/workflows/cross-os.yml
+      - playwright.crossos.config.ts
+      - crossos/**
+      - entrypoints/**
+      - src/**
+      - package.json
+      - pnpm-lock.yaml
+      - wxt.config.*
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # pnpm version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build extension
+        run: pnpm run build
+      # The Chromium that matches the pinned @playwright/test (Nix provides it on Linux CI).
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --no-shell chromium
+      - name: GPU info (chrome://gpu, browser version, command line)
+        run: node crossos/gpu-dump.mjs crossos-results/gpu | tee -a "$GITHUB_STEP_SUMMARY"
+      # Step timeout below the job timeout so a hang fails the step and the upload still runs.
+      # Without Playwright's --enable-unsafe-swiftshader, as users run: Windows then renders WebGL with WARP
+      # (with the flag it uses SwiftShader); macOS uses its Metal device either way. WARP reads WebGL back
+      # slower, so the sweep's per-scene hang timeouts are doubled.
+      - name: Smoke (extension loads, window opens, every scene with synthetic audio)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        env:
+          E2E_DROP_UNSAFE_SWIFTSHADER: '1'
+          E2E_SCENE_TIMEOUT_SCALE: '2'
+        run: pnpm exec playwright test --config playwright.crossos.config.ts --forbid-only
+      - name: Summary
+        if: always()
+        run: node crossos/report-summary.mjs crossos-results/smoke.json "Smoke (${{ matrix.os }})" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: smoke-${{ matrix.os }}-${{ github.run_attempt }}
+          path: crossos-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The whole Linux E2E suite, unchanged (Playwright's default flags), on Windows and macOS. Informational:
+  # OS differences fail here without failing the workflow; the job summary lists counts and first error lines.
+  # Nightly and manual only (~15-20 min per OS); PRs and release pushes get the smoke.
+  full-suite:
+    name: full suite (${{ matrix.os }}, informational)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build extension
+        run: pnpm run build
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --no-shell chromium
+      - name: Full E2E suite
+        timeout-minutes: 50
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ github.workspace }}/crossos-results/full-suite.json
+        run: pnpm exec playwright test --forbid-only --reporter=list,json
+      - name: Summary
+        if: always()
+        run: node crossos/report-summary.mjs crossos-results/full-suite.json "Full suite (${{ matrix.os }})" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: full-suite-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            crossos-results/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14

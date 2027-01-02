@@ -25,9 +25,14 @@ const PER_SCENE_TIMEOUT = 30_000;
 // slow runner, and up to 5 reads while a dark preset blends in. Its step took up to 35 s in 10 CI
 // runs, so it gets 90 s before it counts as hung.
 const BUTTERCHURN_TIMEOUT = 90_000;
+// Cross-OS workflow only (unset on Linux CI): WARP on a GPU-less Windows runner reads WebGL back slower than
+// SwiftShader; DancingHorizon's step took 30-31 s there while the scene rendered at ~25 fps.
+const requestedScale = Number(process.env.E2E_SCENE_TIMEOUT_SCALE);
+// Only ever lengthens the timeouts: unset, junk, or values below 1 keep the Linux CI timeouts.
+const SCENE_TIMEOUT_SCALE = Number.isFinite(requestedScale) && requestedScale >= 1 ? requestedScale : 1;
 
 function sceneTimeout(sceneName: string): number {
-    return sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT;
+    return (sceneName === sceneNames.Butterchurn ? BUTTERCHURN_TIMEOUT : PER_SCENE_TIMEOUT) * SCENE_TIMEOUT_SCALE;
 }
 
 /** Run an async function with a timeout. Rejects with 'timed out' if exceeded; the abandoned call's
@@ -577,6 +582,10 @@ test.beforeAll(async () => {
             '--no-first-run',
             '--disable-default-apps',
         ],
+        // Cross-OS workflow only (unset on Linux CI): launch without Playwright's --enable-unsafe-swiftshader, as
+        // users' Chrome runs, so a GPU-less Windows runner renders WebGL with WARP instead of SwiftShader.
+        ignoreDefaultArgs:
+            process.env.E2E_DROP_UNSAFE_SWIFTSHADER === '1' ? ['--enable-unsafe-swiftshader'] : undefined,
     });
     await context.addInitScript(instrumentGetContext);
     initialPages.set(context, new Set(context.pages()));
