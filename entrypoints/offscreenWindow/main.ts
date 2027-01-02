@@ -60,6 +60,10 @@ let lastCaptureSource: captureSource = captureSource.tab;
 let captureInterval = 17; // Default 60fps (1000/60 ≈ 17ms)
 let targetFps = 60;
 let captureTimeoutId: ReturnType<typeof setTimeout> | null = null;
+// Bumped by every startStream and stop-stream message: only the newest capture loop may keep running.
+// clearTimeout cannot cancel a loop whose tick is awaiting getUserMedia (the retry path in startStream).
+// Not bumped in stopStream(): that retry path calls it on its own, still current, loop.
+let loopGeneration = 0;
 
 // Stream recovery backoff
 const MAX_STREAM_RETRIES = 5;
@@ -169,6 +173,7 @@ chrome.runtime.onMessage.addListener((message: GenericEvent | StartStreamEvent |
             // initiate-stream next). Forget the source so the next window's startStream can't
             // reopen the mic through the retry and recovery paths: each window starts on Tab.
             lastCaptureSource = captureSource.tab;
+            loopGeneration++;
             stopStream();
             break;
         }
@@ -291,6 +296,7 @@ async function initiateStream(streamId: string, streamSource: captureSource) {
 }
 
 async function startStream() {
+    const generation = ++loopGeneration;
     // Clear any existing capture loop before starting a new one
     if (captureTimeoutId !== null) {
         clearTimeout(captureTimeoutId);
@@ -298,6 +304,7 @@ async function startStream() {
     }
 
     const updateAudioDataEvent = async () => {
+        if (generation !== loopGeneration) return; // a newer loop (or a stop) took over
         if (!window.captureIsActive) {
             const savedStreamId = initiateStreamId;
             const savedSource = lastCaptureSource;
@@ -314,6 +321,7 @@ async function startStream() {
                 scheduleRecovery();
                 return;
             }
+            if (generation !== loopGeneration) return; // superseded while getUserMedia ran
         }
         const captureTimestamp = Date.now(); // Capture timestamp as early as possible (using Date.now() for cross-context synchronization)
 
