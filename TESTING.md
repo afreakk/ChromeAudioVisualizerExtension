@@ -62,9 +62,36 @@ All tests live in `tests/extension.spec.ts` and share one persistent Chromium co
 | Toggle Fullscreen | clicking the button does not put the action-opened window in fullscreen and take it out again (the click goes through the offscreen document, so it also fails when that document drops the message) |
 | second action click (8) | a click while the window is open opens another window instead of focusing it, a double click opens two windows, a click on another tab (silent or not) does not move a Tab capture there, a click on the captured tab asks for a new stream, a tab that cannot be captured (chrome://) stops the running capture or leaves the click/restart guard stuck, a click switches capture in Microphone mode or while a restart is in flight, or after a service-worker restart a click (the first or a later one) opens a second window or starts a capture while the source is unknown, or closing the visualizer leaves the pop-out open or the capture running |
 
+## Real-Chrome tests (`tests/real/`)
+
+A second config, `playwright.real.config.ts`, runs tests that start capture the way a user does. CI runs them in the non-required **Real Chrome** workflow; on pull requests each test runs 5 times (flake burn-in).
+
+The tests play sound. This runs them on a private Xvfb display with Chrome cut off from PulseAudio/PipeWire (an empty `XDG_RUNTIME_DIR`), so no window opens on your desktop and nothing plays. Needs `xvfb-run` (Ubuntu: `xvfb`; Nix: `nix shell nixpkgs#xvfb-run`):
+
+```bash
+pnpm run build
+env -u WAYLAND_DISPLAY -u PULSE_SERVER XDG_RUNTIME_DIR="$(mktemp -d)" nix develop --command \
+  xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" \
+  npx playwright test -c playwright.real.config.ts
+```
+
+- **Icon click**: CDP `Extensions.triggerAction` on the page's tab target (needs `--enable-unsafe-extension-debugging`). Chrome grants activeTab and fires `action.onClicked`, as for a real click.
+- **Ctrl+Q**: a raw CDP `Input.dispatchKeyEvent` with `nativeVirtualKeyCode` set. Playwright's `keyboard.press` does not trigger extension shortcuts.
+- **Audio**: the test serves pages that play a sine (440 Hz, 1000 Hz). A test passes only if the scene receives that tone: its loudest frequency bin is within 2 bins of the tone's.
+- **Capture state**: `chrome.tabCapture.getCapturedTabs()` from the service worker.
+- Each test launches its own browser. Service-worker and offscreen errors fail the test; none are allowed.
+- **Decoy tab**: the icon and Ctrl+Q tests first open another tab playing 1000 Hz. Offscreen's stream recovery captures the first audible tab it finds, so without the decoy a build that never captured the clicked tab would still pass.
+
+| Test | Fails when |
+|------|-----------|
+| icon click captures the clicked tab | the clicked tab's 440 Hz does not reach the scene (the decoy's 1000 Hz does not count), anything but the clicked tab is captured, a notice shows, or closing the visualizer leaves it captured |
+| icon click on another tab moves the capture | the second tab's tone does not reach the scene, the first tab stays captured, or a second visualizer window opens |
+| closing the captured tab, then an icon click on another tab | the "captured tab was closed" notice does not show, a capture stays live, or audio keeps arriving; then the click does not capture the other tab, its tone does not reach the scene, the notice stays, or a second window opens |
+| Ctrl+Q shortcut | the shortcut does not open the visualizer, or it captures anything but the tab it was pressed in (decoy as above) |
+
 ## What cannot be tested this way
 
-- **Real tab capture**: dispatching `chrome.action.onClicked` from the test does not grant the activeTab invocation `chrome.tabCapture.getMediaStreamId()` needs, so tab streams never start. Microphone capture works with Chromium's fake device.
+- **Real tab capture** (in `tests/extension.spec.ts`): dispatching `chrome.action.onClicked` from the test does not grant the activeTab invocation `chrome.tabCapture.getMediaStreamId()` needs, so tab streams never start. The real-Chrome tests above cover it. Microphone capture works with Chromium's fake device.
 - **Looks**: the suite checks that scenes draw and react, not that they look right.
 - **Partial scene settings**: an app hazard, not covered. `SceneManager.setScene` skips `updateSettings()` for `{}` (WebGL scenes then draw black); `SceneManager.updateSettings` passes `{}` or a partial object on as the scene's whole settings, leaving fields undefined; a stored preset missing a field throws in dat.gui. Tests send full settings, as the settings UI does.
 
