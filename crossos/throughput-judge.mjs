@@ -6,7 +6,9 @@
 //   anchor     optional fixed older release (v12.2.4), so small drops cannot add up across releases. Judged only for
 //              a drop in fresh-audio frames/s; missing scenes and canvas counts only warn (scenes may change on purpose)
 // Sessions carry round 'main' (3 per build), 'extra' (2 more per build, only when main failed) or 'warmup' (ignored).
-// A failure counts only if the same failure (reference, kind, metric) shows in main and in the median of all sessions.
+// With extra sessions the verdict is the median of all 5. A scene that failed in main fails only if the median of all 5
+// fails the same check (reference, kind, metric); a scene that passed in main fails on any check all 5 fail (12.3.0's
+// Butterchurn starved only from the third session on).
 
 // Noise on windows-latest (WARP, 1920x1080, 2027-01-02, 21 scenes per job): v12.2.4 against itself 0.96-1.07 in both
 // metrics (3 jobs); earlier on a 1024x768 screen heavy scenes ranged 0.81-1.07, light ones 0.97-1.03. 12.3.0 fell to
@@ -168,21 +170,20 @@ export function judge(sessions, { expectBackend = '' } = {}) {
             const all = hasExtra ? relative(rowsOf, scene, ref, ALL) : null;
             const shown = all ?? main;
             let verdict = 'ok';
-            if (main.fails.length) {
-                remeasure = true;
-                if (!all) {
+            if (main.fails.length) remeasure = true;
+            if (!all) {
+                if (main.fails.length) verdict = 'FAIL';
+                for (const f of main.fails) problems.push({ kind: f.kind, text: `${scene}: ${f.text} (3 sessions each, no extra sessions)` });
+            } else {
+                const mainKeys = new Set(main.fails.map((f) => f.key));
+                const held = all.fails.filter((f) => !main.fails.length || mainKeys.has(f.key));
+                if (held.length) {
                     verdict = 'FAIL';
-                    for (const f of main.fails) problems.push({ kind: f.kind, text: `${scene}: ${f.text} (3 sessions each, no extra sessions)` });
-                } else {
-                    const mainKeys = new Set(main.fails.map((f) => f.key));
-                    const held = all.fails.filter((f) => mainKeys.has(f.key));
-                    if (held.length) {
-                        verdict = 'FAIL';
-                        for (const f of held) problems.push({ kind: f.kind, text: `${scene}: ${f.text} (median of all sessions; failed in the first 3 too)` });
-                    } else {
-                        verdict = 'warn';
-                        warnings.push(`${scene}: ${main.fails.map((f) => f.text).join('; ')} in the first 3 sessions, not over all of them`);
-                    }
+                    const note = main.fails.length ? 'median of all 5 sessions, as in the first 3' : 'median of all 5 sessions; passed in the first 3';
+                    for (const f of held) problems.push({ kind: f.kind, text: `${scene}: ${f.text} (${note})` });
+                } else if (main.fails.length) {
+                    verdict = 'warn';
+                    warnings.push(`${scene}: ${main.fails.map((f) => f.text).join('; ')} in the first 3 sessions, not over all 5`);
                 }
             }
             if (shown.warns.length) {
