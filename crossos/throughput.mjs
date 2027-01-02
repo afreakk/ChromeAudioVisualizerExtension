@@ -4,23 +4,33 @@
 // the offscreen document's capture loop, and audio reached the scene ~3x less often.
 //
 // One session = one fresh browser profile, one build: open the visualizer the way the toolbar button does, switch
-// capture to the (fake) microphone, then pick every scene in the settings UI and count audio frames for DUR ms.
-// Sessions alternate builds (A B B A A B ...) so drift on the runner hits both.
+// capture to the (fake) microphone, then pick every scene in the settings UI and measure for DUR ms, in the frame the
+// scene renders in: distinct audio frames/s, render fps (distinct requestAnimationFrame timestamps) and rendered frames
+// that had fresh audio. One short warm-up session (discarded), then the builds strictly alternate (A B A B ...), then
+// the scenes that failed (crossos/throughput-judge.mjs) are measured once more in every build.
 //
-// Env: BUILDS="baseline=<.output/chrome-mv3 dir>,candidate=<dir>"  REPS (3)  DUR ms (5000)  SETTLE ms (6000)
-//      SCENES (comma list, default: every scene in the dropdown)  OUTDIR (crossos-results/throughput)
+// Env: BUILDS="baseline=<chrome-mv3 dir>,candidate=<dir>[,anchor=<dir>]" (names: crossos/throughput-judge.mjs)
+//      REPS (3)  DUR ms (5000)  SETTLE ms (6000)  SCENES (comma list, default: every scene in the dropdown)
+//      OUTDIR (crossos-results/throughput)  EXPECT_BACKEND (passed to the judge for the re-measure decision)
 //      KEEP_UNSAFE_SWIFTSHADER=1 keeps Playwright's --enable-unsafe-swiftshader (default: dropped, as users run)
-// Writes <OUTDIR>/sessions.json (and one JSON per session). crossos/throughput-compare.mjs judges it.
+//      USER_FLAGS=1 also drops Playwright's background-throttling and field-trial switches
+//      BUSY="<build>:<ms>[:<scene>,...]" busy-waits <ms> per rendered frame in those scenes of that build (a test
+//      of the guard itself: a slower render loop)
+// Writes <OUTDIR>/sessions.json (and one JSON per session). crossos/throughput-compare.mjs prints the verdict.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
+import { judge } from './throughput-judge.mjs';
 
 const OUTDIR = path.resolve(process.env.OUTDIR || 'crossos-results/throughput');
 const BUILDS = (process.env.BUILDS || '').split(',').filter(Boolean).map((b) => {
     const i = b.indexOf('=');
-    return { name: b.slice(0, i), ext: path.resolve(b.slice(i + 1)) };
+    const ext = path.resolve(b.slice(i + 1));
+    // crossos/prepare-build.sh notes next to the build where it came from (release zip or source at a commit).
+    const note = path.join(ext, '..', 'source.txt');
+    return { name: b.slice(0, i), ext, source: fs.existsSync(note) ? fs.readFileSync(note, 'utf8').trim() : undefined };
 });
 const REPS = +(process.env.REPS || 3);
 const DUR = +(process.env.DUR || 5000);
@@ -28,6 +38,14 @@ const DUR = +(process.env.DUR || 5000);
 // by it, so a scene needs a few seconds after the switch before its audio rate is steady.
 const SETTLE = +(process.env.SETTLE || 6000);
 const ONLY = (process.env.SCENES || '').split(',').filter(Boolean);
+const [busyBuild, busyMs, busyScenes] = (process.env.BUSY || '').split(':');
+const BUSY = busyBuild ? { build: busyBuild, ms: +busyMs, scenes: (busyScenes || '').split(',').filter(Boolean) } : null;
+// Playwright switches a user's Chrome does not have, which keep a hidden or occluded window at full speed.
+const USER_FLAGS = ['--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-field-trial-config'];
+const ignoreDefaultArgs = [
+    ...(process.env.KEEP_UNSAFE_SWIFTSHADER === '1' ? [] : ['--enable-unsafe-swiftshader']),
+    ...(process.env.USER_FLAGS === '1' ? USER_FLAGS : []),
+];
 // Butterchurn picks a random preset per build; measure one fixed preset, cycling off, no blending.
 const BUTTERCHURN_PRESET = process.env.BUTTERCHURN_PRESET || '_Geiss - Artifact 01';
 const playwrightVersion = createRequire(import.meta.url)('@playwright/test/package.json').version;
@@ -40,21 +58,42 @@ const q = (a, p) => {
 if (BUILDS.length === 0) throw new Error('set BUILDS="name=<dir>,name=<dir>"');
 fs.mkdirSync(OUTDIR, { recursive: true });
 
-// Runs in every frame of every extension page, the sandbox iframe included: counts rAF callbacks and audio frames
-// arriving over chrome.runtime ('rt', animation window) or postMessage ('pm', the sandbox relay in 12.2.x).
+// Runs in every frame of every extension page, the sandbox iframe included. Counts rAF callbacks, rendered frames
+// (distinct rAF timestamps: every callback of one frame gets the same one), rendered frames that had a newer audio
+// frame than the previous one, and audio frames arriving over chrome.runtime ('rt', animation window) or postMessage
+// ('pm', the sandbox relay in 12.2.x).
 const initScript = () => {
     if (!location.href.startsWith('chrome-extension://')) return;
     const W = window;
     if (W.__m) return; // once per document
-    W.__m = { raf: 0, audio: { rt: [], pm: [] } };
+    W.__m = { raf: 0, frames: 0, fresh: 0, busyMs: 0, audio: { rt: [], pm: [] } };
+    let lastT = null;
+    let newest = -Infinity;
+    let newestAtLastFrame = -Infinity;
     const origRAF = W.requestAnimationFrame.bind(W);
     W.requestAnimationFrame = (cb) =>
         origRAF((t) => {
-            W.__m.raf++;
+            const m = W.__m;
+            m.raf++;
+            if (t !== lastT) {
+                lastT = t;
+                m.frames++;
+                if (newest > newestAtLastFrame) {
+                    m.fresh++;
+                    newestAtLastFrame = newest;
+                }
+                if (m.busyMs > 0) {
+                    const end = performance.now() + m.busyMs;
+                    while (performance.now() < end) {}
+                }
+            }
             cb(t);
         });
     const record = (kind, m) => {
-        if (m && m.action === 'update-audio-data' && m.audioData) W.__m.audio[kind].push(m.audioData.timestamp, Date.now());
+        if (m && m.action === 'update-audio-data' && m.audioData) {
+            W.__m.audio[kind].push(m.audioData.timestamp, Date.now());
+            if (m.audioData.timestamp > newest) newest = m.audioData.timestamp;
+        }
     };
     try {
         W.chrome?.runtime?.onMessage?.addListener((m) => {
@@ -99,9 +138,9 @@ const fixButterchurnPreset = (ui) =>
         if (blend) { blend.value = '0'; blend.dispatchEvent(new Event('change')); blend.dispatchEvent(new Event('blur')); }
         out.blend = blend ? blend.value : 'none';
         const sel = find(['preset']);
-        if (sel) {
-            const preset = [...sel.options].some((o) => o.value === arg) ? arg : sel.options[0]?.value;
-            sel.value = preset;
+        out.found = !!sel && [...sel.options].some((o) => o.value === arg);
+        if (out.found) {
+            sel.value = arg;
             sel.dispatchEvent(new Event('change'));
         }
         out.preset = sel ? sel.value : 'none';
@@ -109,9 +148,12 @@ const fixButterchurnPreset = (ui) =>
         BUTTERCHURN_PRESET,
     );
 
-async function session(build, rep) {
+const setBusy = (page, ms) =>
+    Promise.all(page.frames().map((f) => f.evaluate((v) => window.__m && (window.__m.busyMs = v), ms).catch(() => {})));
+
+async function session(build, rep, { round = 'main', only = ONLY, settle = SETTLE, dur = DUR } = {}) {
     const udd = fs.mkdtempSync(path.join(os.tmpdir(), 'cave-tp-'));
-    const out = { build: build.name, rep, ext: build.ext, durMs: DUR, settleMs: SETTLE, playwrightVersion, scenes: [], errors: [] };
+    const out = { build: build.name, round, rep, ext: build.ext, source: build.source, durMs: dur, settleMs: settle, playwrightVersion, ignoreDefaultArgs, scenes: [], errors: [] };
     let ctx;
     const t0 = Date.now();
     try {
@@ -126,7 +168,7 @@ async function session(build, rep) {
                 '--use-fake-ui-for-media-stream',
                 '--autoplay-policy=no-user-gesture-required',
             ],
-            ignoreDefaultArgs: process.env.KEEP_UNSAFE_SWIFTSHADER === '1' ? [] : ['--enable-unsafe-swiftshader'],
+            ignoreDefaultArgs,
         });
         out.browserVersion = ctx.browser()?.version() ?? null;
         await ctx.addInitScript(initScript);
@@ -144,6 +186,14 @@ async function session(build, rep) {
         const anim = await animP;
         await anim.waitForLoadState('load');
         const ui = await uiFrame(anim);
+        // The window asks for 1600x900; a smaller screen shrinks it (and the canvas, so the render cost).
+        out.window = await anim.evaluate(() => ({
+            screen: [screen.width, screen.height],
+            avail: [screen.availWidth, screen.availHeight],
+            outer: [outerWidth, outerHeight],
+            inner: [innerWidth, innerHeight],
+            dpr: devicePixelRatio,
+        }));
         // Switch capture to the microphone once startup has settled (the window's own failed tab capture). If a
         // restart is still in flight the background rejects ours, so match the ack by nonce and retry.
         await sleep(3000);
@@ -170,31 +220,52 @@ async function session(build, rep) {
         if (out.ack.activeSource !== 'microphone') throw new Error(`capture did not switch to the microphone: ${JSON.stringify(out.ack)}`);
 
         const options = await sceneOptions(ui);
-        const scenes = ONLY.length ? options.filter((s) => ONLY.includes(s)) : options;
+        const scenes = only.length ? options.filter((s) => only.includes(s)) : options;
+        for (const s of only) if (!options.includes(s)) out.scenes.push({ scene: s, error: 'not in the dropdown' });
         for (const scene of scenes) {
             const r = { scene };
+            let busy = 0;
             try {
                 if (!(await pickScene(ui, scene))) throw new Error('not in the dropdown');
                 if (scene === 'Butterchurn') {
                     await sleep(2500); // the scene and its settings rows rebuild first
                     r.butterchurn = await fixButterchurnPreset(ui);
+                    if (!r.butterchurn.found) throw new Error(`preset ${BUTTERCHURN_PRESET} not in the dropdown`);
+                    if (r.butterchurn.cycle === true) throw new Error('could not turn preset cycling off');
                 }
-                await sleep(SETTLE);
+                busy = BUSY && BUSY.build === build.name && (!BUSY.scenes.length || BUSY.scenes.includes(scene)) ? BUSY.ms : 0;
+                if (busy) {
+                    r.busyMs = busy;
+                    await setBusy(anim, busy);
+                }
+                await sleep(settle);
                 for (const f of anim.frames())
-                    await f.evaluate(() => window.__m && ((window.__m.raf = 0), (window.__m.audio = { rt: [], pm: [] }))).catch(() => {});
+                    await f
+                        .evaluate(() => window.__m && Object.assign(window.__m, { raf: 0, frames: 0, fresh: 0, audio: { rt: [], pm: [] } }))
+                        .catch(() => {});
                 const start = Date.now();
-                await sleep(DUR);
+                await sleep(dur);
                 const secs = (Date.now() - start) / 1000;
                 const frames = [];
                 for (const f of anim.frames()) {
                     const m = await f
-                        .evaluate(() => window.__m && { ...JSON.parse(JSON.stringify(window.__m)), visibility: document.visibilityState, canvases: document.querySelectorAll('canvas').length })
+                        .evaluate(
+                            () =>
+                                window.__m && {
+                                    ...JSON.parse(JSON.stringify(window.__m)),
+                                    visibility: document.visibilityState,
+                                    canvases: document.querySelectorAll('canvas').length,
+                                    inner: [innerWidth, innerHeight],
+                                },
+                        )
                         .catch(() => null);
                     if (m) frames.push({ url: f.url().split('/').pop(), m });
                 }
-                // The scene renders in the frame with the render loop (most rAF callbacks): the sandbox iframe in
+                // The scene renders in the frame with a canvas and the most rendered frames: the sandbox iframe in
                 // 12.2.x, the animation window itself in 12.3.0. Audio reaches it by postMessage or chrome.runtime.
-                const rf = frames.sort((a, b) => b.m.raf - a.m.raf)[0];
+                const looping = frames.filter((f) => f.m.frames > 0);
+                if (!looping.length) throw new Error(`no requestAnimationFrame loop in any frame (${frames.map((f) => f.url).join(', ')})`);
+                const rf = looping.sort((a, b) => (b.m.canvases > 0) - (a.m.canvases > 0) || b.m.frames - a.m.frames)[0];
                 // Pairs of [capture timestamp, arrival time]. Frames are counted once: 12.3.0's window got every
                 // frame twice after a scene switch, which is not more audio.
                 const pairs = rf.m.audio.pm.length ? rf.m.audio.pm : rf.m.audio.rt;
@@ -203,20 +274,29 @@ async function session(build, rep) {
                 r.duplicates = stamps.length - new Set(stamps).size;
                 Object.assign(r, {
                     audioPerS: +(new Set(stamps).size / secs).toFixed(1),
-                    renderFps: +(rf.m.raf / secs).toFixed(1), // every rAF callback in the frame, UI loops included
+                    renderFps: +(rf.m.frames / secs).toFixed(1),
+                    freshPerS: +(rf.m.fresh / secs).toFixed(1),
+                    rafCallbacksPerS: +(rf.m.raf / secs).toFixed(1), // the scene loop plus any UI loops in that frame
                     latencyP50: q(latency, 0.5),
                     renderFrame: rf.url,
                     visibility: rf.m.visibility,
                     canvases: rf.m.canvases,
+                    inner: rf.m.inner,
                     selected: await selectedScene(ui),
-                    frames: frames.map((f) => `${f.url}: raf ${f.m.raf}, rt ${f.m.audio.rt.length / 2}, pm ${f.m.audio.pm.length / 2}`),
+                    frames: frames.map(
+                        (f) =>
+                            `${f.url}: frames ${f.m.frames}, fresh ${f.m.fresh}, raf ${f.m.raf}, rt ${f.m.audio.rt.length / 2}, pm ${f.m.audio.pm.length / 2}, canvases ${f.m.canvases}`,
+                    ),
                 });
                 if (r.selected !== scene) r.error = `dropdown shows ${r.selected}`;
             } catch (e) {
                 r.error = String(e?.message || e).slice(0, 300);
             }
+            if (busy) await setBusy(anim, 0);
             out.scenes.push(r);
-            console.log(`${build.name} r${rep} ${scene.padEnd(20)} audio/s=${r.audioPerS} raf/s=${r.renderFps} lat=${r.latencyP50} dup=${r.duplicates} ${r.visibility ?? ''} ${r.error ?? ''}`);
+            console.log(
+                `${build.name} ${round} r${rep} ${scene.padEnd(20)} audio/s=${r.audioPerS} fresh/s=${r.freshPerS} fps=${r.renderFps} lat=${r.latencyP50} dup=${r.duplicates}${busy ? ` busy=${busy}ms` : ''} ${r.visibility ?? ''} ${r.error ?? ''}`,
+            );
         }
         const cdp = await ctx.browser().newBrowserCDPSession();
         const gpu = (await cdp.send('SystemInfo.getInfo').catch(() => null))?.gpu;
@@ -236,14 +316,22 @@ async function session(build, rep) {
 }
 
 const sessions = [];
-for (let rep = 0; rep < REPS; rep++) {
-    const order = rep % 2 === 0 ? BUILDS : [...BUILDS].reverse();
-    for (const build of order) {
-        const s = await session(build, rep);
-        sessions.push(s);
-        fs.writeFileSync(path.join(OUTDIR, `${build.name}-r${rep}.json`), JSON.stringify(s, null, 1));
-        console.log(`session ${build.name} r${rep}: ${s.wallS} s, ${s.extensionVersion}, ${s.browserVersion}, backend ${s.backend?.glImplementationParts}, errors ${s.errors.length}`);
-        for (const e of s.errors) console.log(`  error: ${e}`);
-    }
+async function run(build, rep, opts) {
+    const s = await session(build, rep, opts);
+    sessions.push(s);
+    fs.writeFileSync(path.join(OUTDIR, `${build.name}-${s.round}-r${rep}.json`), JSON.stringify(s, null, 1));
+    console.log(
+        `session ${build.name} ${s.round} r${rep}: ${s.wallS} s, ${s.extensionVersion}, ${s.browserVersion}, backend ${s.backend?.glImplementationParts}, window ${JSON.stringify(s.window)}, errors ${s.errors.length}`,
+    );
+    for (const e of s.errors) console.log(`  error: ${e}`);
+}
+// The first browser start on a fresh runner is slower (cold disk cache, first scan of the files): a short pass
+// through every scene, not judged.
+await run(BUILDS[0], 0, { round: 'warmup', settle: 1500, dur: 1000 });
+for (let rep = 0; rep < REPS; rep++) for (const build of BUILDS) await run(build, rep, { round: 'main' });
+const { remeasure } = judge(sessions, { expectBackend: process.env.EXPECT_BACKEND || '' });
+if (remeasure.size) {
+    console.log(`re-measuring ${[...remeasure].join(', ')}`);
+    for (const build of BUILDS) await run(build, 0, { round: 'retry', only: [...remeasure] });
 }
 fs.writeFileSync(path.join(OUTDIR, 'sessions.json'), JSON.stringify(sessions, null, 1));

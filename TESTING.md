@@ -94,7 +94,7 @@ Job `throughput-guard`: `crossos/throughput.mjs` measures, `crossos/throughput-c
 - **Fails** when a scene's median is below 70% of the baseline's and at least 4 frames/s lower, when a session or scene fails, or when the baseline stays under 20 frames/s in every scene (the measurement itself is broken).
 - Noise behind the 70%: v12.2.4 against itself, 4 jobs × 21 scenes, gave 0.97-1.07; this branch against v12.2.4, 4 jobs, 0.97-1.03 except one DancingHorizon at 0.81 (it renders at ~25-30 fps there, where the capture rate switches between two steps). 12.3.0 against v12.2.4, 2 jobs: Butterchurn 0.54 and 0.58, CosmicAurora 0.49 and 0.44, so the job fails on it.
 - **Reading it**: the job summary has one row per scene: both medians with the min-max of the 3 sessions, the ratio, and rAF callbacks/s (a hint only: it counts UI loops too). Per-session JSON is in the `throughput-*` artifact. One scene failing just under the line is worth a re-run first; drops in several heavy scenes (Butterchurn, ChromaWave, CosmicAurora) are the 12.3.0 pattern.
-- By hand: Actions → Cross-OS → Run workflow, with `candidate_ref` set to any branch, tag or commit.
+- By hand: Actions → Cross-OS → Run workflow. `candidate_ref` and `baseline_ref` must name a tag or branch of this repo.
 
 ## Adding a scene
 
