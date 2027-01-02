@@ -577,6 +577,10 @@ test.beforeAll(async () => {
             '--no-first-run',
             '--disable-default-apps',
         ],
+        // Cross-OS workflow only (unset on Linux CI): launch without Playwright's --enable-unsafe-swiftshader, as
+        // users' Chrome runs, so a GPU-less Windows runner renders WebGL with WARP instead of SwiftShader.
+        ignoreDefaultArgs:
+            process.env.E2E_DROP_UNSAFE_SWIFTSHADER === '1' ? ['--enable-unsafe-swiftshader'] : undefined,
     });
     await context.addInitScript(instrumentGetContext);
     initialPages.set(context, new Set(context.pages()));
