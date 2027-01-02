@@ -82,11 +82,12 @@ nix develop --command nix shell nixpkgs#xvfb nixpkgs#openbox nixpkgs#xdotool nix
 It presses Ctrl+Q (xdotool) on a tab playing a tone, which starts a tab capture, keeps the visualizer window visible for `--visible` seconds (default 300), minimized for `--minimized` seconds (default 300), then closes it through the window manager. It prints a timeline and `RESULT: PASS`, or `FAIL` (exit 1) when, while the window is open:
 
 - the worker leaves `/json/list` (polled every 250 ms) or restarts;
-- one 5 s audio poll of the window counts no frames, or no frames with sound;
+- one 5 s audio poll of the window counts no frames, or no frames with sound (`--silent`, a tab playing silence, skips the sound check);
+- the minimized window is not hidden (`document.visibilityState`);
 - a `Target.getTargets` check (every 2 s while the worker runs) shows a DevTools client on the worker;
 - any of these polls failed, or ran too rarely for the phase's length;
 
-or when capture (`chrome.tabCapture.getCapturedTabs()`, read from the options page in a background tab) is still active 10 s after the close. Exit 2 means no verdict: bad arguments, no build, a missing tool, or a harness error.
+or when capture (`chrome.tabCapture.getCapturedTabs()`, read from the options page in a background tab) never became active, or is still active 10 s after the close. Exit 2 means no verdict: bad arguments, no build, a missing tool, or a harness error.
 
 The tone plays to ALSA's null device, not your speakers. `--json <file>` saves the timeline.
 

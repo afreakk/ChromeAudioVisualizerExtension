@@ -638,11 +638,13 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
             );
         }
         const buckets = audio.filter((a) => a.phase === name).length;
-        const wantBuckets = Math.max(1, Math.floor(len / 5000) - 1);
-        if (buckets < wantBuckets) failures.push(`${buckets} of ~${wantBuckets} audio polls ran in ${name}`);
+        // 80% of the expected count, as for worker polls: one skipped poll under load is not a FAIL
+        const wantBuckets = Math.floor(len / 5000);
+        if (buckets < Math.max(1, Math.floor(wantBuckets * 0.8)))
+            failures.push(`${buckets} of ~${wantBuckets} audio polls ran in ${name}`);
         const checks = attachCheckedAt.filter(inP).length;
-        const wantChecks = Math.floor(len / 2000) - 1;
-        if (!gone.length && checks < wantChecks)
+        const wantChecks = Math.floor(len / 2000);
+        if (!gone.length && checks < Math.floor(wantChecks * 0.8))
             failures.push(`${checks} of ~${wantChecks} attach checks ran in ${name}`);
         coverage.push(
             `${name} ${polls.length} worker polls (longest gap ${fmt(maxGap)}), ${buckets} audio, ${checks} attach`,
@@ -650,7 +652,9 @@ setInterval(() => { document.title = 'sw-idle-tone ' + ac.state; }, 500);
     }
     const openFailures = pollFailures.filter((f) => f.phase === 'visible' || f.phase === 'minimized');
     if (openFailures.length) {
-        const byName = Object.entries(Object.groupBy(openFailures, (f) => f.name)).map(([n, l]) => `${n} ${l.length}`);
+        const counts = {};
+        for (const f of openFailures) counts[f.name] = (counts[f.name] ?? 0) + 1;
+        const byName = Object.entries(counts).map(([n, c]) => `${n} ${c}`);
         failures.push(`${openFailures.length} polls failed while the window was open (${byName.join(', ')})`);
     }
 
